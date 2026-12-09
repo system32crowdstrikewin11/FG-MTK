@@ -1,4 +1,4 @@
-name: Build FG-MTK Engine & Android 16 APK
+name: Build FG-MTK Engine & Signed Android 16 APK
 
 on:
   push:
@@ -14,11 +14,24 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Set up JDK 17
+      - name: Set up JDK 17 (Gradle runtime)
         uses: actions/setup-java@v4
         with:
           distribution: temurin
           java-version: 17
+
+      - name: Configure JDK 11 toolchain (Java 11 bytecode)
+        run: |
+          set -euo pipefail
+          if [ -n "${JAVA_HOME_11_X64:-}" ] && [ -x "${JAVA_HOME_11_X64}/bin/javac" ]; then
+            JDK11_HOME="${JAVA_HOME_11_X64}"
+          else
+            JDK11_HOME="$(ls -d /usr/lib/jvm/*11* /opt/hostedtoolcache/Java_Temurin-Hotspot_jdk/11*/x64 2>/dev/null | head -n 1 || true)"
+          fi
+          [ -n "${JDK11_HOME}" ] && [ -x "${JDK11_HOME}/bin/javac" ] || { echo "JDK 11 not found"; exit 1; }
+          mkdir -p "$HOME/.gradle"
+          echo "org.gradle.java.installations.paths=${JDK11_HOME}" >> "$HOME/.gradle/gradle.properties"
+          echo "JDK 11 toolchain: ${JDK11_HOME}"
 
       - name: Install glslangValidator
         run: |
@@ -29,6 +42,29 @@ jobs:
         run: |
           yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --licenses >/dev/null 2>&1 || true
           "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "platforms;android-36" "build-tools;36.0.0"
+
+      - name: Configure release signing
+        env:
+          KEYSTORE_BASE64: ${{ secrets.FGMTK_KEYSTORE_BASE64 }}
+          KEYSTORE_PASSWORD: ${{ secrets.FGMTK_KEYSTORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.FGMTK_KEY_ALIAS }}
+          KEY_PASSWORD: ${{ secrets.FGMTK_KEY_PASSWORD }}
+        run: |
+          set -euo pipefail
+          if [ -z "${KEYSTORE_BASE64}" ]; then
+            echo "::warning::FGMTK_KEYSTORE_BASE64 is not set — release APK will be unsigned."
+            exit 0
+          fi
+          printf '%s' "${KEYSTORE_BASE64}" | base64 -d > fgmtk-release.jks
+          chmod 600 fgmtk-release.jks
+          cat > keystore.properties <<KSEOF
+          storeFile=fgmtk-release.jks
+          storePassword=${KEYSTORE_PASSWORD}
+          keyAlias=${KEY_ALIAS}
+          keyPassword=${KEY_PASSWORD}
+          KSEOF
+          chmod 600 keystore.properties
+          echo "Release signing configured (alias: ${KEY_ALIAS})."
 
       - name: Compile GLSL shaders & arm64-v8a Bionic binaries (SDK 36)
         run: |
@@ -45,54 +81,62 @@ jobs:
           for api in 36 35 34; do
             if [ -x "$BIN_DIR/aarch64-linux-android${api}-clang++" ]; then
               CXX="$BIN_DIR/aarch64-linux-android${api}-clang++"
-              echo "Selected NDK compiler: $(basename "$CXX")"
               break
             fi
           done
-          [ -n "$CXX" ] || { echo "No arm64 NDK clang++ found in $BIN_DIR"; exit 1; }
+          [ -n "$CXX" ] || { echo "No arm64 NDK clang++ found"; exit 1; }
 
           FLAGS=(-O3 -std=c++17 -static-libstdc++ -Wl,-z,max-page-size=16384 -Icore/include -include core/include/ahwb_dl.h)
-
-          if [ -f benchmarks/archive/fg_pipeline_tex.cpp ]; then
-            "$CXX" "${FLAGS[@]}" benchmarks/archive/fg_pipeline_tex.cpp -o build_ci/fg_pipeline_tex -ldl
-          fi
-
           for src in core/src/*.cpp daemon/*.cpp; do
             [ -e "$src" ] || continue
             name="$(basename "${src%.cpp}")"
-            echo "Building $name..."
             "$CXX" "${FLAGS[@]}" "$src" -o "build_ci/$name" -ldl
           done
 
-          # Verify fgmtkd has zero libc++_shared.so dependency
           readelf -d build_ci/fgmtkd | grep NEEDED
           if readelf -d build_ci/fgmtkd | grep -q "libc++_shared.so"; then
             echo "ERROR: fgmtkd still links libc++_shared.so!"
             exit 1
           fi
 
-          # Bundle compiled root daemon + FP16 model into APK assets
           mkdir -p app/src/main/assets
           cp build_ci/fgmtkd app/src/main/assets/fgmtkd
           cp models/ifnet_lite_480x270.fgbin app/src/main/assets/ifnet_lite_480x270.fgbin
-          ls -lh build_ci/ app/src/main/assets/
 
       - name: Set up Gradle 8.11.1
         uses: gradle/actions/setup-gradle@v4
         with:
           gradle-version: 8.11.1
 
-      - name: Build Android 16 Debug APK
-        run: gradle :app:assembleDebug --no-daemon
+      - name: Build Debug & Signed R8 Release APKs
+        run: gradle :app:assembleDebug :app:assembleRelease --no-daemon
 
-      - name: Upload arm64-v8a native binaries
+      - name: Verify Java 11 bytecode (class major 55)
+        run: |
+          set -euo pipefail
+          COUNT=0; BAD=0
+          while IFS= read -r CLS; do
+            COUNT=$((COUNT + 1))
+            MAJOR="$(od -An -t u1 -j 6 -N 2 "${CLS}" | awk '{print $1*256+$2}')"
+            if [ "${MAJOR}" -ne 55 ]; then
+              echo "::error::${CLS} has class-file major ${MAJOR}, expected 55 (Java 11)"
+              BAD=$((BAD + 1))
+            fi
+          done < <(find app/build -path '*kotlin-classes*' -name '*.class' -print)
+          echo "Checked ${COUNT} classes; ${BAD} not Java 11."
+          [ "${COUNT}" -gt 0 ] && [ "${BAD}" -eq 0 ]
+
+      - name: Verify Release APK signature
+        run: |
+          APKSIGNER="$ANDROID_HOME/build-tools/36.0.0/apksigner"
+          if [ -f app/build/outputs/apk/release/app-release.apk ]; then
+            "$APKSIGNER" verify --verbose --print-certs app/build/outputs/apk/release/app-release.apk
+          fi
+
+      - name: Upload FG-MTK Signed Release & Debug APKs
         uses: actions/upload-artifact@v4
         with:
-          name: fgmtk-arm64-v8a
-          path: build_ci/
-
-      - name: Upload FG-MTK Android 16 APK
-        uses: actions/upload-artifact@v4
-        with:
-          name: FG-MTK-debug-apk
-          path: app/build/outputs/apk/debug/app-debug.apk
+          name: FG-MTK-APKs
+          path: |
+            app/build/outputs/apk/release/app-release.apk
+            app/build/outputs/apk/debug/app-debug.apk

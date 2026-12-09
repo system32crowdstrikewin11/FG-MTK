@@ -9,7 +9,7 @@ layout(push_constant) uniform Params {
     uint outH;
     uint flowW;
     uint flowH;
-    float sharpness;
+    float sharpness;   // 0.0 = pure warp, 0.1..0.8 = SGSR1/FSR1 edge-adaptive upscale + RCAS
     uint sceneCut;
 } pc;
 
@@ -38,9 +38,45 @@ vec3 sampleWarped(vec2 uv, vec2 off0, vec2 off1, float mask) {
     return mix(c0, c1, mask);
 }
 
+float luma(vec3 c) {
+    return dot(c, vec3(0.299, 0.587, 0.114));
+}
+
+// Mobile-tuned SGSR v1 / FSR1-style directional edge reconstruction + RCAS
+vec3 sgsrFsr1Pass(vec2 uv, vec2 off0, vec2 off1, float mask, vec3 center) {
+    vec2 texel = 1.0 / vec2(pc.inW, pc.inH);
+    vec3 n = sampleWarped(uv + vec2(0.0, -texel.y), off0, off1, mask);
+    vec3 s = sampleWarped(uv + vec2(0.0,  texel.y), off0, off1, mask);
+    vec3 e = sampleWarped(uv + vec2( texel.x, 0.0), off0, off1, mask);
+    vec3 w = sampleWarped(uv + vec2(-texel.x, 0.0), off0, off1, mask);
+
+    // Directional edge weight (suppresses ringing across diagonal/step edges)
+    float lN = luma(n), lS = luma(s), lE = luma(e), lW = luma(w), lC = luma(center);
+    float gradH = abs(lW - lE);
+    float gradV = abs(lN - lS);
+    float edgeDir = clamp((gradH - gradV) / max(gradH + gradV, 1e-4), -1.0, 1.0);
+    float wH = 1.0 - 0.35 * max(edgeDir, 0.0);
+    float wV = 1.0 + 0.35 * min(edgeDir, 0.0);
+
+    vec3 minRGB = min(center, min(min(n, s), min(e, w)));
+    vec3 maxRGB = max(center, max(max(n, s), max(e, w)));
+    vec3 amp = clamp(min(minRGB, 1.0 - maxRGB) / max(maxRGB, vec3(1e-4)), 0.0, 1.0);
+    float peak = -pc.sharpness * 0.28 * luma(sqrt(amp));
+
+    vec3 neigh = (n + s) * wV + (e + w) * wH;
+    float normW = 1.0 + 2.0 * (wV + wH) * peak;
+    vec3 sharp = (center + neigh * peak) / max(normW, 1e-3);
+    // Deranging clamp to local neighborhood to prevent haloing
+    return clamp(sharp, minRGB * 0.92, maxRGB * 1.08);
+}
+
 void main() {
     if (pc.sceneCut != 0u) {
-        outColor = vec4(texture(tex0, vUv).rgb, 1.0);
+        vec3 base = texture(tex0, vUv).rgb;
+        if (pc.sharpness > 0.001) {
+            base = sgsrFsr1Pass(vUv, vec2(0.0), vec2(0.0), 0.0, base);
+        }
+        outColor = vec4(base, 1.0);
         return;
     }
 
@@ -63,19 +99,8 @@ void main() {
     vec2 off1 = mv1 * uvScale;
 
     vec3 center = sampleWarped(vUv, off0, off1, mask);
-
     if (pc.sharpness > 0.001) {
-        vec2 texel = 1.0 / vec2(pc.inW, pc.inH);
-        vec3 n = sampleWarped(vUv + vec2(0.0, -texel.y), off0, off1, mask);
-        vec3 s = sampleWarped(vUv + vec2(0.0,  texel.y), off0, off1, mask);
-        vec3 e = sampleWarped(vUv + vec2( texel.x, 0.0), off0, off1, mask);
-        vec3 w = sampleWarped(vUv + vec2(-texel.x, 0.0), off0, off1, mask);
-
-        vec3 minRGB = min(center, min(min(n, s), min(e, w)));
-        vec3 maxRGB = max(center, max(max(n, s), max(e, w)));
-        vec3 amp = clamp(min(minRGB, 1.0 - maxRGB) / max(maxRGB, vec3(1e-4)), 0.0, 1.0);
-        float weight = -pc.sharpness * 0.25 * dot(sqrt(amp), vec3(0.299, 0.587, 0.114));
-        center = clamp((center + (n + s + e + w) * weight) / (1.0 + 4.0 * weight), 0.0, 1.0);
+        center = sgsrFsr1Pass(vUv, off0, off1, mask, center);
     }
 
     outColor = vec4(center, 1.0);

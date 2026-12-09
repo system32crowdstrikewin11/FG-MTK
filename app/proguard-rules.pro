@@ -1,0 +1,3 @@
+-keep class com.fgmtk.app.FgNative { *; }
+-keep class com.fgmtk.app.FgOverlayService { *; }
+-dontwarn kotlin.**

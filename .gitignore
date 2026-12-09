@@ -12,3 +12,9 @@ local.properties
 *.pth
 *.onnx
 .DS_Store
+keystore.properties
+*.jks
+*.keystore
+*.p12
+*.pem
+store.pass
