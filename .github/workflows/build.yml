@@ -49,7 +49,7 @@ jobs:
           done
           [ -n "$CXX" ] || { echo "No arm64 NDK clang++ found in $BIN_DIR"; exit 1; }
 
-          FLAGS=(-O3 -std=c++17 -Wl,-z,max-page-size=16384 -Icore/include -include core/include/ahwb_dl.h)
+          FLAGS=(-O3 -std=c++17 -static-libstdc++ -Wl,-z,max-page-size=16384 -Icore/include -include core/include/ahwb_dl.h)
 
           if [ -f benchmarks/archive/fg_pipeline_tex.cpp ]; then
             "$CXX" "${FLAGS[@]}" benchmarks/archive/fg_pipeline_tex.cpp -o build_ci/fg_pipeline_tex -ldl
@@ -61,6 +61,13 @@ jobs:
             echo "Building $name..."
             "$CXX" "${FLAGS[@]}" "$src" -o "build_ci/$name" -ldl
           done
+
+          # Verify fgmtkd has zero libc++_shared.so dependency
+          readelf -d build_ci/fgmtkd | grep NEEDED
+          if readelf -d build_ci/fgmtkd | grep -q "libc++_shared.so"; then
+            echo "ERROR: fgmtkd still links libc++_shared.so!"
+            exit 1
+          fi
 
           # Bundle compiled root daemon + FP16 model into APK assets
           mkdir -p app/src/main/assets

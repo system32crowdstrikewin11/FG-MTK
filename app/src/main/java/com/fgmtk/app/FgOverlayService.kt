@@ -8,8 +8,11 @@ import android.content.Context
 import android.content.Intent
 import android.content.pm.ServiceInfo
 import android.graphics.Bitmap
+import android.graphics.Color
 import android.graphics.ColorSpace
 import android.graphics.PixelFormat
+import android.graphics.Rect
+import android.graphics.Typeface
 import android.hardware.HardwareBuffer
 import android.hardware.display.DisplayManager
 import android.hardware.display.VirtualDisplay
@@ -20,9 +23,14 @@ import android.media.projection.MediaProjectionManager
 import android.os.Handler
 import android.os.HandlerThread
 import android.os.IBinder
+import android.os.Looper
+import android.view.Gravity
 import android.view.SurfaceHolder
 import android.view.SurfaceView
 import android.view.WindowManager
+import android.widget.TextView
+import kotlin.math.max
+import kotlin.math.min
 
 class FgOverlayService : Service() {
 
@@ -34,10 +42,14 @@ class FgOverlayService : Service() {
         @Volatile var lastTelemetry = "Idle"
     }
 
+    private val mainHandler = Handler(Looper.getMainLooper())
+    private val pipelineLock = Any()
+
     private var mediaProjection: MediaProjection? = null
     private var virtualDisplay: VirtualDisplay? = null
     private var imageReader: ImageReader? = null
     private var overlayView: SurfaceView? = null
+    private var hudPill: TextView? = null
     private var windowManager: WindowManager? = null
     private var workerThread: HandlerThread? = null
     private var workerHandler: Handler? = null
@@ -46,7 +58,16 @@ class FgOverlayService : Service() {
     private var outHwBuf: HardwareBuffer? = null
     private var prevImage: Image? = null
     private var sharpness = 0.0f
-    private var frameCount = 0L
+
+    private var curCapW = 0
+    private var curCapH = 0
+    private var curSurfW = 0
+    private var curSurfH = 0
+
+    private var lastFrameNs = 0L
+    private var fpsWindowStartNs = 0L
+    private var inFramesInWindow = 0
+    private var outFramesInWindow = 0
 
     override fun onBind(intent: Intent?): IBinder? = null
 
@@ -59,6 +80,7 @@ class FgOverlayService : Service() {
         val data = intent.getParcelableExtra<Intent>(EXTRA_DATA) ?: return START_NOT_STICKY
         sharpness = intent.getFloatExtra(EXTRA_SHARPNESS, 0.0f)
 
+        windowManager = getSystemService(WindowManager::class.java)
         workerThread = HandlerThread("FgMtkPipeline").apply { start() }
         workerHandler = Handler(workerThread!!.looper)
 
@@ -74,8 +96,25 @@ class FgOverlayService : Service() {
             }
         }, workerHandler)
 
-        setupOverlayAndPipeline(mp)
         isRunning = true
+        showHudPill("FG-MTK | Connecting MDLA 5.0...")
+
+        // Connect root daemon FIRST before attaching the full-screen overlay surface
+        workerHandler?.post {
+            val (handle, msg) = FgNative.deployAndConnect(this)
+            if (handle == 0L) {
+                lastTelemetry = msg
+                updateHud("FG-MTK ERR | $msg", Color.parseColor("#CC7A1C1C"))
+                mainHandler.postDelayed({ stopSelf() }, 2500)
+                return@post
+            }
+            synchronized(pipelineLock) {
+                daemonHandle = handle
+            }
+            lastTelemetry = msg
+            updateHud("FG-MTK | MDLA Connected, awaiting frames...", Color.parseColor("#CC1E3A5F"))
+            mainHandler.post { attachOverlaySurface(mp) }
+        }
         return START_NOT_STICKY
     }
 
@@ -91,17 +130,47 @@ class FgOverlayService : Service() {
         startForeground(101, notif, ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION)
     }
 
-    private fun setupOverlayAndPipeline(mp: MediaProjection) {
-        val wm = getSystemService(WindowManager::class.java)
-        windowManager = wm
-        val bounds = wm.currentWindowMetrics.bounds
-        val w = bounds.width()
-        val h = bounds.height()
-        val dpi = resources.displayMetrics.densityDpi
+    private fun showHudPill(initialText: String) {
+        val wm = windowManager ?: return
+        val tv = TextView(this).apply {
+            text = initialText
+            textSize = 11f
+            setTextColor(Color.WHITE)
+            typeface = Typeface.MONOSPACE
+            setBackgroundColor(Color.parseColor("#CC14532D"))
+            setPadding(18, 6, 18, 6)
+        }
+        val lp = WindowManager.LayoutParams(
+            WindowManager.LayoutParams.WRAP_CONTENT,
+            WindowManager.LayoutParams.WRAP_CONTENT,
+            WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
+            WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
+                WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE or
+                WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN,
+            PixelFormat.TRANSLUCENT
+        ).apply {
+            gravity = Gravity.TOP or Gravity.CENTER_HORIZONTAL
+            y = 12
+        }
+        wm.addView(tv, lp)
+        hudPill = tv
+    }
 
+    private fun updateHud(text: String, bgColor: Int = Color.parseColor("#CC14532D")) {
+        mainHandler.post {
+            hudPill?.let {
+                it.text = text
+                it.setBackgroundColor(bgColor)
+            }
+        }
+    }
+
+    private fun attachOverlaySurface(mp: MediaProjection) {
+        val wm = windowManager ?: return
         val sv = SurfaceView(this)
         val lp = WindowManager.LayoutParams(
-            w, h,
+            WindowManager.LayoutParams.MATCH_PARENT,
+            WindowManager.LayoutParams.MATCH_PARENT,
             WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
             WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
                 WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE or
@@ -111,89 +180,161 @@ class FgOverlayService : Service() {
             PixelFormat.TRANSLUCENT
         ).apply {
             preferredRefreshRate = 120f
+            layoutInDisplayCutoutMode = WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES
         }
+
         sv.holder.addCallback(object : SurfaceHolder.Callback {
-            override fun surfaceCreated(holder: SurfaceHolder) {
-                workerHandler?.post { startZeroCopyLoop(mp, w, h, dpi, holder) }
+            override fun surfaceCreated(holder: SurfaceHolder) {}
+            override fun surfaceChanged(holder: SurfaceHolder, format: Int, width: Int, height: Int) {
+                if (width <= 0 || height <= 0) return
+                workerHandler?.post { reconfigurePipeline(mp, holder, width, height) }
             }
-            override fun surfaceChanged(holder: SurfaceHolder, format: Int, width: Int, height: Int) {}
             override fun surfaceDestroyed(holder: SurfaceHolder) {}
         })
+
+        // Add overlay underneath the HUD pill by re-adding pill on top
         wm.addView(sv, lp)
         overlayView = sv
+        hudPill?.let { pill ->
+            val pillLp = pill.layoutParams
+            wm.removeView(pill)
+            wm.addView(pill, pillLp)
+        }
     }
 
-    private fun startZeroCopyLoop(mp: MediaProjection, w: Int, h: Int, dpi: Int, holder: SurfaceHolder) {
-        val (handle, msg) = FgNative.deployAndConnect(this)
-        if (handle == 0L) {
-            lastTelemetry = msg
-            stopSelf()
-            return
+    private fun reconfigurePipeline(mp: MediaProjection, holder: SurfaceHolder, surfW: Int, surfH: Int) {
+        synchronized(pipelineLock) {
+            if (daemonHandle == 0L) return
+
+            // Cap capture/synth max dimension to 1920px (multiple of 8) preserving exact aspect ratio
+            val maxDim = 1920
+            val scale = if (max(surfW, surfH) > maxDim) maxDim.toFloat() / max(surfW, surfH) else 1.0f
+            val capW = max(64, ((surfW * scale).toInt() / 8) * 8)
+            val capH = max(64, ((surfH * scale).toInt() / 8) * 8)
+
+            curSurfW = surfW
+            curSurfH = surfH
+            if (capW == curCapW && capH == curCapH && imageReader != null) return
+            curCapW = capW
+            curCapH = capH
+
+            prevImage?.close()
+            prevImage = null
+            imageReader?.close()
+            imageReader = null
+            outHwBuf?.close()
+            outHwBuf = null
+
+            val initRes = FgNative.nativeInitSession(daemonHandle, capW, capH, capW, capH)
+            if (initRes[0] != 0f) {
+                lastTelemetry = "MDLA init failed for ${capW}x${capH}"
+                updateHud("FG-MTK ERR | MDLA init failed", Color.parseColor("#CC7A1C1C"))
+                return
+            }
+
+            val outBuf = HardwareBuffer.create(
+                capW, capH, HardwareBuffer.RGBA_8888, 1,
+                HardwareBuffer.USAGE_GPU_SAMPLED_IMAGE or HardwareBuffer.USAGE_GPU_COLOR_OUTPUT
+            )
+            outHwBuf = outBuf
+
+            val reader = ImageReader.newInstance(
+                capW, capH, PixelFormat.RGBA_8888, 4,
+                HardwareBuffer.USAGE_GPU_SAMPLED_IMAGE
+            )
+            imageReader = reader
+            val srgb = ColorSpace.get(ColorSpace.Named.SRGB)
+            val dpi = resources.displayMetrics.densityDpi
+
+            fpsWindowStartNs = System.nanoTime()
+            inFramesInWindow = 0
+            outFramesInWindow = 0
+            lastFrameNs = 0L
+
+            reader.setOnImageAvailableListener({ r ->
+                onCapturedFrame(r, holder, outBuf, srgb)
+            }, workerHandler)
+
+            val vd = virtualDisplay
+            if (vd == null) {
+                virtualDisplay = mp.createVirtualDisplay(
+                    "FGMTK_Capture", capW, capH, dpi,
+                    DisplayManager.VIRTUAL_DISPLAY_FLAG_AUTO_MIRROR,
+                    reader.surface, null, workerHandler
+                )
+            } else {
+                vd.resize(capW, capH, dpi)
+                vd.surface = reader.surface
+            }
+
+            lastTelemetry = "Active ${capW}x${capH} | MDLA load ${"%.1f".format(initRes[1])}ms | Fences=${if (initRes[2] > 0f) "ON" else "OFF"}"
+            updateHud("FG-MTK LIVE | ${capW}x${capH} | Fences:${if (initRes[2] > 0f) "ON" else "OFF"}")
         }
-        daemonHandle = handle
-        val initRes = FgNative.nativeInitSession(handle, w, h, w, h)
-        if (initRes[0] != 0f) {
-            lastTelemetry = "MDLA session init failed"
-            stopSelf()
-            return
-        }
-        lastTelemetry = "MDLA ready (${"%.1f".format(initRes[1])} ms, fences=${if (initRes[2] > 0f) "ON" else "OFF"})"
+    }
 
-        val outBuf = HardwareBuffer.create(
-            w, h, HardwareBuffer.RGBA_8888, 1,
-            HardwareBuffer.USAGE_GPU_SAMPLED_IMAGE or HardwareBuffer.USAGE_GPU_COLOR_OUTPUT
-        )
-        outHwBuf = outBuf
+    private fun onCapturedFrame(reader: ImageReader, holder: SurfaceHolder, outBuf: HardwareBuffer, srgb: ColorSpace) {
+        synchronized(pipelineLock) {
+            if (daemonHandle == 0L || reader != imageReader) return
+            val currImg = try { reader.acquireLatestImage() } catch (_: Exception) { null } ?: return
+            val nowNs = System.nanoTime()
 
-        val reader = ImageReader.newInstance(
-            w, h, PixelFormat.RGBA_8888, 4,
-            HardwareBuffer.USAGE_GPU_SAMPLED_IMAGE
-        )
-        imageReader = reader
-        val srgb = ColorSpace.get(ColorSpace.Named.SRGB)
-
-        reader.setOnImageAvailableListener({ r ->
-            val currImg = r.acquireLatestImage() ?: return@setOnImageAvailableListener
             val prev = prevImage
             if (prev == null) {
                 prevImage = currImg
-                return@setOnImageAvailableListener
+                lastFrameNs = nowNs
+                return
             }
+
+            val dtMs = if (lastFrameNs > 0L) (nowNs - lastFrameNs) / 1_000_000.0 else 16.6
+            lastFrameNs = nowNs
 
             val b0 = prev.hardwareBuffer
             val b1 = currImg.hardwareBuffer
             val surface = holder.surface
-            if (b0 != null && b1 != null && surface.isValid && daemonHandle != 0L) {
+
+            if (b0 != null && b1 != null && surface.isValid) {
                 val res = FgNative.nativeStepBuffers(daemonHandle, b0, b1, outBuf, sharpness, false)
                 if (res[0] == 0f) {
+                    val dstRect = Rect(0, 0, curSurfW, curSurfH)
                     // 1. Present MDLA 5.0 synthesized mid-frame T0.5
-                    drawHwBuffer(surface, outBuf, srgb)
-                    // 2. Pace half-frame interval then present real frame T1
-                    try { Thread.sleep(4) } catch (_: InterruptedException) {}
-                    drawHwBuffer(surface, b1, srgb)
+                    drawHwBuffer(surface, outBuf, srgb, dstRect)
+                    outFramesInWindow++
 
-                    frameCount++
-                    if (frameCount % 30L == 0L) {
-                        lastTelemetry = "Live ${w}x${h} | Synth: ${"%.2f".format(res[1])} ms | Fences: ${if (res[2] > 0f) "ON" else "OFF"}"
+                    // 2. Pace remaining half-frame interval dynamically, then present real frame T1
+                    val synthMs = res[1].toDouble()
+                    val targetHalfMs = min(14.0, max(2.0, dtMs * 0.5))
+                    val sleepMs = (targetHalfMs - synthMs).toLong()
+                    if (sleepMs in 1..12) {
+                        try { Thread.sleep(sleepMs) } catch (_: InterruptedException) {}
+                    }
+                    drawHwBuffer(surface, b1, srgb, dstRect)
+                    outFramesInWindow++
+                    inFramesInWindow++
+
+                    val winSec = (System.nanoTime() - fpsWindowStartNs) / 1_000_000_000.0
+                    if (winSec >= 0.5) {
+                        val inFps = (inFramesInWindow / winSec).toInt()
+                        val outFps = (outFramesInWindow / winSec).toInt()
+                        val fencesStr = if (res[2] > 0f) "ON" else "OFF"
+                        val hud = "FG-MTK LIVE | ${curCapW}x${curCapH} | ${inFps}->${outFps} FPS | ${"%.2f".format(synthMs)}ms | F:$fencesStr"
+                        lastTelemetry = hud
+                        updateHud(hud)
+                        fpsWindowStartNs = System.nanoTime()
+                        inFramesInWindow = 0
+                        outFramesInWindow = 0
                     }
                 }
             }
             prev.close()
             prevImage = currImg
-        }, workerHandler)
-
-        virtualDisplay = mp.createVirtualDisplay(
-            "FGMTK_Capture", w, h, dpi,
-            DisplayManager.VIRTUAL_DISPLAY_FLAG_AUTO_MIRROR,
-            reader.surface, null, workerHandler
-        )
+        }
     }
 
-    private fun drawHwBuffer(surface: android.view.Surface, buf: HardwareBuffer, cs: ColorSpace) {
+    private fun drawHwBuffer(surface: android.view.Surface, buf: HardwareBuffer, cs: ColorSpace, dstRect: Rect) {
         val bmp = Bitmap.wrapHardwareBuffer(buf, cs) ?: return
         val canvas = surface.lockHardwareCanvas()
         try {
-            canvas.drawBitmap(bmp, 0f, 0f, null)
+            canvas.drawBitmap(bmp, null, dstRect, null)
         } finally {
             surface.unlockCanvasAndPost(canvas)
         }
@@ -201,16 +342,28 @@ class FgOverlayService : Service() {
 
     override fun onDestroy() {
         isRunning = false
-        virtualDisplay?.release()
-        imageReader?.close()
-        prevImage?.close()
-        outHwBuf?.close()
-        mediaProjection?.stop()
-        if (daemonHandle != 0L) {
-            FgNative.nativeStopAndClose(daemonHandle)
-            daemonHandle = 0L
+        synchronized(pipelineLock) {
+            virtualDisplay?.release()
+            virtualDisplay = null
+            imageReader?.close()
+            imageReader = null
+            prevImage?.close()
+            prevImage = null
+            outHwBuf?.close()
+            outHwBuf = null
+            mediaProjection?.stop()
+            mediaProjection = null
+            if (daemonHandle != 0L) {
+                FgNative.nativeStopAndClose(daemonHandle)
+                daemonHandle = 0L
+            }
         }
-        overlayView?.let { windowManager?.removeView(it) }
+        mainHandler.post {
+            overlayView?.let { try { windowManager?.removeView(it) } catch (_: Exception) {} }
+            hudPill?.let { try { windowManager?.removeView(it) } catch (_: Exception) {} }
+            overlayView = null
+            hudPill = null
+        }
         workerThread?.quitSafely()
         super.onDestroy()
     }

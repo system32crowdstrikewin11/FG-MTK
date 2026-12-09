@@ -78,6 +78,7 @@ static void handleClient(int cfd, const FgModelSpec& spec) {
             FgInitReq req{};
             if (!fgRecvAll(cfd, &req, sizeof(req))) break;
             cleanupSlots();
+            engine.reset();
             engine = std::make_unique<FgMtkLiveEngine>();
             bool ok = engine->init(req.inW, req.inH, req.outW, req.outH, spec);
             FgInitResp resp{ok ? 0 : -1, ok ? float(engine->compileTimeMs()) : 0.0f,
