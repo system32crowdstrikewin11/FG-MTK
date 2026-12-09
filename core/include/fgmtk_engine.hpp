@@ -14,7 +14,8 @@
 
 #include "fgmtk_model.hpp"
 #include "downscale_tex.spv.h"
-#include "warp_upscale.spv.h"
+#include "warp_raw.spv.h"
+#include "warp_sharp.spv.h"
 
 #ifndef VK_ANDROID_EXTERNAL_MEMORY_ANDROID_HARDWARE_BUFFER_EXTENSION_NAME
 #define VK_ANDROID_EXTERNAL_MEMORY_ANDROID_HARDWARE_BUFFER_EXTENSION_NAME "VK_ANDROID_external_memory_android_hardware_buffer"
@@ -224,7 +225,7 @@ public:
             vkDestroyCommandPool_(dev_, cmdPool_, nullptr);
             vkDestroyDescriptorPool_(dev_, dpool_, nullptr);
             vkDestroyPipeline_(dev_, dsPipe_, nullptr); vkDestroyPipelineLayout_(dev_, dsPL_, nullptr); vkDestroyDescriptorSetLayout_(dev_, dsDSL_, nullptr); vkDestroyShaderModule_(dev_, dsSM_, nullptr);
-            vkDestroyPipeline_(dev_, wpPipe_, nullptr); vkDestroyPipelineLayout_(dev_, wpPL_, nullptr); vkDestroyDescriptorSetLayout_(dev_, wpDSL_, nullptr); vkDestroyShaderModule_(dev_, wpSM_, nullptr);
+            vkDestroyPipeline_(dev_, wpPipeRaw_, nullptr); vkDestroyPipeline_(dev_, wpPipeSharp_, nullptr); vkDestroyPipelineLayout_(dev_, wpPL_, nullptr); vkDestroyDescriptorSetLayout_(dev_, wpDSL_, nullptr); vkDestroyShaderModule_(dev_, wpSMRaw_, nullptr); vkDestroyShaderModule_(dev_, wpSMSharp_, nullptr);
             vkDestroyDevice_(dev_, nullptr);
         }
         if (instance_) vkDestroyInstance_(instance_, nullptr);
@@ -314,10 +315,10 @@ private:
     VkSampler sampler_ = VK_NULL_HANDLE;
     VkDescriptorPool dpool_ = VK_NULL_HANDLE;
     VkDescriptorSet dsets_[2]{};
-    VkShaderModule dsSM_ = VK_NULL_HANDLE, wpSM_ = VK_NULL_HANDLE;
+    VkShaderModule dsSM_ = VK_NULL_HANDLE, wpSMRaw_ = VK_NULL_HANDLE, wpSMSharp_ = VK_NULL_HANDLE;
     VkDescriptorSetLayout dsDSL_ = VK_NULL_HANDLE, wpDSL_ = VK_NULL_HANDLE;
     VkPipelineLayout dsPL_ = VK_NULL_HANDLE, wpPL_ = VK_NULL_HANDLE;
-    VkPipeline dsPipe_ = VK_NULL_HANDLE, wpPipe_ = VK_NULL_HANDLE;
+    VkPipeline dsPipe_ = VK_NULL_HANDLE, wpPipeRaw_ = VK_NULL_HANDLE, wpPipeSharp_ = VK_NULL_HANDLE;
     VkCommandPool cmdPool_ = VK_NULL_HANDLE;
     VkCommandBuffer cmdDs_ = VK_NULL_HANDLE, cmdWp_ = VK_NULL_HANDLE, cmdXfer_ = VK_NULL_HANDLE;
 
@@ -705,7 +706,14 @@ private:
         };
 
         mkPipe(downscale_tex_spv, sizeof(downscale_tex_spv), 3, dsB, sizeof(DownscalePC), dsSM_, dsDSL_, dsPL_, dsPipe_);
-        mkPipe(warp_upscale_spv, sizeof(warp_upscale_spv), 4, wpB, sizeof(WarpPC), wpSM_, wpDSL_, wpPL_, wpPipe_);
+        mkPipe(warp_raw_spv, sizeof(warp_raw_spv), 4, wpB, sizeof(WarpPC), wpSMRaw_, wpDSL_, wpPL_, wpPipeRaw_);
+        {
+            VkShaderModuleCreateInfo smci{VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO, nullptr, 0, sizeof(warp_sharp_spv), warp_sharp_spv};
+            vkCreateShaderModule_(dev_, &smci, nullptr, &wpSMSharp_);
+            VkPipelineShaderStageCreateInfo st{VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, nullptr, 0, VK_SHADER_STAGE_COMPUTE_BIT, wpSMSharp_, "main", nullptr};
+            VkComputePipelineCreateInfo cpci{VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO, nullptr, 0, st, wpPL_, VK_NULL_HANDLE, -1};
+            vkCreateComputePipelines_(dev_, VK_NULL_HANDLE, 1, &cpci, nullptr, &wpPipeSharp_);
+        }
 
         VkDescriptorPoolSize poolSizes[3] = {
             {VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 4},
@@ -771,7 +779,7 @@ private:
         VkCommandBufferBeginInfo cbbi{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO, nullptr, 0, nullptr};
         vkBeginCommandBuffer_(cmdWp_, &cbbi);
         WarpPC wpPC{inW_, inH_, outW_, outH_, flowW_, flowH_, sharpness, sceneCut};
-        vkCmdBindPipeline_(cmdWp_, VK_PIPELINE_BIND_POINT_COMPUTE, wpPipe_);
+        vkCmdBindPipeline_(cmdWp_, VK_PIPELINE_BIND_POINT_COMPUTE, (sharpness > 0.001f) ? wpPipeSharp_ : wpPipeRaw_);
         vkCmdBindDescriptorSets_(cmdWp_, VK_PIPELINE_BIND_POINT_COMPUTE, wpPL_, 0, 1, &dsets_[1], 0, nullptr);
         vkCmdPushConstants_(cmdWp_, wpPL_, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(wpPC), &wpPC);
         vkCmdDispatch_(cmdWp_, (outW_ + 15) / 16, (outH_ + 15) / 16, 1);

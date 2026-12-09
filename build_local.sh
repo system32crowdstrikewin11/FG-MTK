@@ -7,7 +7,8 @@ mkdir -p "$BUILD_DIR" "$ROOT_DIR/core/include"
 
 echo "[1/2] Compiling GLSL compute shaders -> SPIR-V headers..."
 glslangValidator -V --vn downscale_tex_spv "$ROOT_DIR/core/shaders/downscale_tex.comp" -o "$ROOT_DIR/core/include/downscale_tex.spv.h"
-glslangValidator -V --vn warp_upscale_spv  "$ROOT_DIR/core/shaders/warp_upscale.comp"  -o "$ROOT_DIR/core/include/warp_upscale.spv.h"
+glslangValidator -V -DUSE_RCAS=0 --vn warp_raw_spv "$ROOT_DIR/core/shaders/warp_upscale.comp" -o "$ROOT_DIR/core/include/warp_raw.spv.h"
+glslangValidator -V -DUSE_RCAS=1 --vn warp_sharp_spv "$ROOT_DIR/core/shaders/warp_upscale.comp" -o "$ROOT_DIR/core/include/warp_sharp.spv.h"
 
 echo "[2/2] Compiling native arm64-v8a binaries (Android API 34 Bionic target)..."
 CXX_FLAGS=(
