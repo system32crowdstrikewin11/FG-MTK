@@ -16,5 +16,18 @@ static inline void dl_AHardwareBuffer_release(AHardwareBuffer* buf) {
         dlsym(ahwb_lib(), "AHardwareBuffer_release")) : nullptr;
     if (fn) fn(buf);
 }
-#define AHardwareBuffer_allocate dl_AHardwareBuffer_allocate
-#define AHardwareBuffer_release  dl_AHardwareBuffer_release
+static inline int dl_AHardwareBuffer_sendHandleToUnixSocket(const AHardwareBuffer* buf, int socketFd) {
+    static auto fn = ahwb_lib() ? reinterpret_cast<int(*)(const AHardwareBuffer*, int)>(
+        dlsym(ahwb_lib(), "AHardwareBuffer_sendHandleToUnixSocket")) : nullptr;
+    return fn ? fn(buf, socketFd) : -1;
+}
+static inline int dl_AHardwareBuffer_recvHandleFromUnixSocket(int socketFd, AHardwareBuffer** outBuf) {
+    static auto fn = ahwb_lib() ? reinterpret_cast<int(*)(int, AHardwareBuffer**)>(
+        dlsym(ahwb_lib(), "AHardwareBuffer_recvHandleFromUnixSocket")) : nullptr;
+    return fn ? fn(socketFd, outBuf) : -1;
+}
+
+#define AHardwareBuffer_allocate                 dl_AHardwareBuffer_allocate
+#define AHardwareBuffer_release                  dl_AHardwareBuffer_release
+#define AHardwareBuffer_sendHandleToUnixSocket   dl_AHardwareBuffer_sendHandleToUnixSocket
+#define AHardwareBuffer_recvHandleFromUnixSocket dl_AHardwareBuffer_recvHandleFromUnixSocket
