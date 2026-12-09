@@ -9,8 +9,8 @@ layout(push_constant) uniform Params {
     uint outH;
     uint flowW;
     uint flowH;
-    float sharpness;   // 0.0 = off, 0.01..1.0 = FSR1 RCAS strength
-    uint flags;        // bit 0: T1 passthrough, bit 1: split A/B wipe (Left=Raw, Right=FSR1)
+    float sharpness;   // 0.0..1.0
+    uint flags;        // bit 0: T1 passthrough, bit 1: split wipe, bits 3..4: upscaler (0=Off, 1=SGSR1, 2=FSR1)
 } pc;
 
 layout(binding = 0) uniform sampler2D tex0;
@@ -45,7 +45,38 @@ vec3 sampleSrc(vec2 uv, vec2 off0, vec2 off1, float mask, bool passthrough) {
     return mix(c0, c1, mask);
 }
 
-// AMD FSR 1 EASU directional edge accumulation
+// Fast mobile 5-tap SGSR v1 edge-directed reconstruction + fused RCAS (ultra-low latency)
+vec3 sgsr1Fast(vec2 uv, vec2 off0, vec2 off1, float mask, bool passthrough) {
+    vec2 stepUv = 1.0 / vec2(max(pc.inW, 1u), max(pc.inH, 1u));
+    vec3 c = sampleSrc(uv, off0, off1, mask, passthrough);
+    vec3 n = sampleSrc(uv + vec2(0.0, -stepUv.y), off0, off1, mask, passthrough);
+    vec3 s = sampleSrc(uv + vec2(0.0,  stepUv.y), off0, off1, mask, passthrough);
+    vec3 e = sampleSrc(uv + vec2( stepUv.x, 0.0), off0, off1, mask, passthrough);
+    vec3 w = sampleSrc(uv + vec2(-stepUv.x, 0.0), off0, off1, mask, passthrough);
+
+    float lC = luma(c), lN = luma(n), lS = luma(s), lE = luma(e), lW = luma(w);
+    float gH = abs(lW - lE);
+    float gV = abs(lN - lS);
+    float dir = clamp((gV - gH) / max(gH + gV, 1e-4), -1.0, 1.0);
+    float wH = 1.0 + 0.35 * dir;
+    float wV = 1.0 - 0.35 * dir;
+
+    // Fused directional contrast-adaptive sharpening
+    float mn4 = min(min(lN, lS), min(lE, lW));
+    float mx4 = max(max(lN, lS), max(lE, lW));
+    float hitMin = min(mn4, lC) / max(4.0 * mx4, 1e-4);
+    float hitMax = (1.0 - max(mx4, lC)) / max(4.0 * mn4 - 4.0, -1e-4);
+    float k = clamp(max(-hitMin, hitMax), -0.18, 0.0) * clamp(pc.sharpness, 0.0, 1.0);
+
+    vec3 neigh = (n + s) * wV + (e + w) * wH;
+    float denom = max(1.0 + 2.0 * (wV + wH) * k, 0.25);
+    vec3 outC = (c + neigh * k) / denom;
+
+    vec3 minRGB = min(c, min(min(n, s), min(e, w)));
+    vec3 maxRGB = max(c, max(max(n, s), max(e, w)));
+    return clamp(outC, minRGB * 0.94, maxRGB * 1.06);
+}
+
 void easuSet(inout vec2 dir, inout float len, vec2 pp, bool biS, bool biT, bool biU, bool biV,
              float lA, float lB, float lC, float lD, float lE) {
     float w = 0.0;
@@ -54,45 +85,36 @@ void easuSet(inout vec2 dir, inout float len, vec2 pp, bool biS, bool biT, bool 
     if (biU) w = (1.0 - pp.x) *        pp.y;
     if (biV) w =        pp.x  *        pp.y;
 
-    float dc = lD - lC;
-    float cb = lC - lB;
+    float dc = lD - lC, cb = lC - lB;
     float lenX = max(abs(dc), abs(cb));
     lenX = (lenX > 1e-4) ? (1.0 / lenX) : 0.0;
     float dirX = lD - lB;
     dir.x += dirX * w;
     lenX = clamp(abs(dirX) * lenX, 0.0, 1.0);
-    lenX *= lenX;
-    len += lenX * w;
+    len += (lenX * lenX) * w;
 
-    float ec = lE - lC;
-    float ca = lC - lA;
+    float ec = lE - lC, ca = lC - lA;
     float lenY = max(abs(ec), abs(ca));
     lenY = (lenY > 1e-4) ? (1.0 / lenY) : 0.0;
     float dirY = lE - lA;
     dir.y += dirY * w;
     lenY = clamp(abs(dirY) * lenY, 0.0, 1.0);
-    lenY *= lenY;
-    len += lenY * w;
+    len += (lenY * lenY) * w;
 }
 
 void easuTap(inout vec3 aC, inout float aW, vec2 off, vec2 dir, vec2 len2, float lob, float clp, vec3 c) {
-    vec2 v;
-    v.x = (off.x *  dir.x) + (off.y * dir.y);
-    v.y = (off.x * -dir.y) + (off.y * dir.x);
-    v *= len2;
+    vec2 v = vec2(off.x * dir.x + off.y * dir.y, off.x * -dir.y + off.y * dir.x) * len2;
     float d2 = min(dot(v, v), clp);
     float wB = 0.4 * d2 - 1.0;
     float wA = lob * d2 - 1.0;
-    wB *= wB;
-    wA *= wA;
-    wB = 1.5625 * wB - 0.5625;
-    float w = wB * wA;
+    wB = 1.5625 * (wB * wB) - 0.5625;
+    float w = wB * (wA * wA);
     aC += c * w;
     aW += w;
 }
 
-// True 12-tap AMD FSR 1 EASU Edge-Adaptive Spatial Upsampler
-vec3 fsr1Easu(vec2 uv, vec2 off0, vec2 off1, float mask, bool passthrough) {
+// 12-tap AMD FSR 1 EASU with zero-extra-tap fused RCAS sharpening
+vec3 fsr1EasuFused(vec2 uv, vec2 off0, vec2 off1, float mask, bool passthrough) {
     vec2 inSize = vec2(max(pc.inW, 1u), max(pc.inH, 1u));
     vec2 invIn = 1.0 / inSize;
     vec2 pp = uv * inSize - 0.5;
@@ -100,23 +122,18 @@ vec3 fsr1Easu(vec2 uv, vec2 off0, vec2 off1, float mask, bool passthrough) {
     vec2 f = pp - fp;
     vec2 p0 = (fp + 0.5) * invIn;
 
-    // 12-tap footprint:
-    //     b c
-    //   e f g h
-    //   i j k l
-    //     n o
-    vec3 b = sampleSrc(p0 + vec2( 0.0, -1.0) * invIn, off0, off1, mask, passthrough);
-    vec3 c = sampleSrc(p0 + vec2( 1.0, -1.0) * invIn, off0, off1, mask, passthrough);
-    vec3 e = sampleSrc(p0 + vec2(-1.0,  0.0) * invIn, off0, off1, mask, passthrough);
-    vec3 fC= sampleSrc(p0 + vec2( 0.0,  0.0) * invIn, off0, off1, mask, passthrough);
-    vec3 g = sampleSrc(p0 + vec2( 1.0,  0.0) * invIn, off0, off1, mask, passthrough);
-    vec3 h = sampleSrc(p0 + vec2( 2.0,  0.0) * invIn, off0, off1, mask, passthrough);
-    vec3 i = sampleSrc(p0 + vec2(-1.0,  1.0) * invIn, off0, off1, mask, passthrough);
-    vec3 j = sampleSrc(p0 + vec2( 0.0,  1.0) * invIn, off0, off1, mask, passthrough);
-    vec3 k = sampleSrc(p0 + vec2( 1.0,  1.0) * invIn, off0, off1, mask, passthrough);
-    vec3 l = sampleSrc(p0 + vec2( 2.0,  1.0) * invIn, off0, off1, mask, passthrough);
-    vec3 n = sampleSrc(p0 + vec2( 0.0,  2.0) * invIn, off0, off1, mask, passthrough);
-    vec3 o = sampleSrc(p0 + vec2( 1.0,  2.0) * invIn, off0, off1, mask, passthrough);
+    vec3 b  = sampleSrc(p0 + vec2( 0.0, -1.0) * invIn, off0, off1, mask, passthrough);
+    vec3 c  = sampleSrc(p0 + vec2( 1.0, -1.0) * invIn, off0, off1, mask, passthrough);
+    vec3 e  = sampleSrc(p0 + vec2(-1.0,  0.0) * invIn, off0, off1, mask, passthrough);
+    vec3 fC = sampleSrc(p0 + vec2( 0.0,  0.0) * invIn, off0, off1, mask, passthrough);
+    vec3 g  = sampleSrc(p0 + vec2( 1.0,  0.0) * invIn, off0, off1, mask, passthrough);
+    vec3 h  = sampleSrc(p0 + vec2( 2.0,  0.0) * invIn, off0, off1, mask, passthrough);
+    vec3 i  = sampleSrc(p0 + vec2(-1.0,  1.0) * invIn, off0, off1, mask, passthrough);
+    vec3 j  = sampleSrc(p0 + vec2( 0.0,  1.0) * invIn, off0, off1, mask, passthrough);
+    vec3 k  = sampleSrc(p0 + vec2( 1.0,  1.0) * invIn, off0, off1, mask, passthrough);
+    vec3 l  = sampleSrc(p0 + vec2( 2.0,  1.0) * invIn, off0, off1, mask, passthrough);
+    vec3 n  = sampleSrc(p0 + vec2( 0.0,  2.0) * invIn, off0, off1, mask, passthrough);
+    vec3 o  = sampleSrc(p0 + vec2( 1.0,  2.0) * invIn, off0, off1, mask, passthrough);
 
     float lb = luma(b), lc = luma(c), le = luma(e), lf = luma(fC);
     float lg = luma(g), lh = luma(h), li = luma(i), lj = luma(j);
@@ -130,13 +147,8 @@ vec3 fsr1Easu(vec2 uv, vec2 off0, vec2 off1, float mask, bool passthrough) {
     easuSet(dir, len, f, false, false, false, true,  lg, lj, lk, ll, lo);
 
     float dirR = dot(dir, dir);
-    if (dirR < 1e-5) {
-        dir = vec2(1.0, 0.0);
-    } else {
-        dir *= inversesqrt(dirR);
-    }
-    len *= 0.5;
-    len *= len;
+    dir = (dirR < 1e-5) ? vec2(1.0, 0.0) : (dir * inversesqrt(dirR));
+    len *= 0.5; len *= len;
     float stretch = 1.0 / max(abs(dir.x), abs(dir.y));
     vec2 len2 = vec2(1.0 + (stretch - 1.0) * len, 1.0 - 0.5 * len);
     float lob = 0.5 + ((0.25 - 0.04) - 0.5) * len;
@@ -160,35 +172,25 @@ vec3 fsr1Easu(vec2 uv, vec2 off0, vec2 off1, float mask, bool passthrough) {
     easuTap(aC, aW, vec2( 0.0,  2.0) - f, dir, len2, lob, clp, n);
     easuTap(aC, aW, vec2( 1.0,  2.0) - f, dir, len2, lob, clp, o);
 
-    return clamp(aC / max(aW, 1e-4), min4, max4);
-}
+    vec3 easu = clamp(aC / max(aW, 1e-4), min4, max4);
 
-// AMD FSR 1 RCAS (Robust Contrast-Adaptive Sharpening)
-vec3 fsr1Rcas(vec2 uv, vec2 off0, vec2 off1, float mask, bool passthrough, vec3 center) {
-    vec2 stepUv = 1.0 / vec2(max(pc.outW, 1u), max(pc.outH, 1u));
-    vec3 b = sampleSrc(uv + vec2(0.0, -stepUv.y), off0, off1, mask, passthrough);
-    vec3 d = sampleSrc(uv + vec2(-stepUv.x, 0.0), off0, off1, mask, passthrough);
-    vec3 f = sampleSrc(uv + vec2( stepUv.x, 0.0), off0, off1, mask, passthrough);
-    vec3 h = sampleSrc(uv + vec2(0.0,  stepUv.y), off0, off1, mask, passthrough);
-
-    float bL = luma(b), dL = luma(d), eL = luma(center), fL = luma(f), hL = luma(h);
-    float mn4 = min(min(bL, dL), min(fL, hL));
-    float mx4 = max(max(bL, dL), max(fL, hL));
-    float hitMin = min(mn4, eL) / max(4.0 * mx4, 1e-4);
-    float hitMax = (1.0 - max(mx4, eL)) / max(4.0 * mn4 - 4.0, -1e-4);
-    float lobe = max(-hitMin, hitMax);
-    float w = clamp(lobe, -0.1875, 0.0) * clamp(pc.sharpness, 0.0, 1.0);
-
-    vec3 outC = (center + (b + d + f + h) * w) / (1.0 + 4.0 * w);
-    vec3 minRGB = min(center, min(min(b, d), min(f, h)));
-    vec3 maxRGB = max(center, max(max(b, d), max(f, h)));
-    return clamp(outC, minRGB * 0.92, maxRGB * 1.08);
+    // Zero-extra-fetch RCAS using the already-loaded 4 center taps (fC, g, j, k)
+    if (pc.sharpness > 0.005) {
+        vec3 avg4 = 0.25 * (fC + g + j + k);
+        float cL = luma(easu);
+        float mnL = min(min(lf, lg), min(lj, lk));
+        float mxL = max(max(lf, lg), max(lj, lk));
+        float amp = clamp(min(mnL, 1.0 - mxL) / max(mxL, 1e-4), 0.0, 1.0);
+        float boost = clamp(pc.sharpness, 0.0, 1.0) * 0.55 * sqrt(amp);
+        easu = clamp(easu + (easu - avg4) * boost, min4 * 0.94, max4 * 1.06);
+    }
+    return easu;
 }
 
 void main() {
     bool passthrough = (pc.flags & 1u) != 0u;
     bool splitPreview = (pc.flags & 2u) != 0u;
-    bool doUpscale = (pc.inW < pc.outW) || (pc.inH < pc.outH);
+    uint upscaleMode = (pc.flags >> 3u) & 3u; // 0 = Off, 1 = SGSR v1, 2 = FSR 1 EASU
 
     vec2 off0 = vec2(0.0);
     vec2 off1 = vec2(0.0);
@@ -204,8 +206,8 @@ void main() {
         FlowSample f01 = readFlow(fp0 + ivec2(0, 1));
         FlowSample f11 = readFlow(fp0 + ivec2(1, 1));
 
-        vec2 mv0 = clamp(mix(mix(f00.mv0, f10.mv0, ff.x), mix(f01.mv0, f11.mv0, ff.x), ff.y), vec2(-28.0), vec2(28.0));
-        vec2 mv1 = clamp(mix(mix(f00.mv1, f10.mv1, ff.x), mix(f01.mv1, f11.mv1, ff.x), ff.y), vec2(-28.0), vec2(28.0));
+        vec2 mv0 = clamp(mix(mix(f00.mv0, f10.mv0, ff.x), mix(f01.mv0, f11.mv0, ff.x), ff.y), vec2(-18.0), vec2(18.0));
+        vec2 mv1 = clamp(mix(mix(f00.mv1, f10.mv1, ff.x), mix(f01.mv1, f11.mv1, ff.x), ff.y), vec2(-18.0), vec2(18.0));
         float logit = mix(mix(f00.maskLogit, f10.maskLogit, ff.x), mix(f01.maskLogit, f11.maskLogit, ff.x), ff.y);
         mask = 1.0 / (1.0 + exp(-clamp(logit, -6.0, 6.0)));
 
@@ -214,16 +216,14 @@ void main() {
         off1 = mv1 * uvScale;
     }
 
-    bool enableFsr = (!splitPreview) || (vUv.x >= 0.5);
+    bool enableUp = (!splitPreview) || (vUv.x >= 0.5);
     vec3 color;
-    if (enableFsr && doUpscale) {
-        color = fsr1Easu(vUv, off0, off1, mask, passthrough);
+    if (enableUp && upscaleMode == 1u) {
+        color = sgsr1Fast(vUv, off0, off1, mask, passthrough);
+    } else if (enableUp && upscaleMode == 2u) {
+        color = fsr1EasuFused(vUv, off0, off1, mask, passthrough);
     } else {
         color = sampleSrc(vUv, off0, off1, mask, passthrough);
-    }
-
-    if (enableFsr && pc.sharpness > 0.005) {
-        color = fsr1Rcas(vUv, off0, off1, mask, passthrough, color);
     }
 
     if (splitPreview && abs(vUv.x - 0.5) < 0.0014) {

@@ -181,7 +181,7 @@ public:
 
         bool passthroughT1 = (flags & FG_FLAG_PASSTHROUGH_T1) != 0u;
         bool useNpuFlow    = (flags & FG_FLAG_USE_NPU_FLOW) != 0u;
-        uint32_t shaderFlags = flags & (FG_FLAG_PASSTHROUGH_T1 | FG_FLAG_SPLIT_WIPE);
+        uint32_t shaderFlags = flags & (FG_FLAG_PASSTHROUGH_T1 | FG_FLAG_SPLIT_WIPE | (3u << 3u));
 
         VkDescriptorImageInfo im0{sampler_, t0.view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
         VkDescriptorImageInfo im1{sampler_, t1.view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};

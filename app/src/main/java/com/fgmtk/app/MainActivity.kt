@@ -26,6 +26,7 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateListOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
@@ -44,14 +45,25 @@ import top.yukonga.miuix.kmp.basic.TextButton
 import top.yukonga.miuix.kmp.theme.MiuixTheme
 import top.yukonga.miuix.kmp.theme.darkColorScheme
 import kotlin.concurrent.thread
+import kotlin.math.roundToInt
 
 class MainActivity : ComponentActivity() {
 
-    private val logs = mutableStateListOf("Ready. GPU Pyramid Flow + True FSR1 EASU/RCAS loaded.")
-    private var sharpness by mutableFloatStateOf(0.60f)
-    private var captureScale by mutableFloatStateOf(0.75f)
-    private var splitFsr by mutableStateOf(false)
+    private val logs = mutableStateListOf(
+        "Official Recommended profile active (Smooth GPU Flow + SGSR v1 + 75% -> 1080p).",
+        "Tip: To show PerfCat on top right now, toggle PerfCat overlay off & on after starting FG-MTK."
+    )
+
+    // Preset: 0 = Official Recommended, 1 = Performance, 2 = Quality, 3 = Custom
+    private var presetIdx by mutableIntStateOf(0)
+    private var targetMode by mutableIntStateOf(0)    // 0 = 2x FG, 1 = Upscale Only
     private var useNpuFlow by mutableStateOf(false)
+    private var upscaleMode by mutableIntStateOf(1)   // 0 = Off, 1 = SGSR v1, 2 = FSR 1
+    private var outCapDim by mutableIntStateOf(1920)  // 0 = Native, 1920 = 1080p, 1600 = 900p
+    private var captureScale by mutableFloatStateOf(0.75f)
+    private var sharpness by mutableFloatStateOf(0.55f)
+    private var splitFsr by mutableStateOf(false)
+
     private var selfTesting by mutableStateOf(false)
     private var overlayRunning by mutableStateOf(FgOverlayService.isRunning)
 
@@ -64,13 +76,17 @@ class MainActivity : ComponentActivity() {
                 putExtra(FgOverlayService.EXTRA_DATA, res.data)
                 putExtra(FgOverlayService.EXTRA_SHARPNESS, sharpness)
                 putExtra(FgOverlayService.EXTRA_CAPTURE_SCALE, captureScale)
+                putExtra(FgOverlayService.EXTRA_OUT_CAP, outCapDim)
+                putExtra(FgOverlayService.EXTRA_UPSCALE_MODE, upscaleMode)
+                putExtra(FgOverlayService.EXTRA_TARGET_MODE, targetMode)
                 putExtra(FgOverlayService.EXTRA_SPLIT_FSR, splitFsr)
                 putExtra(FgOverlayService.EXTRA_USE_NPU, useNpuFlow)
             }
             startForegroundService(svc)
             overlayRunning = true
-            val eng = if (useNpuFlow) "MDLA 5.0 NPU" else "GPU Pyramid Flow"
-            appendLog("Started Live 120Hz ($eng | ${(captureScale * 100).toInt()}%->100% | RCAS ${"%.2f".format(sharpness)} | Split=$splitFsr)")
+            val upName = when (upscaleMode) { 1 -> "SGSR v1"; 2 -> "FSR 1"; else -> "Off" }
+            val capName = if (outCapDim == 0) "Native" else "${outCapDim}p-cap"
+            appendLog("Started ${if (targetMode == 0) "2x FG" else "Upscale Only"} | $upName | ${(captureScale * 100).roundToInt()}% -> $capName")
         } else {
             appendLog("MediaProjection cancelled")
         }
@@ -88,6 +104,27 @@ class MainActivity : ComponentActivity() {
     override fun onResume() {
         super.onResume()
         overlayRunning = FgOverlayService.isRunning
+    }
+
+    private fun applyPreset(idx: Int) {
+        presetIdx = idx
+        when (idx) {
+            0 -> { // Official Recommended (best smoothness / latency / clarity balance)
+                targetMode = 0; useNpuFlow = false; upscaleMode = 1
+                outCapDim = 1920; captureScale = 0.75f; sharpness = 0.55f; splitFsr = false
+                appendLog("Profile: Official Recommended (Smooth Flow + SGSR v1 + 75%->1080p)")
+            }
+            1 -> { // Performance (lowest GPU load & latency)
+                targetMode = 0; useNpuFlow = false; upscaleMode = 1
+                outCapDim = 1600; captureScale = 0.67f; sharpness = 0.50f; splitFsr = false
+                appendLog("Profile: Performance (Smooth Flow + SGSR v1 + 67%->900p)")
+            }
+            2 -> { // Quality (Full Native output + 12-tap FSR 1 EASU)
+                targetMode = 0; useNpuFlow = false; upscaleMode = 2
+                outCapDim = 0; captureScale = 0.80f; sharpness = 0.65f; splitFsr = false
+                appendLog("Profile: Quality (Smooth Flow + FSR 1 EASU + 80%->Native)")
+            }
+        }
     }
 
     private fun appendLog(line: String) {
@@ -117,18 +154,46 @@ class MainActivity : ComponentActivity() {
                     color = Color(0xFFF3F4F6)
                 )
                 Text(
-                    text = "Dimensity 8300 · Pyramid Flow / MDLA 5.0 + FSR1 EASU · SDK 36",
+                    text = "Dimensity 8300 · Smooth Flow / MDLA 5.0 · SGSR v1 / FSR 1 · SDK 36",
                     fontSize = 12.sp,
                     color = Color(0xFF9CA3AF)
                 )
             }
 
+            // 1. Official Recommended & Presets
             Card(
                 modifier = Modifier.fillMaxWidth(),
-                insideMargin = PaddingValues(16.dp)
+                insideMargin = PaddingValues(14.dp)
             ) {
                 Text(
-                    text = "Optical Flow Backend",
+                    text = "Config Profile",
+                    fontSize = 14.sp,
+                    fontWeight = FontWeight.Medium,
+                    color = Color(0xFFF3F4F6)
+                )
+                Spacer(modifier = Modifier.height(8.dp))
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    listOf("Official", "Perf", "Quality", "Custom").forEachIndexed { idx, label ->
+                        TextButton(
+                            text = label,
+                            onClick = { if (idx < 3) applyPreset(idx) else presetIdx = 3 },
+                            modifier = Modifier.weight(1f),
+                            colors = if (presetIdx == idx) ButtonDefaults.textButtonColorsPrimary() else ButtonDefaults.textButtonColors()
+                        )
+                    }
+                }
+            }
+
+            // 2. Target Mode & Flow Backend
+            Card(
+                modifier = Modifier.fillMaxWidth(),
+                insideMargin = PaddingValues(14.dp)
+            ) {
+                Text(
+                    text = "Target Mode & Flow Engine",
                     fontSize = 14.sp,
                     fontWeight = FontWeight.Medium,
                     color = Color(0xFFF3F4F6)
@@ -139,33 +204,124 @@ class MainActivity : ComponentActivity() {
                     horizontalArrangement = Arrangement.spacedBy(8.dp)
                 ) {
                     TextButton(
-                        text = "GPU Flow (Smooth)",
-                        onClick = { useNpuFlow = false },
+                        text = "2x Frame Gen",
+                        onClick = { targetMode = 0; presetIdx = 3 },
                         modifier = Modifier.weight(1f),
-                        colors = if (!useNpuFlow) ButtonDefaults.textButtonColorsPrimary() else ButtonDefaults.textButtonColors()
+                        colors = if (targetMode == 0) ButtonDefaults.textButtonColorsPrimary() else ButtonDefaults.textButtonColors()
                     )
                     TextButton(
-                        text = "MDLA 5.0 (NPU)",
-                        onClick = { useNpuFlow = true },
+                        text = "Upscale Only",
+                        onClick = { targetMode = 1; presetIdx = 3 },
                         modifier = Modifier.weight(1f),
-                        colors = if (useNpuFlow) ButtonDefaults.textButtonColorsPrimary() else ButtonDefaults.textButtonColors()
+                        colors = if (targetMode == 1) ButtonDefaults.textButtonColorsPrimary() else ButtonDefaults.textButtonColors()
                     )
+                }
+                if (targetMode == 0) {
+                    Spacer(modifier = Modifier.height(8.dp))
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        TextButton(
+                            text = "GPU Flow (Clean)",
+                            onClick = { useNpuFlow = false; presetIdx = 3 },
+                            modifier = Modifier.weight(1f),
+                            colors = if (!useNpuFlow) ButtonDefaults.textButtonColorsPrimary() else ButtonDefaults.textButtonColors()
+                        )
+                        TextButton(
+                            text = "MDLA 5.0 (NPU)",
+                            onClick = { useNpuFlow = true; presetIdx = 3 },
+                            modifier = Modifier.weight(1f),
+                            colors = if (useNpuFlow) ButtonDefaults.textButtonColorsPrimary() else ButtonDefaults.textButtonColors()
+                        )
+                    }
                 }
             }
 
+            // 3. Upscaler & Dynamic Resolution
             Card(
                 modifier = Modifier.fillMaxWidth(),
-                insideMargin = PaddingValues(16.dp)
+                insideMargin = PaddingValues(14.dp)
             ) {
+                Text(
+                    text = "Upscaler Engine",
+                    fontSize = 14.sp,
+                    fontWeight = FontWeight.Medium,
+                    color = Color(0xFFF3F4F6)
+                )
+                Spacer(modifier = Modifier.height(8.dp))
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    listOf("Off", "SGSR v1", "FSR 1").forEachIndexed { idx, label ->
+                        TextButton(
+                            text = label,
+                            onClick = { upscaleMode = idx; presetIdx = 3 },
+                            modifier = Modifier.weight(1f),
+                            colors = if (upscaleMode == idx) ButtonDefaults.textButtonColorsPrimary() else ButtonDefaults.textButtonColors()
+                        )
+                    }
+                    TextButton(
+                        text = "FSR 3*",
+                        onClick = {
+                            appendLog("FSR 3 requires offline Vulkan layer hooking (planned after Option A root capture).")
+                        },
+                        modifier = Modifier.weight(1f)
+                    )
+                }
+
+                Spacer(modifier = Modifier.height(12.dp))
                 Row(
                     modifier = Modifier.fillMaxWidth(),
                     horizontalArrangement = Arrangement.SpaceBetween,
                     verticalAlignment = Alignment.CenterVertically
                 ) {
                     Text(
-                        text = "FSR 1 EASU + RCAS Sharpness",
-                        fontSize = 14.sp,
-                        fontWeight = FontWeight.Medium,
+                        text = "Render Scale (Dynamic)",
+                        fontSize = 13.sp,
+                        color = Color(0xFFF3F4F6)
+                    )
+                    Text(
+                        text = "${(captureScale * 100).roundToInt()}%",
+                        fontSize = 13.sp,
+                        color = Color(0xFF38BDF8)
+                    )
+                }
+                Spacer(modifier = Modifier.height(4.dp))
+                Slider(
+                    progress = ((captureScale - 0.50f) / 0.50f).coerceIn(0f, 1f),
+                    onProgressChange = { p ->
+                        captureScale = (0.50f + p * 0.50f).coerceIn(0.50f, 1.0f)
+                        presetIdx = 3
+                    },
+                    modifier = Modifier.fillMaxWidth()
+                )
+
+                Spacer(modifier = Modifier.height(8.dp))
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    listOf("Native" to 0, "1080p Cap" to 1920, "900p Cap" to 1600).forEach { (lbl, cap) ->
+                        TextButton(
+                            text = lbl,
+                            onClick = { outCapDim = cap; presetIdx = 3 },
+                            modifier = Modifier.weight(1f),
+                            colors = if (outCapDim == cap) ButtonDefaults.textButtonColorsPrimary() else ButtonDefaults.textButtonColors()
+                        )
+                    }
+                }
+
+                Spacer(modifier = Modifier.height(10.dp))
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Text(
+                        text = "RCAS Sharpness",
+                        fontSize = 13.sp,
                         color = Color(0xFFF3F4F6)
                     )
                     Text(
@@ -174,53 +330,27 @@ class MainActivity : ComponentActivity() {
                         color = Color(0xFF38BDF8)
                     )
                 }
-                Spacer(modifier = Modifier.height(6.dp))
+                Spacer(modifier = Modifier.height(4.dp))
                 Slider(
                     progress = sharpness,
-                    onProgressChange = { p -> sharpness = p.coerceIn(0f, 1f) },
+                    onProgressChange = { p -> sharpness = p.coerceIn(0f, 1f); presetIdx = 3 },
                     modifier = Modifier.fillMaxWidth()
                 )
-                Spacer(modifier = Modifier.height(10.dp))
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.spacedBy(8.dp)
-                ) {
-                    TextButton(
-                        text = "67% (1.5x)",
-                        onClick = { captureScale = 0.67f },
-                        modifier = Modifier.weight(1f),
-                        colors = if (captureScale < 0.70f) ButtonDefaults.textButtonColorsPrimary() else ButtonDefaults.textButtonColors()
-                    )
-                    TextButton(
-                        text = "75% (1.33x)",
-                        onClick = { captureScale = 0.75f },
-                        modifier = Modifier.weight(1f),
-                        colors = if (captureScale in 0.70f..0.90f) ButtonDefaults.textButtonColorsPrimary() else ButtonDefaults.textButtonColors()
-                    )
-                    TextButton(
-                        text = "100% Native",
-                        onClick = { captureScale = 1.0f },
-                        modifier = Modifier.weight(1f),
-                        colors = if (captureScale > 0.90f) ButtonDefaults.textButtonColorsPrimary() else ButtonDefaults.textButtonColors()
-                    )
-                }
                 Spacer(modifier = Modifier.height(8.dp))
                 TextButton(
-                    text = if (splitFsr) "Split A/B Wipe: ON (Left=Raw | Right=FSR1)" else "Split A/B Wipe: OFF (Full Screen)",
-                    onClick = {
-                        splitFsr = !splitFsr
-                        if (splitFsr && sharpness < 0.35f) sharpness = 0.70f
-                    },
+                    text = if (splitFsr) "Split A/B Wipe: ON (Right=Upscaled)" else "Split A/B Wipe: OFF",
+                    onClick = { splitFsr = !splitFsr; presetIdx = 3 },
                     modifier = Modifier.fillMaxWidth()
                 )
             }
 
+            // 4. Actions
             Card(
                 modifier = Modifier.fillMaxWidth(),
-                insideMargin = PaddingValues(16.dp)
+                insideMargin = PaddingValues(14.dp)
             ) {
                 TextButton(
-                    text = if (selfTesting) "Running Zero-Copy Self-Test..." else "Run 75%->1080p Zero-Copy Self-Test",
+                    text = if (selfTesting) "Running Zero-Copy Self-Test..." else "Run 75%->1080p Self-Test",
                     onClick = { if (!selfTesting) runSelfTest() },
                     enabled = !selfTesting,
                     modifier = Modifier.fillMaxWidth(),
@@ -244,6 +374,7 @@ class MainActivity : ComponentActivity() {
                 )
             }
 
+            // 5. Telemetry Log
             Card(
                 modifier = Modifier.fillMaxWidth(),
                 insideMargin = PaddingValues(14.dp)
@@ -299,7 +430,8 @@ class MainActivity : ComponentActivity() {
                 val b1 = HardwareBuffer.create(inW, inH, HardwareBuffer.RGBA_8888, 1, usage)
                 val bO = HardwareBuffer.create(outW, outH, HardwareBuffer.RGBA_8888, 1, usage)
 
-                val stepFlags = if (useNpuFlow) FgOverlayService.FLAG_USE_NPU_FLOW else 0
+                val stepFlags = (if (useNpuFlow) FgOverlayService.FLAG_USE_NPU_FLOW else 0) or
+                    FgOverlayService.packUpscaleBits(upscaleMode)
                 repeat(15) { FgNative.nativeStepBuffers(handle, b0, b1, bO, sharpness, stepFlags) }
 
                 val rtt = DoubleArray(100)
@@ -317,7 +449,8 @@ class MainActivity : ComponentActivity() {
                 }
 
                 eng.sort(); rtt.sort()
-                val tag = if (useNpuFlow) "MDLA 5.0 + FSR1" else "GPU Flow + FSR1"
+                val upName = when (upscaleMode) { 1 -> "SGSR1"; 2 -> "FSR1"; else -> "RAW" }
+                val tag = "${if (useNpuFlow) "MDLA" else "GPU Flow"}+$upName"
                 appendLog("$tag (1440x810->1080p):")
                 appendLog("  Engine : avg=${"%.3f".format(eng.average())} ms | min=${"%.3f".format(eng[0])} ms")
                 appendLog("  JNI RTT: avg=${"%.3f".format(rtt.average())} ms | ${"%.1f".format(1000.0 / rtt.average())} FPS")

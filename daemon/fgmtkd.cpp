@@ -221,9 +221,11 @@ int main(int argc, char** argv) {
                     label, avg, t.front(), t[95]);
     };
 
-    runBench("GPU Pyramid Flow + FSR1", 0u, 0.60f);
-    runBench("T1 Passthrough FSR1 EASU", FG_FLAG_PASSTHROUGH_T1, 0.60f);
-    runBench("MDLA 5.0 NPU + FSR1", FG_FLAG_USE_NPU_FLOW, 0.60f);
+    runBench("GPU Smooth Flow + SGSR1", (1u << 3u), 0.55f);
+    runBench("GPU Smooth Flow + FSR1",  (2u << 3u), 0.65f);
+    runBench("T1 Passthrough SGSR1",    FG_FLAG_PASSTHROUGH_T1 | (1u << 3u), 0.55f);
+    runBench("T1 Passthrough FSR1",     FG_FLAG_PASSTHROUGH_T1 | (2u << 3u), 0.65f);
+    runBench("MDLA 5.0 NPU + SGSR1",    FG_FLAG_USE_NPU_FLOW | (1u << 3u), 0.55f);
 
     engine.destroyImportedImage(f0); engine.destroyImportedImage(f1); engine.destroyImportedImage(fO);
     AHardwareBuffer_release(b0); AHardwareBuffer_release(b1); AHardwareBuffer_release(bO);

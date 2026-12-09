@@ -13,6 +13,9 @@ layout(binding = 1) uniform sampler2D tex1;
 layout(std430, binding = 2) readonly buffer CoarseFlow { vec4 coarse[]; };
 layout(std430, binding = 3) writeonly buffer FlowTensor { uint flowFp16[]; };
 
+// Shared tile for deadlock-free spatial median + smoothing (eliminates block tearing)
+shared vec4 sFlow[16][16];
+
 float patchSad(vec2 uv, vec2 hUv, vec2 px) {
     vec2 u0 = clamp(uv - hUv, vec2(0.0), vec2(1.0));
     vec2 u1 = clamp(uv + hUv, vec2(0.0), vec2(1.0));
@@ -34,90 +37,124 @@ vec2 readCoarse(ivec2 c) {
     return coarse[uint(cc.y) * pc.coarseW + uint(cc.x)].xy;
 }
 
+float median5(float a, float b, float c, float d, float e) {
+    float t;
+    if (a > b) { t = a; a = b; b = t; }
+    if (c > d) { t = c; c = d; d = t; }
+    if (a > c) { t = a; a = c; c = t; }
+    if (b > d) { t = b; b = d; d = t; }
+    if (b > e) { t = b; b = e; e = t; }
+    if (b > c) { t = b; b = c; c = t; }
+    if (c > e) { t = c; c = e; e = t; }
+    return c;
+}
+
 void main() {
     uint gx = gl_GlobalInvocationID.x;
     uint gy = gl_GlobalInvocationID.y;
-    if (gx >= pc.flowW || gy >= pc.flowH) return;
+    uint lx = gl_LocalInvocationID.x;
+    uint ly = gl_LocalInvocationID.y;
+    bool inBounds = (gx < pc.flowW && gy < pc.flowH);
 
-    vec2 uv = (vec2(gx, gy) + 0.5) / vec2(pc.flowW, pc.flowH);
-    vec2 flowInv = 1.0 / vec2(pc.flowW, pc.flowH);
-    vec2 patchPx = flowInv * 1.25;
-
-    float err0 = patchSad(uv, vec2(0.0), patchPx);
     vec2 bestH = vec2(0.0);
-    float bestErr = err0;
-    float bestScore = err0;
+    float bestErr = 0.0;
+    float err0 = 0.0;
 
-    // 1. Spatial propagation from 5 coarse neighbors + zero-motion candidate
-    if (err0 > 0.016) {
-        ivec2 cp = ivec2(gx >> 1u, gy >> 1u);
-        vec2 cands[5];
-        cands[0] = readCoarse(cp);
-        cands[1] = readCoarse(cp + ivec2( 1,  0));
-        cands[2] = readCoarse(cp + ivec2(-1,  0));
-        cands[3] = readCoarse(cp + ivec2( 0,  1));
-        cands[4] = readCoarse(cp + ivec2( 0, -1));
+    if (inBounds) {
+        vec2 uv = (vec2(gx, gy) + 0.5) / vec2(pc.flowW, pc.flowH);
+        vec2 flowInv = 1.0 / vec2(pc.flowW, pc.flowH);
+        vec2 patchPx = flowInv * 1.4;
 
-        for (int i = 0; i < 5; ++i) {
-            vec2 h = cands[i];
-            float e = patchSad(uv, h * flowInv, patchPx);
-            float sc = e + 0.0020 * length(h);
-            if (sc < bestScore) {
-                bestScore = sc;
-                bestErr = e;
-                bestH = h;
-            }
-        }
+        err0 = patchSad(uv, vec2(0.0), patchPx);
+        bestErr = err0;
+        float bestScore = err0;
 
-        // 2. Local 5x5 refinement around winning coarse vector (+-1.5 flow pixels)
-        vec2 seedH = bestH;
-        const float fineStep = 0.75;
-        for (int dy = -2; dy <= 2; ++dy) {
-            for (int dx = -2; dx <= 2; ++dx) {
-                if (dx == 0 && dy == 0) continue;
-                vec2 h = seedH + vec2(float(dx), float(dy)) * fineStep;
+        if (err0 > 0.020) {
+            ivec2 cp = ivec2(gx >> 1u, gy >> 1u);
+            vec2 cands[5];
+            cands[0] = readCoarse(cp);
+            cands[1] = readCoarse(cp + ivec2( 1,  0));
+            cands[2] = readCoarse(cp + ivec2(-1,  0));
+            cands[3] = readCoarse(cp + ivec2( 0,  1));
+            cands[4] = readCoarse(cp + ivec2( 0, -1));
+
+            for (int i = 0; i < 5; ++i) {
+                vec2 h = cands[i];
                 float e = patchSad(uv, h * flowInv, patchPx);
-                float sc = e + 0.0020 * length(h);
+                float sc = e + 0.0030 * length(h);
                 if (sc < bestScore) {
                     bestScore = sc;
                     bestErr = e;
                     bestH = h;
                 }
             }
+
+            // Fast 3x3 local refinement (+-1.0 flow px)
+            vec2 seedH = bestH;
+            for (int dy = -1; dy <= 1; ++dy) {
+                for (int dx = -1; dx <= 1; ++dx) {
+                    if (dx == 0 && dy == 0) continue;
+                    vec2 h = seedH + vec2(float(dx), float(dy));
+                    float e = patchSad(uv, h * flowInv, patchPx);
+                    float sc = e + 0.0030 * length(h);
+                    if (sc < bestScore) {
+                        bestScore = sc;
+                        bestErr = e;
+                        bestH = h;
+                    }
+                }
+            }
+
+            // Sub-pixel parabolic refinement
+            float sub = 0.5;
+            float exL = patchSad(uv, (bestH + vec2(-sub, 0.0)) * flowInv, patchPx);
+            float exR = patchSad(uv, (bestH + vec2( sub, 0.0)) * flowInv, patchPx);
+            float eyU = patchSad(uv, (bestH + vec2(0.0, -sub)) * flowInv, patchPx);
+            float eyD = patchSad(uv, (bestH + vec2(0.0,  sub)) * flowInv, patchPx);
+            bestH.x += clamp(0.5 * (exL - exR) / max(exL + exR - 2.0 * bestErr, 1e-4), -0.5, 0.5) * sub;
+            bestH.y += clamp(0.5 * (eyU - eyD) / max(eyU + eyD - 2.0 * bestErr, 1e-4), -0.5, 0.5) * sub;
         }
 
-        // 3. Sub-pixel parabolic refinement along X & Y
-        float sub = 0.5;
-        float exL = patchSad(uv, (bestH + vec2(-sub, 0.0)) * flowInv, patchPx);
-        float exR = patchSad(uv, (bestH + vec2( sub, 0.0)) * flowInv, patchPx);
-        float eyU = patchSad(uv, (bestH + vec2(0.0, -sub)) * flowInv, patchPx);
-        float eyD = patchSad(uv, (bestH + vec2(0.0,  sub)) * flowInv, patchPx);
-        float dxDen = max(exL + exR - 2.0 * bestErr, 1e-4);
-        float dyDen = max(eyU + eyD - 2.0 * bestErr, 1e-4);
-        bestH.x += clamp(0.5 * (exL - exR) / dxDen, -0.5, 0.5) * sub;
-        bestH.y += clamp(0.5 * (eyU - eyD) / dyDen, -0.5, 0.5) * sub;
+        // Smooth confidence gate (prevents random vectors on flat glows / static UI)
+        float improve = clamp((err0 - bestErr) / max(err0, 0.025), 0.0, 1.0);
+        float conf = smoothstep(0.020, 0.065, err0)
+                   * smoothstep(0.18, 0.48, improve)
+                   * (1.0 - smoothstep(0.09, 0.20, bestErr));
+        bestH *= conf;
     }
 
-    // 4. Static HUD / Disocclusion / Scene-Cut guard
-    float maskLogit = 0.0;
-    vec2 mv0 = -2.0 * bestH;
-    vec2 mv1 = -2.0 * bestH;
+    // Store raw gated vector into shared memory and synchronize all threads in workgroup
+    sFlow[ly][lx] = vec4(bestH.x, bestH.y, bestErr, err0);
+    barrier();
+    if (!inBounds) return;
 
-    if (err0 <= 0.018 || bestErr >= err0 * 0.92) {
-        // Static pixel or no motion improvement -> lock steady
-        mv0 = vec2(0.0);
-        mv1 = vec2(0.0);
-        maskLogit = (err0 > 0.16) ? 4.0 : 0.0;
-    } else if (bestErr > 0.18) {
-        // Occlusion / disocclusion / fast scene cut -> bias cleanly toward T1 instead of smearing
-        mv0 = vec2(0.0);
-        mv1 = vec2(0.0);
-        maskLogit = 4.0;
-    }
+    int maxLx = min(15, int(pc.flowW) - 1 - int(gl_WorkGroupID.x * 16u));
+    int maxLy = min(15, int(pc.flowH) - 1 - int(gl_WorkGroupID.y * 16u));
+    int ilx = int(lx);
+    int ily = int(ly);
+
+    vec4 cC = sFlow[ily][ilx];
+    vec4 cL = sFlow[ily][max(ilx - 1, 0)];
+    vec4 cR = sFlow[ily][min(ilx + 1, maxLx)];
+    vec4 cU = sFlow[max(ily - 1, 0)][ilx];
+    vec4 cD = sFlow[min(ily + 1, maxLy)][ilx];
+
+    // 5-tap spatial median rejects single-block outlier spikes cleanly
+    vec2 medH = vec2(
+        median5(cC.x, cL.x, cR.x, cU.x, cD.x),
+        median5(cC.y, cL.y, cR.y, cU.y, cD.y)
+    );
+    // Gentle spatial blend with cardinal neighbors to smooth vector gradients
+    vec2 avgH = (cC.xy * 2.0 + cL.xy + cR.xy + cU.xy + cD.xy) * (1.0 / 6.0);
+    vec2 smoothH = mix(medH, avgH, 0.35);
+
+    // Smooth disocclusion / scene-cut mask (no hard binary transitions)
+    float maskLogit = smoothstep(0.11, 0.24, cC.z) * 3.8;
+    vec2 mv = clamp(-2.0 * smoothH, vec2(-18.0), vec2(18.0));
 
     uint base = (gy * pc.flowW + gx) * 4u;
-    flowFp16[base + 0u] = packHalf2x16(mv0);
-    flowFp16[base + 1u] = packHalf2x16(mv1);
-    flowFp16[base + 2u] = packHalf2x16(vec2(maskLogit, bestErr));
+    flowFp16[base + 0u] = packHalf2x16(mv);
+    flowFp16[base + 1u] = packHalf2x16(mv);
+    flowFp16[base + 2u] = packHalf2x16(vec2(maskLogit, cC.z));
     flowFp16[base + 3u] = 0u;
 }
