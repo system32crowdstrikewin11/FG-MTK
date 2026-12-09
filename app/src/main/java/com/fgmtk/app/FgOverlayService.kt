@@ -166,8 +166,12 @@ class FgOverlayService : Service() {
                     lastMidPresentedNs = frameTimeNanos
                     val next = presentQueue.firstOrNull()
                     if (next != null && !next.isSynth) {
-                        val halfNs = (smoothedDtNs / 2L).coerceIn(6_000_000L, 22_000_000L)
-                        next.earliestShowNs = frameTimeNanos + halfNs - 2_800_000L
+                        val targetDelay = if (smoothedDtNs <= 21_000_000L) {
+                            4_000_000L // >=48 FPS input: always land T1 on the immediate next 8.33ms 120Hz VSYNC
+                        } else {
+                            (smoothedDtNs / 2L - 2_800_000L).coerceIn(4_000_000L, 20_000_000L)
+                        }
+                        next.earliestShowNs = frameTimeNanos + targetDelay
                     }
                 }
             }
@@ -349,8 +353,9 @@ class FgOverlayService : Service() {
             } else 1.0f
             val outW = max(64, ((surfW * outScale).toInt() / 8) * 8)
             val outH = max(64, ((surfH * outScale).toInt() / 8) * 8)
-            val capW = max(64, ((outW * captureScale).toInt() / 8) * 8)
-            val capH = max(64, ((outH * captureScale).toInt() / 8) * 8)
+            val effScale = if (upscaleMode == 0) 1.0f else captureScale
+            val capW = max(64, ((outW * effScale).toInt() / 8) * 8)
+            val capH = max(64, ((outH * effScale).toInt() / 8) * 8)
 
             val surface = holder.surface
             try {
@@ -519,7 +524,9 @@ class FgOverlayService : Service() {
                         // Push T0.5 immediately so Choreographer presents it without waiting on T1 upscaling
                         synchronized(presentLock) {
                             smoothedDtNs = ((smoothedDtNs * 4L) + dtNs) / 5L
-                            if (presentQueue.size >= 2) clearPresentQueueLocked()
+                            while (presentQueue.size >= 3) {
+                                presentQueue.removeFirst().release()
+                            }
                             presentQueue.addLast(QueuedFrame(outMid, null, true, 0L))
                         }
 
@@ -538,8 +545,8 @@ class FgOverlayService : Service() {
 
                         synchronized(presentLock) {
                             val midStillQueued = presentQueue.any { it.isSynth }
-                            val halfNs = (smoothedDtNs / 2L).coerceIn(6_000_000L, 22_000_000L)
-                            val dueNs = if (midStillQueued) Long.MAX_VALUE else (lastMidPresentedNs + halfNs - 2_800_000L)
+                            val targetDelay = if (smoothedDtNs <= 21_000_000L) 4_000_000L else (smoothedDtNs / 2L - 2_800_000L).coerceIn(4_000_000L, 20_000_000L)
+                            val dueNs = if (midStillQueued) Long.MAX_VALUE else (lastMidPresentedNs + targetDelay)
                             if (outReal != null) {
                                 presentQueue.addLast(QueuedFrame(outReal, null, false, dueNs))
                             } else {
