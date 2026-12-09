@@ -11,6 +11,9 @@ import android.graphics.Bitmap
 import android.graphics.Color
 import android.graphics.ColorSpace
 import android.graphics.PixelFormat
+import android.graphics.Paint
+import android.graphics.PorterDuff
+import android.graphics.PorterDuffXfermode
 import android.graphics.Rect
 import android.graphics.Typeface
 import android.hardware.HardwareBuffer
@@ -44,6 +47,7 @@ class FgOverlayService : Service() {
 
     private val mainHandler = Handler(Looper.getMainLooper())
     private val pipelineLock = Any()
+    private val blitPaint = Paint(Paint.FILTER_BITMAP_FLAG).apply { xfermode = PorterDuffXfermode(PorterDuff.Mode.SRC) }
 
     private var mediaProjection: MediaProjection? = null
     private var virtualDisplay: VirtualDisplay? = null
@@ -310,25 +314,26 @@ class FgOverlayService : Service() {
             val b1 = currImg.hardwareBuffer
             val surface = holder.surface
 
-            if (b0 != null && b1 != null && surface.isValid) {
-                val outBuf = ring[outRingIdx]
-                outRingIdx = (outRingIdx + 1) % ring.size
+            try {
+                if (b0 != null && b1 != null && surface.isValid) {
+                    val outBuf = ring[outRingIdx]
+                    outRingIdx = (outRingIdx + 1) % ring.size
 
-                val res = FgNative.nativeStepBuffers(daemonHandle, b0, b1, outBuf, sharpness, false)
-                if (res[0] == 0f) {
-                    val dstRect = Rect(0, 0, curSurfW, curSurfH)
-                    drawHwBuffer(surface, outBuf, srgb, dstRect)
-                    outFramesInWindow++
+                    val res = FgNative.nativeStepBuffers(daemonHandle, b0, b1, outBuf, sharpness, false)
+                    if (res[0] == 0f) {
+                        val dstRect = Rect(0, 0, curSurfW, curSurfH)
+                        drawHwBuffer(surface, outBuf, srgb, dstRect)
+                        outFramesInWindow++
 
-                    val synthMs = res[1].toDouble()
-                    val targetHalfMs = min(14.0, max(2.0, dtMs * 0.5))
-                    val sleepMs = (targetHalfMs - synthMs).toLong()
-                    if (sleepMs in 1..12) {
-                        try { Thread.sleep(sleepMs) } catch (_: InterruptedException) {}
-                    }
-                    drawHwBuffer(surface, b1, srgb, dstRect)
-                    outFramesInWindow++
-                    inFramesInWindow++
+                        val synthMs = res[1].toDouble()
+                        val targetHalfMs = min(14.0, max(2.0, dtMs * 0.5))
+                        val sleepMs = (targetHalfMs - synthMs).toLong()
+                        if (sleepMs in 1..12) {
+                            try { Thread.sleep(sleepMs) } catch (_: InterruptedException) {}
+                        }
+                        drawHwBuffer(surface, b1, srgb, dstRect)
+                        outFramesInWindow++
+                        inFramesInWindow++
 
                     val winSec = (System.nanoTime() - fpsWindowStartNs) / 1_000_000_000.0
                     if (winSec >= 0.5) {
@@ -343,6 +348,10 @@ class FgOverlayService : Service() {
                         outFramesInWindow = 0
                     }
                 }
+                }
+            } finally {
+                b0?.close()
+                b1?.close()
             }
             prev.close()
             prevImage = currImg
@@ -353,7 +362,7 @@ class FgOverlayService : Service() {
         val bmp = Bitmap.wrapHardwareBuffer(buf, cs) ?: return
         val canvas = surface.lockHardwareCanvas()
         try {
-            canvas.drawBitmap(bmp, null, dstRect, null)
+            canvas.drawBitmap(bmp, null, dstRect, blitPaint)
         } finally {
             surface.unlockCanvasAndPost(canvas)
         }

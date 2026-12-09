@@ -15,8 +15,12 @@
 
 #include "fgmtk_model.hpp"
 #include "downscale_tex.spv.h"
-#include "warp_raw.spv.h"
-#include "warp_sharp.spv.h"
+#include "fullscreen_vert.spv.h"
+#include "warp_frag.spv.h"
+
+#ifndef VK_QUEUE_FAMILY_EXTERNAL
+#define VK_QUEUE_FAMILY_EXTERNAL (~1U)
+#endif
 
 #ifndef VK_ANDROID_EXTERNAL_MEMORY_ANDROID_HARDWARE_BUFFER_EXTENSION_NAME
 #define VK_ANDROID_EXTERNAL_MEMORY_ANDROID_HARDWARE_BUFFER_EXTENSION_NAME "VK_ANDROID_external_memory_android_hardware_buffer"
@@ -77,6 +81,9 @@ public:
         VkImage img = VK_NULL_HANDLE;
         VkDeviceMemory mem = VK_NULL_HANDLE;
         VkImageView view = VK_NULL_HANDLE;
+        VkFramebuffer fb = VK_NULL_HANDLE;
+        uint32_t width = 0;
+        uint32_t height = 0;
     };
 
     bool init(uint32_t inW, uint32_t inH, uint32_t outW, uint32_t outH,
@@ -97,9 +104,13 @@ public:
         return true;
     }
 
-    // Zero-copy import of an external AHardwareBuffer (e.g., from AImageReader) as a VkImage
+    // Zero-copy import of external AHardwareBuffer as VkImage (+ VkFramebuffer for AFBC color output)
     bool importAHardwareBufferImage(AHardwareBuffer* ahwb, uint32_t w, uint32_t h,
                                     VkImageUsageFlags usage, ImportedFrame& out) {
+        out = {};
+        out.width = w;
+        out.height = h;
+
         VkAndroidHardwareBufferPropertiesANDROID props{
             VK_STRUCTURE_TYPE_ANDROID_HARDWARE_BUFFER_PROPERTIES_ANDROID, nullptr, 0, 0
         };
@@ -134,43 +145,52 @@ public:
             VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO, nullptr, 0, out.img, VK_IMAGE_VIEW_TYPE_2D,
             VK_FORMAT_R8G8B8A8_UNORM, {}, {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1}
         };
-        return vkCreateImageView_(dev_, &ivci, nullptr, &out.view) == VK_SUCCESS;
+        if (vkCreateImageView_(dev_, &ivci, nullptr, &out.view) != VK_SUCCESS) return false;
+
+        if (usage & VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT) {
+            VkFramebufferCreateInfo fbci{
+                VK_STRUCTURE_TYPE_FRAMEBUFFER_CREATE_INFO, nullptr, 0,
+                renderPass_, 1, &out.view, w, h, 1
+            };
+            if (vkCreateFramebuffer_(dev_, &fbci, nullptr, &out.fb) != VK_SUCCESS) return false;
+        }
+        return true;
     }
 
     void destroyImportedImage(ImportedFrame& f) {
         if (!dev_) return;
+        if (f.fb) vkDestroyFramebuffer_(dev_, f.fb, nullptr);
         if (f.view) vkDestroyImageView_(dev_, f.view, nullptr);
         if (f.img) vkDestroyImage_(dev_, f.img, nullptr);
         if (f.mem) vkFreeMemory_(dev_, f.mem, nullptr);
         f = {};
     }
 
-    // Bind T0, T1, and Out VkImageViews directly (zero-copy) and run fence-chained synthesis
-    bool synthesizeZeroCopy(VkImageView t0View, VkImageView t1View, VkImageView outView,
+    bool synthesizeZeroCopy(const ImportedFrame& t0, const ImportedFrame& t1, const ImportedFrame& out,
                             float sharpness, bool sceneCut, LiveStepStats* stats = nullptr) {
+        if (!t0.view || !t1.view || !out.fb) return false;
         auto tStart = std::chrono::steady_clock::now();
 
-        VkDescriptorImageInfo im0{sampler_, t0View, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
-        VkDescriptorImageInfo im1{sampler_, t1View, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
-        VkDescriptorImageInfo imO{VK_NULL_HANDLE, outView, VK_IMAGE_LAYOUT_GENERAL};
+        VkDescriptorImageInfo im0{sampler_, t0.view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
+        VkDescriptorImageInfo im1{sampler_, t1.view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
         VkDescriptorBufferInfo bLow{sharedLow_.buf, 0, lowBytes_};
         VkDescriptorBufferInfo bFlow{sharedFlow_.buf, 0, flowBytes_};
 
-        VkWriteDescriptorSet writes[7] = {
+        VkWriteDescriptorSet writes[6] = {
             {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, dsets_[0], 0, 0, 1, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, &im0, nullptr, nullptr},
             {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, dsets_[0], 1, 0, 1, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, &im1, nullptr, nullptr},
             {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, dsets_[0], 2, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, nullptr, &bLow, nullptr},
             {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, dsets_[1], 0, 0, 1, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, &im0, nullptr, nullptr},
             {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, dsets_[1], 1, 0, 1, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, &im1, nullptr, nullptr},
-            {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, dsets_[1], 2, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, nullptr, &bFlow, nullptr},
-            {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, dsets_[1], 3, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, &imO, nullptr, nullptr}
+            {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, dsets_[1], 2, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, nullptr, &bFlow, nullptr}
         };
-        vkUpdateDescriptorSets_(dev_, 7, writes, 0, nullptr);
-        recordWarpCmd(sharpness, sceneCut ? 1u : 0u);
+        vkUpdateDescriptorSets_(dev_, 6, writes, 0, nullptr);
+
+        recordDownscaleCmd(t0.img, t1.img);
+        recordWarpCmd(t0.img, t1.img, out, sharpness, sceneCut ? 1u : 0u);
 
         bool fencedOk = false;
         if (!sceneCut && canFenceChain_) {
-            // 1. Submit Vulkan Downscale -> signal exportable semaphore -> export sync FD
             VkSubmitInfo subDs{VK_STRUCTURE_TYPE_SUBMIT_INFO, nullptr, 0, nullptr, nullptr, 1, &cmdDs_, 1, &semDsDone_};
             if (vkQueueSubmit_(queue_, 1, &subDs, VK_NULL_HANDLE) == VK_SUCCESS) {
                 int dsFd = -1;
@@ -179,7 +199,7 @@ public:
                     NeuronEvent* evIn = nullptr;
                     NeuronEvent* evOut = nullptr;
                     if (napi_.eventCreateFromFd(dsFd, &evIn) == NEURON_NO_ERROR) {
-                        close(dsFd); // Neuron dup'd the FD
+                        close(dsFd);
                         const NeuronEvent* deps[1] = {evIn};
                         if (napi_.execStartWithDeps(exec_, deps, 1, 0, &evOut) == NEURON_NO_ERROR && evOut) {
                             int npuFd = -1;
@@ -189,7 +209,7 @@ public:
                                     VK_SEMAPHORE_IMPORT_TEMPORARY_BIT, VK_EXTERNAL_SEMAPHORE_HANDLE_TYPE_SYNC_FD_BIT, npuFd
                                 };
                                 if (vkImportSemaphoreFdKHR_(dev_, &impFd) == VK_SUCCESS) {
-                                    VkPipelineStageFlags waitStage = VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT;
+                                    VkPipelineStageFlags waitStage = VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT;
                                     VkSubmitInfo subWp{VK_STRUCTURE_TYPE_SUBMIT_INFO, nullptr, 1, &semNpuDone_, &waitStage, 1, &cmdWp_, 0, nullptr};
                                     vkQueueSubmit_(queue_, 1, &subWp, VK_NULL_HANDLE);
                                     vkQueueWaitIdle_(queue_);
@@ -208,7 +228,7 @@ public:
                     }
                 }
             }
-            if (!fencedOk) canFenceChain_ = false; // Disable fence export if driver rejected it
+            if (!fencedOk) canFenceChain_ = false;
         }
 
         if (!fencedOk) {
@@ -249,7 +269,9 @@ public:
             vkDestroyCommandPool_(dev_, cmdPool_, nullptr);
             vkDestroyDescriptorPool_(dev_, dpool_, nullptr);
             vkDestroyPipeline_(dev_, dsPipe_, nullptr); vkDestroyPipelineLayout_(dev_, dsPL_, nullptr); vkDestroyDescriptorSetLayout_(dev_, dsDSL_, nullptr); vkDestroyShaderModule_(dev_, dsSM_, nullptr);
-            vkDestroyPipeline_(dev_, wpPipeRaw_, nullptr); vkDestroyPipeline_(dev_, wpPipeSharp_, nullptr); vkDestroyPipelineLayout_(dev_, wpPL_, nullptr); vkDestroyDescriptorSetLayout_(dev_, wpDSL_, nullptr); vkDestroyShaderModule_(dev_, wpSMRaw_, nullptr); vkDestroyShaderModule_(dev_, wpSMSharp_, nullptr);
+            vkDestroyPipeline_(dev_, wpGfxPipe_, nullptr); vkDestroyPipelineLayout_(dev_, wpPL_, nullptr); vkDestroyDescriptorSetLayout_(dev_, wpDSL_, nullptr);
+            vkDestroyShaderModule_(dev_, wpVertSM_, nullptr); vkDestroyShaderModule_(dev_, wpFragSM_, nullptr);
+            vkDestroyRenderPass_(dev_, renderPass_, nullptr);
             vkDestroyDevice_(dev_, nullptr);
         }
         if (instance_) vkDestroyInstance_(instance_, nullptr);
@@ -320,18 +342,19 @@ private:
     VkPhysicalDevice phys_ = VK_NULL_HANDLE;
     VkDevice dev_ = VK_NULL_HANDLE;
     VkQueue queue_ = VK_NULL_HANDLE;
-    uint32_t compQF_ = 0;
+    uint32_t gfxQF_ = 0;
     VkPhysicalDeviceMemoryProperties memProps_{};
 
     SharedBuffer sharedLow_{}, sharedFlow_{};
     VkSemaphore semDsDone_ = VK_NULL_HANDLE, semNpuDone_ = VK_NULL_HANDLE;
     VkSampler sampler_ = VK_NULL_HANDLE;
+    VkRenderPass renderPass_ = VK_NULL_HANDLE;
     VkDescriptorPool dpool_ = VK_NULL_HANDLE;
     VkDescriptorSet dsets_[2]{};
-    VkShaderModule dsSM_ = VK_NULL_HANDLE, wpSMRaw_ = VK_NULL_HANDLE, wpSMSharp_ = VK_NULL_HANDLE;
+    VkShaderModule dsSM_ = VK_NULL_HANDLE, wpVertSM_ = VK_NULL_HANDLE, wpFragSM_ = VK_NULL_HANDLE;
     VkDescriptorSetLayout dsDSL_ = VK_NULL_HANDLE, wpDSL_ = VK_NULL_HANDLE;
     VkPipelineLayout dsPL_ = VK_NULL_HANDLE, wpPL_ = VK_NULL_HANDLE;
-    VkPipeline dsPipe_ = VK_NULL_HANDLE, wpPipeRaw_ = VK_NULL_HANDLE, wpPipeSharp_ = VK_NULL_HANDLE;
+    VkPipeline dsPipe_ = VK_NULL_HANDLE, wpGfxPipe_ = VK_NULL_HANDLE;
     VkCommandPool cmdPool_ = VK_NULL_HANDLE;
     VkCommandBuffer cmdDs_ = VK_NULL_HANDLE, cmdWp_ = VK_NULL_HANDLE;
 
@@ -359,7 +382,12 @@ private:
     PFN_vkDestroyDescriptorSetLayout vkDestroyDescriptorSetLayout_ = nullptr;
     PFN_vkCreatePipelineLayout vkCreatePipelineLayout_ = nullptr;
     PFN_vkDestroyPipelineLayout vkDestroyPipelineLayout_ = nullptr;
+    PFN_vkCreateRenderPass vkCreateRenderPass_ = nullptr;
+    PFN_vkDestroyRenderPass vkDestroyRenderPass_ = nullptr;
+    PFN_vkCreateFramebuffer vkCreateFramebuffer_ = nullptr;
+    PFN_vkDestroyFramebuffer vkDestroyFramebuffer_ = nullptr;
     PFN_vkCreateComputePipelines vkCreateComputePipelines_ = nullptr;
+    PFN_vkCreateGraphicsPipelines vkCreateGraphicsPipelines_ = nullptr;
     PFN_vkDestroyPipeline vkDestroyPipeline_ = nullptr;
     PFN_vkCreateDescriptorPool vkCreateDescriptorPool_ = nullptr;
     PFN_vkDestroyDescriptorPool vkDestroyDescriptorPool_ = nullptr;
@@ -370,6 +398,12 @@ private:
     PFN_vkAllocateCommandBuffers vkAllocateCommandBuffers_ = nullptr;
     PFN_vkBeginCommandBuffer vkBeginCommandBuffer_ = nullptr;
     PFN_vkEndCommandBuffer vkEndCommandBuffer_ = nullptr;
+    PFN_vkCmdPipelineBarrier vkCmdPipelineBarrier_ = nullptr;
+    PFN_vkCmdBeginRenderPass vkCmdBeginRenderPass_ = nullptr;
+    PFN_vkCmdEndRenderPass vkCmdEndRenderPass_ = nullptr;
+    PFN_vkCmdSetViewport vkCmdSetViewport_ = nullptr;
+    PFN_vkCmdSetScissor vkCmdSetScissor_ = nullptr;
+    PFN_vkCmdDraw vkCmdDraw_ = nullptr;
     PFN_vkCmdBindPipeline vkCmdBindPipeline_ = nullptr;
     PFN_vkCmdBindDescriptorSets vkCmdBindDescriptorSets_ = nullptr;
     PFN_vkCmdPushConstants vkCmdPushConstants_ = nullptr;
@@ -553,11 +587,15 @@ private:
         std::vector<VkQueueFamilyProperties> qfs(qfCnt);
         getQF(phys_, &qfCnt, qfs.data());
         for (uint32_t i = 0; i < qfCnt; ++i) {
-            if (qfs[i].queueFlags & VK_QUEUE_COMPUTE_BIT) { compQF_ = i; break; }
+            if ((qfs[i].queueFlags & (VK_QUEUE_GRAPHICS_BIT | VK_QUEUE_COMPUTE_BIT)) ==
+                (VK_QUEUE_GRAPHICS_BIT | VK_QUEUE_COMPUTE_BIT)) {
+                gfxQF_ = i;
+                break;
+            }
         }
 
         float prio = 1.0f;
-        VkDeviceQueueCreateInfo qci{VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO, nullptr, 0, compQF_, 1, &prio};
+        VkDeviceQueueCreateInfo qci{VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO, nullptr, 0, gfxQF_, 1, &prio};
         const char* devExts[] = {
             "VK_KHR_external_memory", "VK_KHR_dedicated_allocation", "VK_KHR_get_memory_requirements2",
             "VK_KHR_external_semaphore", "VK_KHR_external_semaphore_fd",
@@ -590,7 +628,12 @@ private:
         DSYM(vkDestroyDescriptorSetLayout_, vkDestroyDescriptorSetLayout);
         DSYM(vkCreatePipelineLayout_, vkCreatePipelineLayout);
         DSYM(vkDestroyPipelineLayout_, vkDestroyPipelineLayout);
+        DSYM(vkCreateRenderPass_, vkCreateRenderPass);
+        DSYM(vkDestroyRenderPass_, vkDestroyRenderPass);
+        DSYM(vkCreateFramebuffer_, vkCreateFramebuffer);
+        DSYM(vkDestroyFramebuffer_, vkDestroyFramebuffer);
         DSYM(vkCreateComputePipelines_, vkCreateComputePipelines);
+        DSYM(vkCreateGraphicsPipelines_, vkCreateGraphicsPipelines);
         DSYM(vkDestroyPipeline_, vkDestroyPipeline);
         DSYM(vkCreateDescriptorPool_, vkCreateDescriptorPool);
         DSYM(vkDestroyDescriptorPool_, vkDestroyDescriptorPool);
@@ -601,6 +644,12 @@ private:
         DSYM(vkAllocateCommandBuffers_, vkAllocateCommandBuffers);
         DSYM(vkBeginCommandBuffer_, vkBeginCommandBuffer);
         DSYM(vkEndCommandBuffer_, vkEndCommandBuffer);
+        DSYM(vkCmdPipelineBarrier_, vkCmdPipelineBarrier);
+        DSYM(vkCmdBeginRenderPass_, vkCmdBeginRenderPass);
+        DSYM(vkCmdEndRenderPass_, vkCmdEndRenderPass);
+        DSYM(vkCmdSetViewport_, vkCmdSetViewport);
+        DSYM(vkCmdSetScissor_, vkCmdSetScissor);
+        DSYM(vkCmdDraw_, vkCmdDraw);
         DSYM(vkCmdBindPipeline_, vkCmdBindPipeline);
         DSYM(vkCmdBindDescriptorSets_, vkCmdBindDescriptorSets);
         DSYM(vkCmdPushConstants_, vkCmdPushConstants);
@@ -611,9 +660,8 @@ private:
         DSYM(vkGetAHBProps_, vkGetAndroidHardwareBufferPropertiesANDROID);
         #undef DSYM
 
-        vkGetDeviceQueue_(dev_, compQF_, 0, &queue_);
+        vkGetDeviceQueue_(dev_, gfxQF_, 0, &queue_);
 
-        // Exportable sync-FD semaphores for GPU <-> MDLA 5.0 fence chaining
         VkExportSemaphoreCreateInfo expSem{VK_STRUCTURE_TYPE_EXPORT_SEMAPHORE_CREATE_INFO, nullptr, VK_EXTERNAL_SEMAPHORE_HANDLE_TYPE_SYNC_FD_BIT};
         VkSemaphoreCreateInfo sciExp{VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO, &expSem, 0};
         VkSemaphoreCreateInfo sciImp{VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO, nullptr, 0};
@@ -654,81 +702,183 @@ private:
         };
         vkCreateSampler_(dev_, &sampInfo, nullptr, &sampler_);
 
+        // RenderPass writing natively to Mali AFBC COLOR_ATTACHMENT -> SHADER_READ_ONLY_OPTIMAL
+        VkAttachmentDescription colorAtt{
+            0, VK_FORMAT_R8G8B8A8_UNORM, VK_SAMPLE_COUNT_1_BIT,
+            VK_ATTACHMENT_LOAD_OP_DONT_CARE, VK_ATTACHMENT_STORE_OP_STORE,
+            VK_ATTACHMENT_LOAD_OP_DONT_CARE, VK_ATTACHMENT_STORE_OP_DONT_CARE,
+            VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL
+        };
+        VkAttachmentReference colorRef{0, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL};
+        VkSubpassDescription subpass{
+            0, VK_PIPELINE_BIND_POINT_GRAPHICS, 0, nullptr, 1, &colorRef, nullptr, nullptr, 0, nullptr
+        };
+        VkRenderPassCreateInfo rpci{
+            VK_STRUCTURE_TYPE_RENDER_PASS_CREATE_INFO, nullptr, 0, 1, &colorAtt, 1, &subpass, 0, nullptr
+        };
+        if (vkCreateRenderPass_(dev_, &rpci, nullptr, &renderPass_) != VK_SUCCESS) return false;
+
+        // 1. Compute pipeline: TMU downscale -> FP16 NHWC
         VkDescriptorSetLayoutBinding dsB[3] = {
             {0, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
             {1, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
             {2, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr}
         };
-        VkDescriptorSetLayoutBinding wpB[4] = {
-            {0, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
-            {1, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
-            {2, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
-            {3, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr}
+        VkShaderModuleCreateInfo dsSmci{VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO, nullptr, 0, sizeof(downscale_tex_spv), downscale_tex_spv};
+        vkCreateShaderModule_(dev_, &dsSmci, nullptr, &dsSM_);
+        VkDescriptorSetLayoutCreateInfo dsDslci{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO, nullptr, 0, 3, dsB};
+        vkCreateDescriptorSetLayout_(dev_, &dsDslci, nullptr, &dsDSL_);
+        VkPushConstantRange dsPcr{VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(DownscalePC)};
+        VkPipelineLayoutCreateInfo dsPlci{VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO, nullptr, 0, 1, &dsDSL_, 1, &dsPcr};
+        vkCreatePipelineLayout_(dev_, &dsPlci, nullptr, &dsPL_);
+        VkPipelineShaderStageCreateInfo dsStage{VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, nullptr, 0, VK_SHADER_STAGE_COMPUTE_BIT, dsSM_, "main", nullptr};
+        VkComputePipelineCreateInfo dsCpci{VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO, nullptr, 0, dsStage, dsPL_, VK_NULL_HANDLE, -1};
+        vkCreateComputePipelines_(dev_, VK_NULL_HANDLE, 1, &dsCpci, nullptr, &dsPipe_);
+
+        // 2. Graphics pipeline: Fullscreen triangle fragment warp -> AFBC COLOR_ATTACHMENT
+        VkDescriptorSetLayoutBinding wpB[3] = {
+            {0, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr},
+            {1, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr},
+            {2, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr}
         };
+        VkShaderModuleCreateInfo vSmci{VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO, nullptr, 0, sizeof(fullscreen_vert_spv), fullscreen_vert_spv};
+        VkShaderModuleCreateInfo fSmci{VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO, nullptr, 0, sizeof(warp_frag_spv), warp_frag_spv};
+        vkCreateShaderModule_(dev_, &vSmci, nullptr, &wpVertSM_);
+        vkCreateShaderModule_(dev_, &fSmci, nullptr, &wpFragSM_);
+        VkDescriptorSetLayoutCreateInfo wpDslci{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO, nullptr, 0, 3, wpB};
+        vkCreateDescriptorSetLayout_(dev_, &wpDslci, nullptr, &wpDSL_);
+        VkPushConstantRange wpPcr{VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof(WarpPC)};
+        VkPipelineLayoutCreateInfo wpPlci{VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO, nullptr, 0, 1, &wpDSL_, 1, &wpPcr};
+        vkCreatePipelineLayout_(dev_, &wpPlci, nullptr, &wpPL_);
 
-        auto mkPipe = [&](const uint32_t* spv, size_t spvBytes, uint32_t cnt, const VkDescriptorSetLayoutBinding* b,
-                          uint32_t pcBytes, VkShaderModule& sm, VkDescriptorSetLayout& dsl, VkPipelineLayout& pl, VkPipeline& pipe) {
-            VkShaderModuleCreateInfo smci{VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO, nullptr, 0, spvBytes, spv};
-            vkCreateShaderModule_(dev_, &smci, nullptr, &sm);
-            VkDescriptorSetLayoutCreateInfo dslci{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO, nullptr, 0, cnt, b};
-            vkCreateDescriptorSetLayout_(dev_, &dslci, nullptr, &dsl);
-            VkPushConstantRange pcr{VK_SHADER_STAGE_COMPUTE_BIT, 0, pcBytes};
-            VkPipelineLayoutCreateInfo plci{VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO, nullptr, 0, 1, &dsl, 1, &pcr};
-            vkCreatePipelineLayout_(dev_, &plci, nullptr, &pl);
-            VkPipelineShaderStageCreateInfo st{VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, nullptr, 0, VK_SHADER_STAGE_COMPUTE_BIT, sm, "main", nullptr};
-            VkComputePipelineCreateInfo cpci{VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO, nullptr, 0, st, pl, VK_NULL_HANDLE, -1};
-            vkCreateComputePipelines_(dev_, VK_NULL_HANDLE, 1, &cpci, nullptr, &pipe);
+        VkPipelineShaderStageCreateInfo gfxStages[2] = {
+            {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, nullptr, 0, VK_SHADER_STAGE_VERTEX_BIT, wpVertSM_, "main", nullptr},
+            {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, nullptr, 0, VK_SHADER_STAGE_FRAGMENT_BIT, wpFragSM_, "main", nullptr}
         };
+        VkPipelineVertexInputStateCreateInfo vi{VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO, nullptr, 0, 0, nullptr, 0, nullptr};
+        VkPipelineInputAssemblyStateCreateInfo ia{VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO, nullptr, 0, VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST, VK_FALSE};
+        VkPipelineViewportStateCreateInfo vp{VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_STATE_CREATE_INFO, nullptr, 0, 1, nullptr, 1, nullptr};
+        VkPipelineRasterizationStateCreateInfo rs{
+            VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_CREATE_INFO, nullptr, 0,
+            VK_FALSE, VK_FALSE, VK_POLYGON_MODE_FILL, VK_CULL_MODE_NONE,
+            VK_FRONT_FACE_COUNTER_CLOCKWISE, VK_FALSE, 0.0f, 0.0f, 0.0f, 1.0f
+        };
+        VkPipelineMultisampleStateCreateInfo ms{
+            VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO, nullptr, 0,
+            VK_SAMPLE_COUNT_1_BIT, VK_FALSE, 1.0f, nullptr, VK_FALSE, VK_FALSE
+        };
+        VkPipelineColorBlendAttachmentState cbAtt{
+            VK_FALSE, VK_BLEND_FACTOR_ONE, VK_BLEND_FACTOR_ZERO, VK_BLEND_OP_ADD,
+            VK_BLEND_FACTOR_ONE, VK_BLEND_FACTOR_ZERO, VK_BLEND_OP_ADD,
+            VK_COLOR_COMPONENT_R_BIT | VK_COLOR_COMPONENT_G_BIT | VK_COLOR_COMPONENT_B_BIT | VK_COLOR_COMPONENT_A_BIT
+        };
+        VkPipelineColorBlendStateCreateInfo cb{
+            VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO, nullptr, 0,
+            VK_FALSE, VK_LOGIC_OP_COPY, 1, &cbAtt, {0, 0, 0, 0}
+        };
+        VkDynamicState dynStates[2] = {VK_DYNAMIC_STATE_VIEWPORT, VK_DYNAMIC_STATE_SCISSOR};
+        VkPipelineDynamicStateCreateInfo dyn{VK_STRUCTURE_TYPE_PIPELINE_DYNAMIC_STATE_CREATE_INFO, nullptr, 0, 2, dynStates};
 
-        mkPipe(downscale_tex_spv, sizeof(downscale_tex_spv), 3, dsB, sizeof(DownscalePC), dsSM_, dsDSL_, dsPL_, dsPipe_);
-        mkPipe(warp_raw_spv, sizeof(warp_raw_spv), 4, wpB, sizeof(WarpPC), wpSMRaw_, wpDSL_, wpPL_, wpPipeRaw_);
-        {
-            VkShaderModuleCreateInfo smci{VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO, nullptr, 0, sizeof(warp_sharp_spv), warp_sharp_spv};
-            vkCreateShaderModule_(dev_, &smci, nullptr, &wpSMSharp_);
-            VkPipelineShaderStageCreateInfo st{VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, nullptr, 0, VK_SHADER_STAGE_COMPUTE_BIT, wpSMSharp_, "main", nullptr};
-            VkComputePipelineCreateInfo cpci{VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO, nullptr, 0, st, wpPL_, VK_NULL_HANDLE, -1};
-            vkCreateComputePipelines_(dev_, VK_NULL_HANDLE, 1, &cpci, nullptr, &wpPipeSharp_);
-        }
+        VkGraphicsPipelineCreateInfo gpci{
+            VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO, nullptr, 0,
+            2, gfxStages, &vi, &ia, nullptr, &vp, &rs, &ms, nullptr, &cb, &dyn,
+            wpPL_, renderPass_, 0, VK_NULL_HANDLE, -1
+        };
+        if (vkCreateGraphicsPipelines_(dev_, VK_NULL_HANDLE, 1, &gpci, nullptr, &wpGfxPipe_) != VK_SUCCESS) return false;
 
-        VkDescriptorPoolSize poolSizes[3] = {
+        VkDescriptorPoolSize poolSizes[2] = {
             {VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 4},
-            {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 2},
-            {VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 1}
+            {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 2}
         };
-        VkDescriptorPoolCreateInfo dpci{VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO, nullptr, 0, 2, 3, poolSizes};
+        VkDescriptorPoolCreateInfo dpci{VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO, nullptr, 0, 2, 2, poolSizes};
         vkCreateDescriptorPool_(dev_, &dpci, nullptr, &dpool_);
 
         VkDescriptorSetLayout layouts[2] = {dsDSL_, wpDSL_};
         VkDescriptorSetAllocateInfo dsai{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO, nullptr, dpool_, 2, layouts};
         vkAllocateDescriptorSets_(dev_, &dsai, dsets_);
 
-        VkCommandPoolCreateInfo cpci{VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO, nullptr, VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT, compQF_};
+        VkCommandPoolCreateInfo cpci{VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO, nullptr, VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT, gfxQF_};
         vkCreateCommandPool_(dev_, &cpci, nullptr, &cmdPool_);
 
         VkCommandBuffer cmds[2]{};
         VkCommandBufferAllocateInfo cbai{VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO, nullptr, cmdPool_, VK_COMMAND_BUFFER_LEVEL_PRIMARY, 2};
         vkAllocateCommandBuffers_(dev_, &cbai, cmds);
         cmdDs_ = cmds[0]; cmdWp_ = cmds[1];
+        return true;
+    }
 
-        VkCommandBufferBeginInfo cbbi{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO, nullptr, 0, nullptr};
-        DownscalePC dsPC{inW_, inH_, lowW_, lowH_};
+    void recordDownscaleCmd(VkImage img0, VkImage img1) {
+        VkCommandBufferBeginInfo cbbi{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO, nullptr, VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT, nullptr};
         vkBeginCommandBuffer_(cmdDs_, &cbbi);
+
+        // Acquire T0 & T1 from external producer (VirtualDisplay / ImageReader) preserving AFBC contents
+        VkImageMemoryBarrier acq[2] = {
+            {VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER, nullptr, 0, VK_ACCESS_SHADER_READ_BIT,
+             VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+             VK_QUEUE_FAMILY_EXTERNAL, gfxQF_, img0, {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1}},
+            {VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER, nullptr, 0, VK_ACCESS_SHADER_READ_BIT,
+             VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+             VK_QUEUE_FAMILY_EXTERNAL, gfxQF_, img1, {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1}}
+        };
+        uint32_t cnt = (img0 == img1) ? 1u : 2u;
+        vkCmdPipelineBarrier_(cmdDs_, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                              0, 0, nullptr, 0, nullptr, cnt, acq);
+
+        DownscalePC dsPC{inW_, inH_, lowW_, lowH_};
         vkCmdBindPipeline_(cmdDs_, VK_PIPELINE_BIND_POINT_COMPUTE, dsPipe_);
         vkCmdBindDescriptorSets_(cmdDs_, VK_PIPELINE_BIND_POINT_COMPUTE, dsPL_, 0, 1, &dsets_[0], 0, nullptr);
         vkCmdPushConstants_(cmdDs_, dsPL_, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(dsPC), &dsPC);
         vkCmdDispatch_(cmdDs_, (lowW_ + 15) / 16, (lowH_ + 15) / 16, 1);
         vkEndCommandBuffer_(cmdDs_);
-        return true;
     }
 
-    void recordWarpCmd(float sharpness, uint32_t sceneCut) {
-        VkCommandBufferBeginInfo cbbi{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO, nullptr, 0, nullptr};
+    void recordWarpCmd(VkImage img0, VkImage img1, const ImportedFrame& out, float sharpness, uint32_t sceneCut) {
+        VkCommandBufferBeginInfo cbbi{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO, nullptr, VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT, nullptr};
         vkBeginCommandBuffer_(cmdWp_, &cbbi);
-        WarpPC wpPC{inW_, inH_, outW_, outH_, flowW_, flowH_, sharpness, sceneCut};
-        vkCmdBindPipeline_(cmdWp_, VK_PIPELINE_BIND_POINT_COMPUTE, (sharpness > 0.001f) ? wpPipeSharp_ : wpPipeRaw_);
-        vkCmdBindDescriptorSets_(cmdWp_, VK_PIPELINE_BIND_POINT_COMPUTE, wpPL_, 0, 1, &dsets_[1], 0, nullptr);
-        vkCmdPushConstants_(cmdWp_, wpPL_, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(wpPC), &wpPC);
-        vkCmdDispatch_(cmdWp_, (outW_ + 15) / 16, (outH_ + 15) / 16, 1);
+
+        // Acquire output AHardwareBuffer for AFBC color attachment write
+        VkImageMemoryBarrier acqOut{
+            VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER, nullptr, 0, VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT,
+            VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+            VK_QUEUE_FAMILY_EXTERNAL, gfxQF_, out.img, {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1}
+        };
+        vkCmdPipelineBarrier_(cmdWp_, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,
+                              0, 0, nullptr, 0, nullptr, 1, &acqOut);
+
+        VkRenderPassBeginInfo rpbi{
+            VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO, nullptr, renderPass_, out.fb,
+            {{0, 0}, {out.width, out.height}}, 0, nullptr
+        };
+        vkCmdBeginRenderPass_(cmdWp_, &rpbi, VK_SUBPASS_CONTENTS_INLINE);
+
+        VkViewport vp{0.0f, 0.0f, float(out.width), float(out.height), 0.0f, 1.0f};
+        VkRect2D sc{{0, 0}, {out.width, out.height}};
+        vkCmdSetViewport_(cmdWp_, 0, 1, &vp);
+        vkCmdSetScissor_(cmdWp_, 0, 1, &sc);
+
+        WarpPC wpPC{inW_, inH_, out.width, out.height, flowW_, flowH_, sharpness, sceneCut};
+        vkCmdBindPipeline_(cmdWp_, VK_PIPELINE_BIND_POINT_GRAPHICS, wpGfxPipe_);
+        vkCmdBindDescriptorSets_(cmdWp_, VK_PIPELINE_BIND_POINT_GRAPHICS, wpPL_, 0, 1, &dsets_[1], 0, nullptr);
+        vkCmdPushConstants_(cmdWp_, wpPL_, VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof(wpPC), &wpPC);
+        vkCmdDraw_(cmdWp_, 3, 1, 0, 0);
+
+        vkCmdEndRenderPass_(cmdWp_);
+
+        // Release outImg (flushing Mali AFBC tiles to SkiaVK) and input images back to external queue
+        VkImageMemoryBarrier rel[3] = {
+            {VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER, nullptr, VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT, 0,
+             VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+             gfxQF_, VK_QUEUE_FAMILY_EXTERNAL, out.img, {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1}},
+            {VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER, nullptr, VK_ACCESS_SHADER_READ_BIT, 0,
+             VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+             gfxQF_, VK_QUEUE_FAMILY_EXTERNAL, img0, {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1}},
+            {VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER, nullptr, VK_ACCESS_SHADER_READ_BIT, 0,
+             VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+             gfxQF_, VK_QUEUE_FAMILY_EXTERNAL, img1, {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1}}
+        };
+        uint32_t relCnt = (img0 == img1) ? 2u : 3u;
+        vkCmdPipelineBarrier_(cmdWp_, VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT | VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT,
+                              VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, 0, 0, nullptr, 0, nullptr, relCnt, rel);
         vkEndCommandBuffer_(cmdWp_);
     }
 };

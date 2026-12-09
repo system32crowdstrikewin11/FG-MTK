@@ -100,7 +100,8 @@ static void handleClient(int cfd, const FgModelSpec& spec) {
                 if (dst.ahwb) AHardwareBuffer_release(dst.ahwb);
                 dst.ahwb = recvBuf;
                 VkImageUsageFlags usage = (req.kind == FG_SLOT_INPUT)
-                    ? VK_IMAGE_USAGE_SAMPLED_BIT : VK_IMAGE_USAGE_STORAGE_BIT;
+                    ? VK_IMAGE_USAGE_SAMPLED_BIT
+                    : (VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT);
                 if (engine->importAHardwareBufferImage(recvBuf, req.width, req.height, usage, dst.frame)) {
                     status = 0;
                 }
@@ -113,12 +114,12 @@ static void handleClient(int cfd, const FgModelSpec& spec) {
             if (!fgRecvAll(cfd, &req, sizeof(req))) break;
             FgStepResp resp{-1, 0.0f, 0};
             if (engine && req.t0Slot < FGMTK_MAX_SLOTS && req.t1Slot < FGMTK_MAX_SLOTS && req.outSlot < FGMTK_MAX_SLOTS) {
-                VkImageView v0 = inSlots[req.t0Slot].frame.view;
-                VkImageView v1 = inSlots[req.t1Slot].frame.view;
-                VkImageView vO = outSlots[req.outSlot].frame.view;
-                if (v0 && v1 && vO) {
+                const auto& f0 = inSlots[req.t0Slot].frame;
+                const auto& f1 = inSlots[req.t1Slot].frame;
+                const auto& fO = outSlots[req.outSlot].frame;
+                if (f0.view && f1.view && fO.fb) {
                     LiveStepStats st{};
-                    if (engine->synthesizeZeroCopy(v0, v1, vO, req.sharpness, req.sceneCut != 0, &st)) {
+                    if (engine->synthesizeZeroCopy(f0, f1, fO, req.sharpness, req.sceneCut != 0, &st)) {
                         resp.status = 0;
                         resp.frameMs = float(st.totalSubmitToPresentMs);
                         resp.usedFences = st.usedHardwareFences ? 1u : 0u;
@@ -144,7 +145,6 @@ int main(int argc, char** argv) {
     std::signal(SIGINT, onSig);
     std::signal(SIGTERM, onSig);
 
-    // Mode 1: Reverse-connect to Android app's abstract socket (SELinux-safe: su -> untrusted_app)
     if (argc > 2 && std::strcmp(argv[1], "--connect") == 0) {
         const char* sockName = argv[2];
         const char* modelPath = (argc > 3) ? argv[3] : "/data/local/tmp/ifnet_lite_480x270.fgbin";
@@ -162,7 +162,6 @@ int main(int argc, char** argv) {
         return 0;
     }
 
-    // Mode 2: Listen on @fgmtk_ctl (root-to-root IPC)
     bool serveMode = (argc > 1 && std::strcmp(argv[1], "--serve") == 0);
     const char* modelPath = serveMode
         ? ((argc > 2) ? argv[2] : "/data/local/tmp/ifnet_lite_480x270.fgbin")
@@ -193,7 +192,7 @@ int main(int argc, char** argv) {
         return 0;
     }
 
-    // Mode 3: Standalone benchmark
+    // Standalone AFBC benchmark
     FgMtkLiveEngine engine;
     if (!engine.init(1920, 1080, 1920, 1080, spec)) return 1;
     AHardwareBuffer *b0 = nullptr, *b1 = nullptr, *bO = nullptr;
@@ -203,20 +202,24 @@ int main(int argc, char** argv) {
                                AHARDWAREBUFFER_USAGE_GPU_SAMPLED_IMAGE | AHARDWAREBUFFER_USAGE_GPU_COLOR_OUTPUT, 0, 0, 0};
         return AHardwareBuffer_allocate(&d, &b) == 0 && engine.importAHardwareBufferImage(b, 1920, 1080, u, f);
     };
-    if (!mk(VK_IMAGE_USAGE_SAMPLED_BIT, b0, f0) || !mk(VK_IMAGE_USAGE_SAMPLED_BIT, b1, f1) || !mk(VK_IMAGE_USAGE_STORAGE_BIT, bO, fO)) return 1;
-    for (int i = 0; i < 15; ++i) engine.synthesizeZeroCopy(f0.view, f1.view, fO.view, 0.0f, false);
+    if (!mk(VK_IMAGE_USAGE_SAMPLED_BIT, b0, f0) ||
+        !mk(VK_IMAGE_USAGE_SAMPLED_BIT, b1, f1) ||
+        !mk(VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT, bO, fO)) return 1;
+
+    for (int i = 0; i < 15; ++i) engine.synthesizeZeroCopy(f0, f1, fO, 0.0f, false);
     std::vector<double> t(100);
     bool fences = false;
     for (int i = 0; i < 100; ++i) {
         LiveStepStats st{};
-        engine.synthesizeZeroCopy(f0.view, f1.view, fO.view, 0.0f, false, &st);
+        engine.synthesizeZeroCopy(f0, f1, fO, 0.0f, false, &st);
         t[i] = st.totalSubmitToPresentMs;
         fences = st.usedHardwareFences;
     }
     std::sort(t.begin(), t.end());
     double avg = std::accumulate(t.begin(), t.end(), 0.0) / t.size();
-    std::printf("[fgmtkd] Bench 1080p (fences=%s) -> avg: %.3f ms | min: %.3f ms | p95: %.3f ms\n",
+    std::printf("[fgmtkd] AFBC Graphics Bench 1080p (fences=%s) -> avg: %.3f ms | min: %.3f ms | p95: %.3f ms\n",
                 fences ? "ON" : "OFF", avg, t.front(), t[95]);
+
     engine.destroyImportedImage(f0); engine.destroyImportedImage(f1); engine.destroyImportedImage(fO);
     AHardwareBuffer_release(b0); AHardwareBuffer_release(b1); AHardwareBuffer_release(bO);
     return 0;
