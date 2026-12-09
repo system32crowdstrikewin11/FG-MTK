@@ -38,6 +38,21 @@ static int startControlSocket(const char* abstractName) {
     return fd;
 }
 
+static int connectAbstractSocket(const char* abstractName) {
+    int fd = socket(AF_UNIX, SOCK_STREAM, 0);
+    if (fd < 0) return -1;
+    sockaddr_un addr{};
+    addr.sun_family = AF_UNIX;
+    std::strncpy(addr.sun_path + 1, abstractName, sizeof(addr.sun_path) - 2);
+    socklen_t len = offsetof(sockaddr_un, sun_path) + 1 + std::strlen(abstractName);
+    for (int attempt = 0; attempt < 40; ++attempt) {
+        if (connect(fd, reinterpret_cast<sockaddr*>(&addr), len) == 0) return fd;
+        usleep(25000);
+    }
+    close(fd);
+    return -1;
+}
+
 static void handleClient(int cfd, const FgModelSpec& spec) {
     std::unique_ptr<FgMtkLiveEngine> engine;
     SlotEntry inSlots[FGMTK_MAX_SLOTS]{};
@@ -128,6 +143,25 @@ int main(int argc, char** argv) {
     std::signal(SIGINT, onSig);
     std::signal(SIGTERM, onSig);
 
+    // Mode 1: Reverse-connect to Android app's abstract socket (SELinux-safe: su -> untrusted_app)
+    if (argc > 2 && std::strcmp(argv[1], "--connect") == 0) {
+        const char* sockName = argv[2];
+        const char* modelPath = (argc > 3) ? argv[3] : "/data/local/tmp/ifnet_lite_480x270.fgbin";
+        FgModelSpec spec;
+        if (!FgModelSpec::loadFromFile(modelPath, spec)) {
+            std::fprintf(stderr, "[fgmtkd] Failed to load model: %s\n", modelPath);
+            return 1;
+        }
+        int cfd = connectAbstractSocket(sockName);
+        if (cfd < 0) {
+            std::fprintf(stderr, "[fgmtkd] Failed to connect to @%s\n", sockName);
+            return 1;
+        }
+        handleClient(cfd, spec);
+        return 0;
+    }
+
+    // Mode 2: Listen on @fgmtk_ctl (root-to-root IPC)
     bool serveMode = (argc > 1 && std::strcmp(argv[1], "--serve") == 0);
     const char* modelPath = serveMode
         ? ((argc > 2) ? argv[2] : "/data/local/tmp/ifnet_lite_480x270.fgbin")
@@ -147,7 +181,6 @@ int main(int argc, char** argv) {
         }
         std::printf("[fgmtkd] Serving zero-copy IPC on @%s (model: %s)\n", FGMTK_SOCKET_NAME, modelPath);
         std::fflush(stdout);
-
         while (gRunning) {
             pollfd pfd{sfd, POLLIN, 0};
             if (poll(&pfd, 1, 200) > 0 && (pfd.revents & POLLIN)) {
@@ -159,7 +192,7 @@ int main(int argc, char** argv) {
         return 0;
     }
 
-    // Standalone benchmark mode
+    // Mode 3: Standalone benchmark
     FgMtkLiveEngine engine;
     if (!engine.init(1920, 1080, 1920, 1080, spec)) return 1;
     AHardwareBuffer *b0 = nullptr, *b1 = nullptr, *bO = nullptr;
@@ -170,7 +203,6 @@ int main(int argc, char** argv) {
         return AHardwareBuffer_allocate(&d, &b) == 0 && engine.importAHardwareBufferImage(b, 1920, 1080, u, f);
     };
     if (!mk(VK_IMAGE_USAGE_SAMPLED_BIT, b0, f0) || !mk(VK_IMAGE_USAGE_SAMPLED_BIT, b1, f1) || !mk(VK_IMAGE_USAGE_STORAGE_BIT, bO, fO)) return 1;
-
     for (int i = 0; i < 15; ++i) engine.synthesizeZeroCopy(f0.view, f1.view, fO.view, 0.0f, false);
     std::vector<double> t(100);
     bool fences = false;
@@ -184,7 +216,6 @@ int main(int argc, char** argv) {
     double avg = std::accumulate(t.begin(), t.end(), 0.0) / t.size();
     std::printf("[fgmtkd] Bench 1080p (fences=%s) -> avg: %.3f ms | min: %.3f ms | p95: %.3f ms\n",
                 fences ? "ON" : "OFF", avg, t.front(), t[95]);
-
     engine.destroyImportedImage(f0); engine.destroyImportedImage(f1); engine.destroyImportedImage(fO);
     AHardwareBuffer_release(b0); AHardwareBuffer_release(b1); AHardwareBuffer_release(bO);
     return 0;
