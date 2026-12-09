@@ -6,10 +6,22 @@ Custom hardware-accelerated **Frame Generation & Upscaling Engine** built for Me
 
 1. **Zero-Copy `AHardwareBuffer` Bridge:** Shares GPU-allocated `AHardwareBuffer`s between Vulkan (`VK_ANDROID_external_memory_android_hardware_buffer`) and MediaTek's Neuron Adapter (`libneuron_adapter_mgvi.so`) to avoid extra CPU readbacks during frame synthesis.
 2. **NPU Optical Flow (`MDLA 5.0` + `rife-v4.17_lite`):** Compiles pretrained Practical-RIFE v4.17-lite weights into `FGM2` graphs (`CONV2D`, `PRELU`, `ADD`, `DEPTH_TO_SPACE`, `CONCATENATION`) with `beta` residual scalars folded into convolution weights and `flow_unpack.comp` unpacking flow + mask into device-local `RGBA16F` / `R16F` textures.
-3. **Warp, Upscale & Sharpen (`warp_frag.frag` + `SGSR v1` / `FSR 1`):** Performs motion-compensated warping with occlusion blending, scene-cut protection, optional spatial upscaling (`SGSR v1` or `FSR 1`) with RCAS sharpening, and `VkFence` synchronization + `nice -15` daemon priority.
+3. **Warp, Upscale & Sharpen (`warp_frag.frag` + `SGSR v1` / `FSR 1`):** Performs motion-compensated warping with occlusion blending, scene-cut protection, optional spatial upscaling (`SGSR v1` or `FSR 1`) with RCAS sharpening and split A/B wipe preview, and `VkFence` synchronization + `nice -15` daemon priority.
 4. **Customizable Modes & 120 Hz Pacing:** Supports **FG + Upscale**, **FG Only** (100% native resolution with upscaling disabled), and **Upscale Only**, with pipelined `T0.5` presentation.
 
-## On-Device Telemetry (`1440x810 -> 1080p`, Dimensity 8300)
+## On-Device Telemetry (Dimensity 8300)
+
+### Live In-Game Upscale-Only Benchmarks (`-> 1920x856`, Split A/B Wipe)
+
+| Upscaler | Capture -> Output | Observed FPS | Live Frame Time | Notes |
+| :--- | :---: | :---: | :---: | :--- |
+| **SGSR v1** | `960x424 -> 1920x856` | `61 -> 61` | `0.94 ms` | Low overhead, crisp edges |
+| **SGSR v1** | `1344x592 -> 1920x856` | `61 -> 59` | `1.57 ms` | Higher input detail at ~1.6 ms |
+| **FSR 1** | `960x424 -> 1920x856` | `61 -> 59` / `59 -> 59` | `3.06 ms`–`7.38 ms` | Heavier 12-tap EASU pass |
+| **FSR 1** | `1344x592 -> 1920x856` | `61 -> 61` | `10.45 ms` | High GPU load near 10 ms |
+| **FSR 1** | `1440x640 -> 1920x856` | `60 -> 60` | `10.32 ms` | High GPU load near 10 ms |
+
+### Synthetic / Daemon Pipeline Baselines (`1440x810 -> 1080p`)
 
 | Pipeline Configuration | Sync / Path | Avg Latency | Min Latency | Notes |
 | :--- | :---: | :---: | :---: | :--- |
