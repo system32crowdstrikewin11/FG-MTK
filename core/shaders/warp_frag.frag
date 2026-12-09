@@ -40,9 +40,29 @@ vec3 sampleSrc(vec2 uv, vec2 off0, vec2 off1, float mask, bool passthrough) {
     if (passthrough) {
         return texture(tex1, clamp(uv, vec2(0.0), vec2(1.0))).rgb;
     }
-    vec3 c0 = texture(tex0, clamp(uv + off0, vec2(0.0), vec2(1.0))).rgb;
-    vec3 c1 = texture(tex1, clamp(uv - off1, vec2(0.0), vec2(1.0))).rgb;
-    return mix(c0, c1, mask);
+    vec2 u0 = clamp(uv + off0, vec2(0.0), vec2(1.0));
+    vec2 u1 = clamp(uv - off1, vec2(0.0), vec2(1.0));
+    vec3 c0 = texture(tex0, u0).rgb;
+    vec3 c1 = texture(tex1, u1).rgb;
+    vec3 warped = mix(c0, c1, mask);
+
+    // Full-res photometric disocclusion & bad-vector guard:
+    // Eliminates halo/tearing artifacts around silhouettes & glowing effects
+    float warpDiff = dot(abs(c0 - c1), vec3(0.3333));
+    if (warpDiff > 0.065) {
+        vec2 uClamp = clamp(uv, vec2(0.0), vec2(1.0));
+        vec3 r0 = texture(tex0, uClamp).rgb;
+        vec3 r1 = texture(tex1, uClamp).rgb;
+        float staticDiff = dot(abs(r0 - r1), vec3(0.3333));
+        if (staticDiff < warpDiff * 0.92) {
+            float t = smoothstep(0.065, 0.16, warpDiff);
+            warped = mix(warped, mix(r0, r1, 0.5), t);
+        } else {
+            float t = smoothstep(0.08, 0.24, warpDiff);
+            warped = mix(warped, c1, t * 0.78);
+        }
+    }
+    return warped;
 }
 
 // Fast mobile 5-tap SGSR v1 edge-directed reconstruction + fused RCAS (ultra-low latency)

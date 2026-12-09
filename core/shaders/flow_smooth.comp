@@ -1,0 +1,83 @@
+#version 450
+layout(local_size_x = 16, local_size_y = 16) in;
+
+layout(push_constant) uniform PC {
+    uint coarseW;
+    uint coarseH;
+    uint flowW;
+    uint flowH;
+} pc;
+
+layout(binding = 0) uniform sampler2D tex0;
+layout(binding = 1) uniform sampler2D tex1;
+layout(std430, binding = 2) readonly buffer RawFlow    { vec4 rawFlow[]; };
+layout(std430, binding = 3) writeonly buffer FlowTensor { uint flowFp16[]; };
+
+vec4 readRaw(ivec2 p) {
+    ivec2 cp = clamp(p, ivec2(0), ivec2(int(pc.flowW) - 1, int(pc.flowH) - 1));
+    return rawFlow[uint(cp.y) * pc.flowW + uint(cp.x)];
+}
+
+float median5(float a, float b, float c, float d, float e) {
+    float t;
+    if (a > b) { t = a; a = b; b = t; }
+    if (c > d) { t = c; c = d; d = t; }
+    if (a > c) { t = a; a = c; c = t; }
+    if (b > d) { t = b; b = d; d = t; }
+    if (b > e) { t = b; b = e; e = t; }
+    if (b > c) { t = b; b = c; c = t; }
+    if (c > e) { t = c; c = e; e = t; }
+    return c;
+}
+
+void main() {
+    uint gx = gl_GlobalInvocationID.x;
+    uint gy = gl_GlobalInvocationID.y;
+    if (gx >= pc.flowW || gy >= pc.flowH) return;
+
+    ivec2 ip = ivec2(int(gx), int(gy));
+    vec2 flowInv = 1.0 / vec2(pc.flowW, pc.flowH);
+    vec2 uv = (vec2(gx, gy) + 0.5) * flowInv;
+
+    // 1. Seam-free global 5-tap cross median to kill isolated spike blocks
+    vec4 rC = readRaw(ip);
+    vec4 rL = readRaw(ip + ivec2(-1,  0));
+    vec4 rR = readRaw(ip + ivec2( 1,  0));
+    vec4 rU = readRaw(ip + ivec2( 0, -1));
+    vec4 rD = readRaw(ip + ivec2( 0,  1));
+
+    vec2 medH = vec2(
+        median5(rC.x, rL.x, rR.x, rU.x, rD.x),
+        median5(rC.y, rL.y, rR.y, rU.y, rD.y)
+    );
+
+    // 2. Seam-free 3x3 edge-aware bilateral filter using T1 color guidance
+    //    (stops background motion from bleeding across character silhouettes)
+    vec3 colC = textureLod(tex1, uv, 0.0).rgb;
+    vec2 accH = medH * 1.5;
+    float accW = 1.5;
+
+    for (int dy = -1; dy <= 1; ++dy) {
+        for (int dx = -1; dx <= 1; ++dx) {
+            if (dx == 0 && dy == 0) continue;
+            vec4 rn = readRaw(ip + ivec2(dx, dy));
+            vec2 nuv = clamp(uv + vec2(float(dx), float(dy)) * flowInv, vec2(0.0), vec2(1.0));
+            vec3 colN = textureLod(tex1, nuv, 0.0).rgb;
+            float colDist = dot(abs(colC - colN), vec3(0.3333));
+            float vecDist = length(rn.xy - medH);
+            float w = exp(-colDist * 16.0 - vecDist * 0.45);
+            accH += rn.xy * w;
+            accW += w;
+        }
+    }
+
+    vec2 cleanH = accH / max(accW, 1e-4);
+    float maskLogit = smoothstep(0.10, 0.22, rC.z) * 3.5;
+    vec2 mv = clamp(-2.0 * cleanH, vec2(-16.0), vec2(16.0));
+
+    uint base = (gy * pc.flowW + gx) * 4u;
+    flowFp16[base + 0u] = packHalf2x16(mv);
+    flowFp16[base + 1u] = packHalf2x16(mv);
+    flowFp16[base + 2u] = packHalf2x16(vec2(maskLogit, rC.z));
+    flowFp16[base + 3u] = 0u;
+}
