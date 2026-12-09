@@ -1,3 +1,4 @@
+#include <cstddef>
 #include <jni.h>
 #include <android/hardware_buffer.h>
 #include <android/hardware_buffer_jni.h>
