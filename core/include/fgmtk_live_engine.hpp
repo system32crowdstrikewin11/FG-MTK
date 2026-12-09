@@ -73,7 +73,10 @@ enum {
     NEURON_NO_ERROR = 0,
     NEURON_INT32 = 1,
     NEURON_TENSOR_FLOAT16 = 8,
+    NEURON_ADD = 0,
     NEURON_CONV_2D = 3,
+    NEURON_DEPTH_TO_SPACE = 5,
+    NEURON_PRELU = 71,
     NEURON_PREFER_SUSTAINED_SPEED = 2,
     NEURON_PRIORITY_HIGH = 110,
 };
@@ -304,6 +307,36 @@ public:
         return true;
     }
 
+    // Diagnostic helper: reads mean (mv0x, mv0y, mv1x, mv1y, maskLogit) in center region of sharedFlow_
+    void debugReadCenterFlow(float out5[5]) const {
+        for (int i = 0; i < 5; ++i) out5[i] = 0.0f;
+        if (!sharedFlow_.ahwb) return;
+        void* ptr = nullptr;
+        void* alib = dlopen("libandroid.so", RTLD_NOW | RTLD_LOCAL);
+        auto pLock = alib ? (int(*)(AHardwareBuffer*, uint64_t, int32_t, const ARect*, void**))dlsym(alib, "AHardwareBuffer_lock") : nullptr;
+        auto pUnlock = alib ? (int(*)(AHardwareBuffer*, int32_t*))dlsym(alib, "AHardwareBuffer_unlock") : nullptr;
+        if (!pLock || !pUnlock || pLock(sharedFlow_.ahwb, AHARDWAREBUFFER_USAGE_CPU_READ_OFTEN, -1, nullptr, &ptr) != 0 || !ptr) return;
+        auto h2f = [](uint16_t h) -> float {
+            uint32_t s = (h >> 15) & 1u, e = (h >> 10) & 31u, m = h & 1023u;
+            uint32_t f = (e == 0) ? 0u : ((s << 31) | ((e + 112u) << 23) | (m << 13));
+            float v = 0.0f; std::memcpy(&v, &f, 4); return v;
+        };
+        const uint16_t* p = static_cast<const uint16_t*>(ptr);
+        uint32_t x0 = flowW_ / 3, x1 = (flowW_ * 2) / 3;
+        uint32_t y0 = flowH_ / 3, y1 = (flowH_ * 2) / 3;
+        double sum[5] = {};
+        uint64_t cnt = 0;
+        for (uint32_t y = y0; y < y1; ++y) {
+            for (uint32_t x = x0; x < x1; ++x) {
+                size_t idx = (size_t(y) * flowW_ + x) * 8;
+                for (int c = 0; c < 5; ++c) sum[c] += h2f(p[idx + c]);
+                cnt++;
+            }
+        }
+        pUnlock(sharedFlow_.ahwb, nullptr);
+        if (cnt > 0) for (int c = 0; c < 5; ++c) out5[c] = float(sum[c] / double(cnt));
+    }
+
     double compileTimeMs() const { return compileMs_; }
     bool hardwareFenceSupported() const { return canFenceChain_; }
 
@@ -492,11 +525,20 @@ private:
             const uint8_t* p = static_cast<const uint8_t*>(data);
             for (size_t i = 0; i < len; ++i) { h[i & 3] ^= p[i]; h[i & 3] *= 0x100000001b3ULL; }
         };
+        mix(&spec.isGraph, sizeof(spec.isGraph));
         mix(&spec.inW, sizeof(spec.inW)); mix(&spec.inH, sizeof(spec.inH));
-        for (const auto& L : spec.layers) {
-            mix(&L.desc, sizeof(L.desc));
-            mix(L.filterFp16.data(), L.filterFp16.size() * 2);
-            mix(L.biasFp16.data(), L.biasFp16.size() * 2);
+        if (spec.isGraph) {
+            for (const auto& op : spec.ops) {
+                mix(&op.desc, sizeof(op.desc));
+                if (!op.weightsFp16.empty()) mix(op.weightsFp16.data(), op.weightsFp16.size() * 2);
+                if (!op.biasFp16.empty()) mix(op.biasFp16.data(), op.biasFp16.size() * 2);
+            }
+        } else {
+            for (const auto& L : spec.layers) {
+                mix(&L.desc, sizeof(L.desc));
+                mix(L.filterFp16.data(), L.filterFp16.size() * 2);
+                mix(L.biasFp16.data(), L.biasFp16.size() * 2);
+            }
         }
         std::memcpy(token, h, 32);
     }
@@ -577,32 +619,93 @@ private:
             return idx;
         };
 
-        uint32_t curIdx = addTensor(spec.inH, spec.inW, spec.inC);
-        uint32_t inIdx = curIdx, curH = spec.inH, curW = spec.inW;
+        uint32_t inIdx = addTensor(spec.inH, spec.inW, spec.inC);
+        uint32_t curIdx = inIdx, curH = spec.inH, curW = spec.inW;
 
-        for (const auto& L : spec.layers) {
-            uint32_t fd[4] = {L.desc.cOut, L.desc.k, L.desc.k, L.desc.cIn};
-            NeuronOperandType ft{NEURON_TENSOR_FLOAT16, 4, fd, 0.0f, 0};
-            napi_.modelAddOperand(model_, &ft);
-            uint32_t fi = nextIdx++;
-            napi_.modelSetOperandValue(model_, fi, L.filterFp16.data(), L.filterFp16.size() * 2);
+        if (spec.isGraph) {
+            std::vector<uint32_t> tOp(spec.ops.size() + 1, 0);
+            std::vector<uint32_t> tCh(spec.ops.size() + 1, 0);
+            tOp[0] = inIdx;
+            tCh[0] = spec.inC;
 
-            uint32_t bd[1] = {L.desc.cOut};
-            NeuronOperandType bt{NEURON_TENSOR_FLOAT16, 1, bd, 0.0f, 0};
-            napi_.modelAddOperand(model_, &bt);
-            uint32_t bi = nextIdx++;
-            napi_.modelSetOperandValue(model_, bi, L.biasFp16.data(), L.biasFp16.size() * 2);
+            for (size_t i = 0; i < spec.ops.size(); ++i) {
+                const auto& op = spec.ops[i];
+                const auto& d = op.desc;
+                uint32_t outIdx = 0;
 
-            uint32_t p = addScalar(int32_t(L.desc.pad)), sw = addScalar(int32_t(L.desc.stride));
-            uint32_t sh = addScalar(int32_t(L.desc.stride)), fz = addScalar(int32_t(L.desc.fuse));
-            curH = (curH + L.desc.stride - 1) / L.desc.stride;
-            curW = (curW + L.desc.stride - 1) / L.desc.stride;
-            uint32_t outIdx = addTensor(curH, curW, L.desc.cOut);
-            uint32_t ins[7] = {curIdx, fi, bi, p, sw, sh, fz};
-            napi_.modelAddOperation(model_, NEURON_CONV_2D, 7, ins, 1, &outIdx);
-            curIdx = outIdx;
+                if (d.opType == FG_OP_CONV2D) {
+                    uint32_t inC = tCh[d.in0];
+                    uint32_t fd[4] = {d.outC, d.p0, d.p0, inC};
+                    NeuronOperandType ft{NEURON_TENSOR_FLOAT16, 4, fd, 0.0f, 0};
+                    napi_.modelAddOperand(model_, &ft);
+                    uint32_t fi = nextIdx++;
+                    napi_.modelSetOperandValue(model_, fi, op.weightsFp16.data(), op.weightsFp16.size() * 2);
+
+                    uint32_t bd[1] = {d.outC};
+                    NeuronOperandType bt{NEURON_TENSOR_FLOAT16, 1, bd, 0.0f, 0};
+                    napi_.modelAddOperand(model_, &bt);
+                    uint32_t bi = nextIdx++;
+                    napi_.modelSetOperandValue(model_, bi, op.biasFp16.data(), op.biasFp16.size() * 2);
+
+                    uint32_t p = addScalar(int32_t(d.p2)), sw = addScalar(int32_t(d.p1));
+                    uint32_t sh = addScalar(int32_t(d.p1)), fz = addScalar(int32_t(d.p3));
+                    outIdx = addTensor(d.outH, d.outW, d.outC);
+                    uint32_t ins[7] = {tOp[d.in0], fi, bi, p, sw, sh, fz};
+                    napi_.modelAddOperation(model_, NEURON_CONV_2D, 7, ins, 1, &outIdx);
+                } else if (d.opType == FG_OP_PRELU) {
+                    uint32_t ad[1] = {d.outC};
+                    NeuronOperandType at{NEURON_TENSOR_FLOAT16, 1, ad, 0.0f, 0};
+                    napi_.modelAddOperand(model_, &at);
+                    uint32_t ai = nextIdx++;
+                    napi_.modelSetOperandValue(model_, ai, op.weightsFp16.data(), op.weightsFp16.size() * 2);
+                    outIdx = addTensor(d.outH, d.outW, d.outC);
+                    uint32_t ins[2] = {tOp[d.in0], ai};
+                    napi_.modelAddOperation(model_, NEURON_PRELU, 2, ins, 1, &outIdx);
+                } else if (d.opType == FG_OP_ADD) {
+                    uint32_t fz = addScalar(int32_t(d.p3));
+                    outIdx = addTensor(d.outH, d.outW, d.outC);
+                    uint32_t ins[3] = {tOp[d.in0], tOp[d.in1], fz};
+                    napi_.modelAddOperation(model_, NEURON_ADD, 3, ins, 1, &outIdx);
+                } else if (d.opType == FG_OP_D2S) {
+                    uint32_t blk = addScalar(int32_t(d.p0));
+                    outIdx = addTensor(d.outH, d.outW, d.outC);
+                    uint32_t ins[2] = {tOp[d.in0], blk};
+                    napi_.modelAddOperation(model_, NEURON_DEPTH_TO_SPACE, 2, ins, 1, &outIdx);
+                } else {
+                    return false;
+                }
+                tOp[i + 1] = outIdx;
+                tCh[i + 1] = d.outC;
+                curIdx = outIdx;
+                curH = d.outH;
+                curW = d.outW;
+            }
+            flowH_ = curH; flowW_ = curW;
+        } else {
+            for (const auto& L : spec.layers) {
+                uint32_t fd[4] = {L.desc.cOut, L.desc.k, L.desc.k, L.desc.cIn};
+                NeuronOperandType ft{NEURON_TENSOR_FLOAT16, 4, fd, 0.0f, 0};
+                napi_.modelAddOperand(model_, &ft);
+                uint32_t fi = nextIdx++;
+                napi_.modelSetOperandValue(model_, fi, L.filterFp16.data(), L.filterFp16.size() * 2);
+
+                uint32_t bd[1] = {L.desc.cOut};
+                NeuronOperandType bt{NEURON_TENSOR_FLOAT16, 1, bd, 0.0f, 0};
+                napi_.modelAddOperand(model_, &bt);
+                uint32_t bi = nextIdx++;
+                napi_.modelSetOperandValue(model_, bi, L.biasFp16.data(), L.biasFp16.size() * 2);
+
+                uint32_t p = addScalar(int32_t(L.desc.pad)), sw = addScalar(int32_t(L.desc.stride));
+                uint32_t sh = addScalar(int32_t(L.desc.stride)), fz = addScalar(int32_t(L.desc.fuse));
+                curH = (curH + L.desc.stride - 1) / L.desc.stride;
+                curW = (curW + L.desc.stride - 1) / L.desc.stride;
+                uint32_t outIdx = addTensor(curH, curW, L.desc.cOut);
+                uint32_t ins[7] = {curIdx, fi, bi, p, sw, sh, fz};
+                napi_.modelAddOperation(model_, NEURON_CONV_2D, 7, ins, 1, &outIdx);
+                curIdx = outIdx;
+            }
+            flowH_ = curH; flowW_ = curW;
         }
-        flowH_ = curH; flowW_ = curW;
 
         napi_.modelIdentifyInputsAndOutputs(model_, 1, &inIdx, 1, &curIdx);
         if (napi_.modelFinish(model_) != NEURON_NO_ERROR) return false;

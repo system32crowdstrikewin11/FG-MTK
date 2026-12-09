@@ -226,8 +226,8 @@ void main() {
         FlowSample f01 = readFlow(fp0 + ivec2(0, 1));
         FlowSample f11 = readFlow(fp0 + ivec2(1, 1));
 
-        vec2 mv0 = clamp(mix(mix(f00.mv0, f10.mv0, ff.x), mix(f01.mv0, f11.mv0, ff.x), ff.y), vec2(-18.0), vec2(18.0));
-        vec2 mv1 = clamp(mix(mix(f00.mv1, f10.mv1, ff.x), mix(f01.mv1, f11.mv1, ff.x), ff.y), vec2(-18.0), vec2(18.0));
+        vec2 mv0 = clamp(mix(mix(f00.mv0, f10.mv0, ff.x), mix(f01.mv0, f11.mv0, ff.x), ff.y), vec2(-36.0), vec2(36.0));
+        vec2 mv1 = clamp(mix(mix(f00.mv1, f10.mv1, ff.x), mix(f01.mv1, f11.mv1, ff.x), ff.y), vec2(-36.0), vec2(36.0));
         float logit = mix(mix(f00.maskLogit, f10.maskLogit, ff.x), mix(f01.maskLogit, f11.maskLogit, ff.x), ff.y);
         mask = 1.0 / (1.0 + exp(-clamp(logit, -6.0, 6.0)));
 

@@ -50,14 +50,14 @@ import kotlin.math.roundToInt
 class MainActivity : ComponentActivity() {
 
     private val logs = mutableStateListOf(
-        "Official Recommended profile active (Smooth GPU Flow + SGSR v1 + 75% -> 1080p).",
+        "Official profile active: MDLA 5.0 RIFE v4.6 (NPU) + SGSR v1 + 75% -> 1080p.",
         "Tip: To show PerfCat on top right now, toggle PerfCat overlay off & on after starting FG-MTK."
     )
 
     // Preset: 0 = Official Recommended, 1 = Performance, 2 = Quality, 3 = Custom
     private var presetIdx by mutableIntStateOf(0)
     private var targetMode by mutableIntStateOf(0)    // 0 = 2x FG, 1 = Upscale Only
-    private var useNpuFlow by mutableStateOf(false)
+    private var useNpuFlow by mutableStateOf(true)
     private var upscaleMode by mutableIntStateOf(1)   // 0 = Off, 1 = SGSR v1, 2 = FSR 1
     private var outCapDim by mutableIntStateOf(1920)  // 0 = Native, 1920 = 1080p, 1600 = 900p
     private var captureScale by mutableFloatStateOf(0.75f)
@@ -110,12 +110,12 @@ class MainActivity : ComponentActivity() {
         presetIdx = idx
         when (idx) {
             0 -> { // Official Recommended (best smoothness / latency / clarity balance)
-                targetMode = 0; useNpuFlow = false; upscaleMode = 1
+                targetMode = 0; useNpuFlow = true; upscaleMode = 1
                 outCapDim = 1920; captureScale = 0.75f; sharpness = 0.55f; splitFsr = false
                 appendLog("Profile: Official Recommended (Smooth Flow + SGSR v1 + 75%->1080p)")
             }
             1 -> { // Performance (lowest GPU load & latency)
-                targetMode = 0; useNpuFlow = false; upscaleMode = 1
+                targetMode = 0; useNpuFlow = true; upscaleMode = 1
                 outCapDim = 1600; captureScale = 0.67f; sharpness = 0.50f; splitFsr = false
                 appendLog("Profile: Performance (Smooth Flow + SGSR v1 + 67%->900p)")
             }
@@ -229,7 +229,7 @@ class MainActivity : ComponentActivity() {
                             colors = if (!useNpuFlow) ButtonDefaults.textButtonColorsPrimary() else ButtonDefaults.textButtonColors()
                         )
                         TextButton(
-                            text = "MDLA 5.0 (NPU)",
+                            text = "MDLA 5.0 (RIFE v4.6)",
                             onClick = { useNpuFlow = true; presetIdx = 3 },
                             modifier = Modifier.weight(1f),
                             colors = if (useNpuFlow) ButtonDefaults.textButtonColorsPrimary() else ButtonDefaults.textButtonColors()

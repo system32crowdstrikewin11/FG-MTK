@@ -225,7 +225,45 @@ int main(int argc, char** argv) {
     runBench("GPU Smooth Flow + FSR1",  (2u << 3u), 0.65f);
     runBench("T1 Passthrough SGSR1",    FG_FLAG_PASSTHROUGH_T1 | (1u << 3u), 0.55f);
     runBench("T1 Passthrough FSR1",     FG_FLAG_PASSTHROUGH_T1 | (2u << 3u), 0.65f);
-    runBench("MDLA 5.0 NPU + SGSR1",    FG_FLAG_USE_NPU_FLOW | (1u << 3u), 0.55f);
+    runBench("MDLA 5.0 RIFE v4.6 + SGSR1", FG_FLAG_USE_NPU_FLOW | (1u << 3u), 0.55f);
+
+    // Sanity-verify RIFE v4.6 motion direction on a synthetic +16px horizontal shift (expected mv0x < 0, mv1x < 0 after sign-bake)
+    AHardwareBuffer *s0 = nullptr, *s1 = nullptr;
+    FgMtkLiveEngine::ImportedFrame sf0{}, sf1{};
+    auto mkCpu = [&](int shiftX, AHardwareBuffer*& b, FgMtkLiveEngine::ImportedFrame& f) {
+        AHardwareBuffer_Desc desc{inW, inH, 1, AHARDWAREBUFFER_FORMAT_R8G8B8A8_UNORM,
+                                  AHARDWAREBUFFER_USAGE_GPU_SAMPLED_IMAGE | AHARDWAREBUFFER_USAGE_CPU_WRITE_OFTEN, 0, 0, 0};
+        if (AHardwareBuffer_allocate(&desc, &b) != 0) return false;
+        void* ptr = nullptr;
+        AHardwareBuffer_Desc realDesc{};
+        void* alib = dlopen("libandroid.so", RTLD_NOW | RTLD_LOCAL);
+        auto pDesc = alib ? (void(*)(const AHardwareBuffer*, AHardwareBuffer_Desc*))dlsym(alib, "AHardwareBuffer_describe") : nullptr;
+        auto pLock = alib ? (int(*)(AHardwareBuffer*, uint64_t, int32_t, const ARect*, void**))dlsym(alib, "AHardwareBuffer_lock") : nullptr;
+        auto pUnlock = alib ? (int(*)(AHardwareBuffer*, int32_t*))dlsym(alib, "AHardwareBuffer_unlock") : nullptr;
+        if (pDesc) pDesc(b, &realDesc);
+        if (pLock && pUnlock && pLock(b, AHARDWAREBUFFER_USAGE_CPU_WRITE_OFTEN, -1, nullptr, &ptr) == 0 && ptr) {
+            uint8_t* px = static_cast<uint8_t*>(ptr);
+            for (uint32_t y = 0; y < inH; ++y) {
+                for (uint32_t x = 0; x < inW; ++x) {
+                    int sx = int(x) - shiftX;
+                    uint8_t v = (((sx / 48) + (int(y) / 48)) & 1) ? 230 : 30;
+                    size_t o = (size_t(y) * realDesc.stride + x) * 4;
+                    px[o + 0] = v; px[o + 1] = uint8_t(v * 0.8f); px[o + 2] = uint8_t(255 - v); px[o + 3] = 255;
+                }
+            }
+            pUnlock(b, nullptr);
+        }
+        return engine.importAHardwareBufferImage(b, inW, inH, VK_IMAGE_USAGE_SAMPLED_BIT, f);
+    };
+    if (mkCpu(0, s0, sf0) && mkCpu(24, s1, sf1)) {
+        engine.synthesizeZeroCopy(sf0, sf1, fO, 0.0f, FG_FLAG_USE_NPU_FLOW);
+        float fl[5]{};
+        engine.debugReadCenterFlow(fl);
+        std::printf("[fgmtkd] Shifted-frame RIFE flow check (+24px X): mv0=(%.2f, %.2f) mv1=(%.2f, %.2f) maskLogit=%.2f\n",
+                    fl[0], fl[1], fl[2], fl[3], fl[4]);
+        engine.destroyImportedImage(sf0); engine.destroyImportedImage(sf1);
+        AHardwareBuffer_release(s0); AHardwareBuffer_release(s1);
+    }
 
     engine.destroyImportedImage(f0); engine.destroyImportedImage(f1); engine.destroyImportedImage(fO);
     AHardwareBuffer_release(b0); AHardwareBuffer_release(b1); AHardwareBuffer_release(bO);

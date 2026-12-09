@@ -18,3 +18,4 @@ keystore.properties
 *.p12
 *.pem
 store.pass
+models/rife_src/
