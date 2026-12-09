@@ -166,12 +166,8 @@ class FgOverlayService : Service() {
                     lastMidPresentedNs = frameTimeNanos
                     val next = presentQueue.firstOrNull()
                     if (next != null && !next.isSynth) {
-                        val targetDelay = if (smoothedDtNs <= 21_000_000L) {
-                            4_000_000L // >=48 FPS input: always land T1 on the immediate next 8.33ms 120Hz VSYNC
-                        } else {
-                            (smoothedDtNs / 2L - 2_800_000L).coerceIn(4_000_000L, 20_000_000L)
-                        }
-                        next.earliestShowNs = frameTimeNanos + targetDelay
+                        val halfInterval = (smoothedDtNs / 2L).coerceIn(6_500_000L, 20_000_000L)
+                        next.earliestShowNs = frameTimeNanos + halfInterval - 1_500_000L
                     }
                 }
             }
@@ -545,8 +541,12 @@ class FgOverlayService : Service() {
 
                         synchronized(presentLock) {
                             val midStillQueued = presentQueue.any { it.isSynth }
-                            val targetDelay = if (smoothedDtNs <= 21_000_000L) 4_000_000L else (smoothedDtNs / 2L - 2_800_000L).coerceIn(4_000_000L, 20_000_000L)
-                            val dueNs = if (midStillQueued) Long.MAX_VALUE else (lastMidPresentedNs + targetDelay)
+                            val halfInterval = (smoothedDtNs / 2L).coerceIn(6_500_000L, 20_000_000L)
+                            val dueNs = if (midStillQueued || lastMidPresentedNs == 0L) {
+                                Long.MAX_VALUE
+                            } else {
+                                lastMidPresentedNs + halfInterval - 1_500_000L
+                            }
                             if (outReal != null) {
                                 presentQueue.addLast(QueuedFrame(outReal, null, false, dueNs))
                             } else {
