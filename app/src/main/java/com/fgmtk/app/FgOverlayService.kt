@@ -43,28 +43,37 @@ class FgOverlayService : Service() {
         const val EXTRA_RESULT_CODE = "result_code"
         const val EXTRA_DATA = "data"
         const val EXTRA_SHARPNESS = "sharpness"
+        const val EXTRA_CAPTURE_SCALE = "capture_scale"
+        const val EXTRA_SPLIT_FSR = "split_fsr"
+        const val EXTRA_USE_NPU = "use_npu"
+
+        const val FLAG_PASSTHROUGH_T1 = 1
+        const val FLAG_SPLIT_WIPE = 2
+        const val FLAG_USE_NPU_FLOW = 4
+
         @Volatile var isRunning = false
         @Volatile var lastTelemetry = "Idle"
     }
 
     private class RefImage(val image: Image) {
         private var refs = 1
-        @Synchronized
-        fun retain(): RefImage {
-            refs++
-            return this
-        }
-        @Synchronized
-        fun release() {
+        @Synchronized fun retain(): RefImage { refs++; return this }
+        @Synchronized fun release() {
             refs--
-            if (refs == 0) {
-                try { image.close() } catch (_: Exception) {}
-            }
+            if (refs == 0) try { image.close() } catch (_: Exception) {}
         }
     }
 
+    private data class QueuedFrame(
+        val outBuf: HardwareBuffer?,
+        val rawRef: RefImage?,
+        val isSynth: Boolean,
+        var earliestShowNs: Long
+    ) {
+        fun release() { rawRef?.release() }
+    }
+
     private val mainHandler = Handler(Looper.getMainLooper())
-    // Lock order if both acquired: pipelineLock -> presentLock (presentThread only uses presentLock)
     private val pipelineLock = Any()
     private val presentLock = Any()
 
@@ -90,27 +99,29 @@ class FgOverlayService : Service() {
     private var outHwBufs: Array<HardwareBuffer>? = null
     private var outRingIdx = 0
     private var prevImage: RefImage? = null
-    private var sharpness = 0.0f
+
+    private var sharpness = 0.60f
+    private var captureScale = 0.75f
+    private var splitFsr = false
+    private var useNpuFlow = false
 
     private var curCapW = 0
     private var curCapH = 0
+    private var curOutW = 0
+    private var curOutH = 0
     private var curSurfW = 0
     private var curSurfH = 0
     private var activeSurface: Surface? = null
 
-    // VSYNC presentation queue (protected by presentLock)
-    private var pendingMidBuf: HardwareBuffer? = null
-    private var pendingRealImg: RefImage? = null
-    private var realDueNs: Long = 0L
+    // Strict FIFO queue so T1 real frames are never overwritten by incoming T2 captures
+    private val presentQueue = ArrayDeque<QueuedFrame>(6)
     private var smoothedDtNs: Long = 16_666_667L
 
-    // Telemetry counters
     private var lastCaptureNs: Long = 0L
     private var fpsWindowStartNs: Long = 0L
     private val inFramesCounter = AtomicInteger(0)
     private val outFramesCounter = AtomicInteger(0)
     @Volatile private var lastSynthMs = 0.0
-    @Volatile private var lastFencesOn = false
 
     private val vsyncCallback = object : Choreographer.FrameCallback {
         override fun doFrame(frameTimeNanos: Long) {
@@ -120,23 +131,17 @@ class FgOverlayService : Service() {
             synchronized(presentLock) {
                 val surf = activeSurface ?: return
                 if (!surf.isValid || curSurfW <= 0 || curSurfH <= 0) return
+                val head = presentQueue.firstOrNull() ?: return
+                if (frameTimeNanos < head.earliestShowNs) return
+
+                presentQueue.removeFirst()
                 val dstRect = Rect(0, 0, curSurfW, curSurfH)
 
-                val mid = pendingMidBuf
-                if (mid != null) {
-                    pendingMidBuf = null
-                    drawHwBuffer(surf, mid, srgbColorSpace, dstRect)
+                if (head.outBuf != null) {
+                    drawHwBuffer(surf, head.outBuf, srgbColorSpace, dstRect)
                     outFramesCounter.incrementAndGet()
-                    // Schedule real frame T1 for half an input period later (3.5 ms VSYNC snap tolerance)
-                    val halfNs = (smoothedDtNs / 2L).coerceIn(6_000_000L, 22_000_000L)
-                    realDueNs = frameTimeNanos + halfNs - 3_500_000L
-                    return
-                }
-
-                val realRef = pendingRealImg
-                if (realRef != null && frameTimeNanos >= realDueNs) {
-                    pendingRealImg = null
-                    val hb = try { realRef.image.hardwareBuffer } catch (_: Exception) { null }
+                } else if (head.rawRef != null) {
+                    val hb = try { head.rawRef.image.hardwareBuffer } catch (_: Exception) { null }
                     if (hb != null) {
                         try {
                             drawHwBuffer(surf, hb, srgbColorSpace, dstRect)
@@ -145,7 +150,16 @@ class FgOverlayService : Service() {
                             hb.close()
                         }
                     }
-                    realRef.release()
+                }
+                head.release()
+
+                // Pace the following T1 frame exactly half an input period after T0.5 hits VSYNC
+                if (head.isSynth) {
+                    val next = presentQueue.firstOrNull()
+                    if (next != null && !next.isSynth) {
+                        val halfNs = (smoothedDtNs / 2L).coerceIn(6_000_000L, 22_000_000L)
+                        next.earliestShowNs = frameTimeNanos + halfNs - 2_800_000L
+                    }
                 }
             }
         }
@@ -172,7 +186,10 @@ class FgOverlayService : Service() {
         val resultCode = intent.getIntExtra(EXTRA_RESULT_CODE, 0)
         @Suppress("DEPRECATION")
         val data = intent.getParcelableExtra<Intent>(EXTRA_DATA) ?: return START_NOT_STICKY
-        sharpness = intent.getFloatExtra(EXTRA_SHARPNESS, 0.0f)
+        sharpness = intent.getFloatExtra(EXTRA_SHARPNESS, 0.60f).coerceIn(0f, 1f)
+        captureScale = intent.getFloatExtra(EXTRA_CAPTURE_SCALE, 0.75f).coerceIn(0.55f, 1f)
+        splitFsr = intent.getBooleanExtra(EXTRA_SPLIT_FSR, false)
+        useNpuFlow = intent.getBooleanExtra(EXTRA_USE_NPU, false)
 
         windowManager = getSystemService(WindowManager::class.java)
         workerThread = HandlerThread("FgMtkPipeline").apply { start() }
@@ -187,9 +204,7 @@ class FgOverlayService : Service() {
         }
         mediaProjection = mp
         mp.registerCallback(object : MediaProjection.Callback() {
-            override fun onStop() {
-                stopSelf()
-            }
+            override fun onStop() { stopSelf() }
         }, workerHandler)
 
         isRunning = true
@@ -197,7 +212,7 @@ class FgOverlayService : Service() {
             choreographer = Choreographer.getInstance()
             choreographer?.postFrameCallback(vsyncCallback)
         }
-        showHudPill("FG-MTK | Connecting MDLA 5.0...")
+        showHudPill("FG-MTK | Starting Engine...")
 
         workerHandler?.post {
             setUntrustedTouchBypass(enable = true, blocking = true)
@@ -209,11 +224,9 @@ class FgOverlayService : Service() {
                 mainHandler.postDelayed({ stopSelf() }, 2500)
                 return@post
             }
-            synchronized(pipelineLock) {
-                daemonHandle = handle
-            }
+            synchronized(pipelineLock) { daemonHandle = handle }
             lastTelemetry = msg
-            updateHud("FG-MTK | MDLA Connected, awaiting frames...", Color.parseColor("#CC1E3A5F"))
+            updateHud("FG-MTK | Ready, awaiting frames...", Color.parseColor("#CC1E3A5F"))
             mainHandler.post { attachOverlaySurface(mp) }
         }
         return START_NOT_STICKY
@@ -224,8 +237,8 @@ class FgOverlayService : Service() {
         val nm = getSystemService(NotificationManager::class.java)
         nm.createNotificationChannel(NotificationChannel(chId, "FG-MTK Engine", NotificationManager.IMPORTANCE_LOW))
         val notif = Notification.Builder(this, chId)
-            .setContentTitle("FG-MTK Active (MDLA 5.0)")
-            .setContentText("Zero-copy 120Hz VSYNC frame generation running")
+            .setContentTitle("FG-MTK Active")
+            .setContentText("Zero-copy 120Hz frame generation + FSR1 running")
             .setSmallIcon(android.R.drawable.ic_media_play)
             .build()
         startForeground(101, notif, ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION)
@@ -266,6 +279,12 @@ class FgOverlayService : Service() {
         }
     }
 
+    private fun clearPresentQueueLocked() {
+        while (presentQueue.isNotEmpty()) {
+            presentQueue.removeFirst().release()
+        }
+    }
+
     private fun attachOverlaySurface(mp: MediaProjection) {
         val wm = windowManager ?: return
         val sv = SurfaceView(this)
@@ -294,9 +313,7 @@ class FgOverlayService : Service() {
             override fun surfaceDestroyed(holder: SurfaceHolder) {
                 synchronized(presentLock) {
                     activeSurface = null
-                    pendingMidBuf = null
-                    pendingRealImg?.release()
-                    pendingRealImg = null
+                    clearPresentQueueLocked()
                 }
             }
         })
@@ -314,10 +331,13 @@ class FgOverlayService : Service() {
         synchronized(pipelineLock) {
             if (daemonHandle == 0L) return
 
-            val maxDim = 1920
-            val scale = if (max(surfW, surfH) > maxDim) maxDim.toFloat() / max(surfW, surfH) else 1.0f
-            val capW = max(64, ((surfW * scale).toInt() / 8) * 8)
-            val capH = max(64, ((surfH * scale).toInt() / 8) * 8)
+            // Output resolution capped at 1920px (matches native game 1920x864), input scaled by captureScale
+            val maxOutDim = 1920
+            val outScale = if (max(surfW, surfH) > maxOutDim) maxOutDim.toFloat() / max(surfW, surfH) else 1.0f
+            val outW = max(64, ((surfW * outScale).toInt() / 8) * 8)
+            val outH = max(64, ((surfH * outScale).toInt() / 8) * 8)
+            val capW = max(64, ((outW * captureScale).toInt() / 8) * 8)
+            val capH = max(64, ((outH * captureScale).toInt() / 8) * 8)
 
             val surface = holder.surface
             try {
@@ -334,14 +354,12 @@ class FgOverlayService : Service() {
                 activeSurface = surface
             }
 
-            if (capW == curCapW && capH == curCapH && imageReader != null) return
-            curCapW = capW
-            curCapH = capH
+            if (capW == curCapW && capH == curCapH && outW == curOutW && outH == curOutH && imageReader != null) return
+            curCapW = capW; curCapH = capH
+            curOutW = outW; curOutH = outH
 
             synchronized(presentLock) {
-                pendingMidBuf = null
-                pendingRealImg?.release()
-                pendingRealImg = null
+                clearPresentQueueLocked()
                 outHwBufs?.forEach { it.close() }
                 outHwBufs = null
             }
@@ -352,23 +370,22 @@ class FgOverlayService : Service() {
             imageReader = null
             outRingIdx = 0
 
-            val initRes = FgNative.nativeInitSession(daemonHandle, capW, capH, capW, capH)
+            // True sub-native capW x capH -> full outW x outH EASU+RCAS upscaling session
+            val initRes = FgNative.nativeInitSession(daemonHandle, capW, capH, outW, outH)
             if (initRes[0] != 0f) {
-                lastTelemetry = "MDLA init failed for ${capW}x${capH}"
-                updateHud("FG-MTK ERR | MDLA init failed", Color.parseColor("#CC7A1C1C"))
+                lastTelemetry = "Engine init failed for ${capW}x${capH}->${outW}x${outH}"
+                updateHud("FG-MTK ERR | Init failed", Color.parseColor("#CC7A1C1C"))
                 return
             }
 
-            // 4-buffer output ring ensures zero overlap between fgmtkd, VSYNC presenter, and SurfaceFlinger
-            val ring = Array(4) {
+            // 6-buffer output ring at full outW x outH (supports both T0.5 + upscaled T1 in flight)
+            val ring = Array(6) {
                 HardwareBuffer.create(
-                    capW, capH, HardwareBuffer.RGBA_8888, 1,
+                    outW, outH, HardwareBuffer.RGBA_8888, 1,
                     HardwareBuffer.USAGE_GPU_SAMPLED_IMAGE or HardwareBuffer.USAGE_GPU_COLOR_OUTPUT
                 )
             }
-            synchronized(presentLock) {
-                outHwBufs = ring
-            }
+            synchronized(presentLock) { outHwBufs = ring }
 
             val reader = ImageReader.newInstance(
                 capW, capH, PixelFormat.RGBA_8888, 5,
@@ -382,9 +399,7 @@ class FgOverlayService : Service() {
             outFramesCounter.set(0)
             lastCaptureNs = 0L
 
-            reader.setOnImageAvailableListener({ r ->
-                onCapturedFrame(r)
-            }, workerHandler)
+            reader.setOnImageAvailableListener({ r -> onCapturedFrame(r) }, workerHandler)
 
             val vd = virtualDisplay
             if (vd == null) {
@@ -398,9 +413,16 @@ class FgOverlayService : Service() {
                 vd.surface = reader.surface
             }
 
-            lastTelemetry = "Active ${capW}x${capH} | MDLA load ${"%.1f".format(initRes[1])}ms | Fences=${if (initRes[2] > 0f) "ON" else "OFF"}"
-            updateHud("FG-MTK VSYNC | ${capW}x${capH} | Fences:${if (initRes[2] > 0f) "ON" else "OFF"}")
+            val modeTag = if (useNpuFlow) "NPU" else "FLOW"
+            lastTelemetry = "$modeTag ${capW}x${capH}->${outW}x${outH}"
+            updateHud("FG-MTK $modeTag | ${capW}x${capH}->${outW}x${outH}")
         }
+    }
+
+    private fun nextOutBuf(ring: Array<HardwareBuffer>): HardwareBuffer {
+        val b = ring[outRingIdx]
+        outRingIdx = (outRingIdx + 1) % ring.size
+        return b
     }
 
     private fun onCapturedFrame(reader: ImageReader) {
@@ -411,14 +433,16 @@ class FgOverlayService : Service() {
             val currRef = RefImage(rawImg)
             val nowNs = System.nanoTime()
 
+            val needT1Process = (curCapW != curOutW) || (curCapH != curOutH) || (sharpness > 0.005f) || splitFsr
+            val splitBit = if (splitFsr) FLAG_SPLIT_WIPE else 0
+            val flowBit = if (useNpuFlow) FLAG_USE_NPU_FLOW else 0
+
             val prev = prevImage
             if (prev == null) {
                 prevImage = currRef
                 lastCaptureNs = nowNs
                 synchronized(presentLock) {
-                    pendingRealImg?.release()
-                    pendingRealImg = currRef.retain()
-                    realDueNs = 0L
+                    presentQueue.addLast(QueuedFrame(null, currRef.retain(), false, 0L))
                 }
                 return
             }
@@ -431,28 +455,58 @@ class FgOverlayService : Service() {
 
             try {
                 if (b0 != null && b1 != null) {
-                    val outBuf = ring[outRingIdx]
-                    outRingIdx = (outRingIdx + 1) % ring.size
+                    val outMid = nextOutBuf(ring)
+                    val resMid = FgNative.nativeStepBuffers(
+                        daemonHandle, b0, b1, outMid, sharpness, splitBit or flowBit
+                    )
+                    if (resMid[0] == 0f) {
+                        var totalMs = resMid[1].toDouble()
+                        var outReal: HardwareBuffer? = null
 
-                    val res = FgNative.nativeStepBuffers(daemonHandle, b0, b1, outBuf, sharpness, false)
-                    if (res[0] == 0f) {
-                        lastSynthMs = res[1].toDouble()
-                        lastFencesOn = res[2] > 0f
+                        // Apply identical FSR1 EASU+RCAS (+ Split Wipe) to real frame T1 (~0.5ms) so zero strobing occurs
+                        if (needT1Process) {
+                            val candReal = nextOutBuf(ring)
+                            val resReal = FgNative.nativeStepBuffers(
+                                daemonHandle, b1, b1, candReal, sharpness, FLAG_PASSTHROUGH_T1 or splitBit
+                            )
+                            if (resReal[0] == 0f) {
+                                outReal = candReal
+                                totalMs += resReal[1].toDouble()
+                            }
+                        }
+
+                        lastSynthMs = totalMs
                         inFramesCounter.incrementAndGet()
 
                         synchronized(presentLock) {
                             smoothedDtNs = ((smoothedDtNs * 4L) + dtNs) / 5L
-                            pendingMidBuf = outBuf
-                            pendingRealImg?.release()
-                            pendingRealImg = currRef.retain()
+                            // Keep latency <= 1 frame without ever dropping an unshown T1 real frame
+                            while (presentQueue.size >= 3) {
+                                val first = presentQueue.first()
+                                if (first.isSynth) {
+                                    presentQueue.removeFirst().release()
+                                } else {
+                                    break
+                                }
+                            }
+                            if (presentQueue.size >= 4) {
+                                presentQueue.removeFirst().release()
+                            }
+                            presentQueue.addLast(QueuedFrame(outMid, null, true, 0L))
+                            if (outReal != null) {
+                                presentQueue.addLast(QueuedFrame(outReal, null, false, Long.MAX_VALUE))
+                            } else {
+                                presentQueue.addLast(QueuedFrame(null, currRef.retain(), false, Long.MAX_VALUE))
+                            }
                         }
 
                         val winSec = (System.nanoTime() - fpsWindowStartNs) / 1_000_000_000.0
                         if (winSec >= 0.5) {
                             val inFps = (inFramesCounter.getAndSet(0) / winSec).toInt()
                             val outFps = (outFramesCounter.getAndSet(0) / winSec).toInt()
-                            val fencesStr = if (lastFencesOn) "ON" else "OFF"
-                            val hud = "FG-MTK VSYNC | ${curCapW}x${curCapH} | ${inFps}->${outFps} FPS | ${"%.2f".format(lastSynthMs)}ms | F:$fencesStr"
+                            val modeTag = if (useNpuFlow) "NPU" else "FLOW"
+                            val resTag = if (curCapW != curOutW) "${curCapW}x${curCapH}->${curOutW}x${curOutH}" else "${curOutW}x${curOutH}"
+                            val hud = "FG-MTK $modeTag | $resTag | ${inFps}->${outFps} FPS | ${"%.2f".format(lastSynthMs)}ms"
                             lastTelemetry = hud
                             updateHud(hud)
                             fpsWindowStartNs = System.nanoTime()
@@ -485,9 +539,7 @@ class FgOverlayService : Service() {
         synchronized(pipelineLock) {
             synchronized(presentLock) {
                 activeSurface = null
-                pendingMidBuf = null
-                pendingRealImg?.release()
-                pendingRealImg = null
+                clearPresentQueueLocked()
                 outHwBufs?.forEach { it.close() }
                 outHwBufs = null
             }

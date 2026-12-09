@@ -119,7 +119,7 @@ static void handleClient(int cfd, const FgModelSpec& spec) {
                 const auto& fO = outSlots[req.outSlot].frame;
                 if (f0.view && f1.view && fO.fb) {
                     LiveStepStats st{};
-                    if (engine->synthesizeZeroCopy(f0, f1, fO, req.sharpness, req.sceneCut != 0, &st)) {
+                    if (engine->synthesizeZeroCopy(f0, f1, fO, req.sharpness, req.sceneCut, &st)) {
                         resp.status = 0;
                         resp.frameMs = float(st.totalSubmitToPresentMs);
                         resp.usedFences = st.usedHardwareFences ? 1u : 0u;
@@ -192,33 +192,38 @@ int main(int argc, char** argv) {
         return 0;
     }
 
-    // Standalone AFBC benchmark
+    // Benchmark 75% (1440x810) -> 1080p (1920x1080) true FSR1 EASU+RCAS across all 3 paths
+    const uint32_t inW = 1440, inH = 810, outW = 1920, outH = 1080;
     FgMtkLiveEngine engine;
-    if (!engine.init(1920, 1080, 1920, 1080, spec)) return 1;
+    if (!engine.init(inW, inH, outW, outH, spec)) return 1;
     AHardwareBuffer *b0 = nullptr, *b1 = nullptr, *bO = nullptr;
     FgMtkLiveEngine::ImportedFrame f0{}, f1{}, fO{};
-    auto mk = [&](VkImageUsageFlags u, AHardwareBuffer*& b, FgMtkLiveEngine::ImportedFrame& f) {
-        AHardwareBuffer_Desc d{1920, 1080, 1, AHARDWAREBUFFER_FORMAT_R8G8B8A8_UNORM,
+    auto mk = [&](uint32_t w, uint32_t h, VkImageUsageFlags u, AHardwareBuffer*& b, FgMtkLiveEngine::ImportedFrame& f) {
+        AHardwareBuffer_Desc d{w, h, 1, AHARDWAREBUFFER_FORMAT_R8G8B8A8_UNORM,
                                AHARDWAREBUFFER_USAGE_GPU_SAMPLED_IMAGE | AHARDWAREBUFFER_USAGE_GPU_COLOR_OUTPUT, 0, 0, 0};
-        return AHardwareBuffer_allocate(&d, &b) == 0 && engine.importAHardwareBufferImage(b, 1920, 1080, u, f);
+        return AHardwareBuffer_allocate(&d, &b) == 0 && engine.importAHardwareBufferImage(b, w, h, u, f);
     };
-    if (!mk(VK_IMAGE_USAGE_SAMPLED_BIT, b0, f0) ||
-        !mk(VK_IMAGE_USAGE_SAMPLED_BIT, b1, f1) ||
-        !mk(VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT, bO, fO)) return 1;
+    if (!mk(inW, inH, VK_IMAGE_USAGE_SAMPLED_BIT, b0, f0) ||
+        !mk(inW, inH, VK_IMAGE_USAGE_SAMPLED_BIT, b1, f1) ||
+        !mk(outW, outH, VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT, bO, fO)) return 1;
 
-    for (int i = 0; i < 15; ++i) engine.synthesizeZeroCopy(f0, f1, fO, 0.0f, false);
-    std::vector<double> t(100);
-    bool fences = false;
-    for (int i = 0; i < 100; ++i) {
-        LiveStepStats st{};
-        engine.synthesizeZeroCopy(f0, f1, fO, 0.0f, false, &st);
-        t[i] = st.totalSubmitToPresentMs;
-        fences = st.usedHardwareFences;
-    }
-    std::sort(t.begin(), t.end());
-    double avg = std::accumulate(t.begin(), t.end(), 0.0) / t.size();
-    std::printf("[fgmtkd] AFBC Graphics Bench 1080p (fences=%s) -> avg: %.3f ms | min: %.3f ms | p95: %.3f ms\n",
-                fences ? "ON" : "OFF", avg, t.front(), t[95]);
+    auto runBench = [&](const char* label, uint32_t flags, float sharp) {
+        for (int i = 0; i < 15; ++i) engine.synthesizeZeroCopy(f0, f1, fO, sharp, flags);
+        std::vector<double> t(100);
+        for (int i = 0; i < 100; ++i) {
+            LiveStepStats st{};
+            engine.synthesizeZeroCopy(f0, f1, fO, sharp, flags, &st);
+            t[i] = st.totalSubmitToPresentMs;
+        }
+        std::sort(t.begin(), t.end());
+        double avg = std::accumulate(t.begin(), t.end(), 0.0) / t.size();
+        std::printf("[fgmtkd] %-26s -> avg: %.3f ms | min: %.3f ms | p95: %.3f ms\n",
+                    label, avg, t.front(), t[95]);
+    };
+
+    runBench("GPU Pyramid Flow + FSR1", 0u, 0.60f);
+    runBench("T1 Passthrough FSR1 EASU", FG_FLAG_PASSTHROUGH_T1, 0.60f);
+    runBench("MDLA 5.0 NPU + FSR1", FG_FLAG_USE_NPU_FLOW, 0.60f);
 
     engine.destroyImportedImage(f0); engine.destroyImportedImage(f1); engine.destroyImportedImage(fO);
     AHardwareBuffer_release(b0); AHardwareBuffer_release(b1); AHardwareBuffer_release(bO);

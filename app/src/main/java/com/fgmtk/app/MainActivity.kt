@@ -13,6 +13,7 @@ import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
@@ -46,8 +47,11 @@ import kotlin.concurrent.thread
 
 class MainActivity : ComponentActivity() {
 
-    private val logs = mutableStateListOf("Ready. Tap Self-Test to verify root fgmtkd + MDLA 5.0.")
-    private var sharpness by mutableFloatStateOf(0.0f)
+    private val logs = mutableStateListOf("Ready. GPU Pyramid Flow + True FSR1 EASU/RCAS loaded.")
+    private var sharpness by mutableFloatStateOf(0.60f)
+    private var captureScale by mutableFloatStateOf(0.75f)
+    private var splitFsr by mutableStateOf(false)
+    private var useNpuFlow by mutableStateOf(false)
     private var selfTesting by mutableStateOf(false)
     private var overlayRunning by mutableStateOf(FgOverlayService.isRunning)
 
@@ -59,10 +63,14 @@ class MainActivity : ComponentActivity() {
                 putExtra(FgOverlayService.EXTRA_RESULT_CODE, res.resultCode)
                 putExtra(FgOverlayService.EXTRA_DATA, res.data)
                 putExtra(FgOverlayService.EXTRA_SHARPNESS, sharpness)
+                putExtra(FgOverlayService.EXTRA_CAPTURE_SCALE, captureScale)
+                putExtra(FgOverlayService.EXTRA_SPLIT_FSR, splitFsr)
+                putExtra(FgOverlayService.EXTRA_USE_NPU, useNpuFlow)
             }
             startForegroundService(svc)
             overlayRunning = true
-            appendLog("Started Live MDLA 5.0 VSYNC Overlay (single-app capture)")
+            val eng = if (useNpuFlow) "MDLA 5.0 NPU" else "GPU Pyramid Flow"
+            appendLog("Started Live 120Hz ($eng | ${(captureScale * 100).toInt()}%->100% | RCAS ${"%.2f".format(sharpness)} | Split=$splitFsr)")
         } else {
             appendLog("MediaProjection cancelled")
         }
@@ -109,7 +117,7 @@ class MainActivity : ComponentActivity() {
                     color = Color(0xFFF3F4F6)
                 )
                 Text(
-                    text = "Dimensity 8300 · MDLA 5.0 + Mali-G615 AFBC · SDK 36",
+                    text = "Dimensity 8300 · Pyramid Flow / MDLA 5.0 + FSR1 EASU · SDK 36",
                     fontSize = 12.sp,
                     color = Color(0xFF9CA3AF)
                 )
@@ -117,7 +125,37 @@ class MainActivity : ComponentActivity() {
 
             Card(
                 modifier = Modifier.fillMaxWidth(),
-                insideMargin = androidx.compose.foundation.layout.PaddingValues(16.dp)
+                insideMargin = PaddingValues(16.dp)
+            ) {
+                Text(
+                    text = "Optical Flow Backend",
+                    fontSize = 14.sp,
+                    fontWeight = FontWeight.Medium,
+                    color = Color(0xFFF3F4F6)
+                )
+                Spacer(modifier = Modifier.height(8.dp))
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    TextButton(
+                        text = "GPU Flow (Smooth)",
+                        onClick = { useNpuFlow = false },
+                        modifier = Modifier.weight(1f),
+                        colors = if (!useNpuFlow) ButtonDefaults.textButtonColorsPrimary() else ButtonDefaults.textButtonColors()
+                    )
+                    TextButton(
+                        text = "MDLA 5.0 (NPU)",
+                        onClick = { useNpuFlow = true },
+                        modifier = Modifier.weight(1f),
+                        colors = if (useNpuFlow) ButtonDefaults.textButtonColorsPrimary() else ButtonDefaults.textButtonColors()
+                    )
+                }
+            }
+
+            Card(
+                modifier = Modifier.fillMaxWidth(),
+                insideMargin = PaddingValues(16.dp)
             ) {
                 Row(
                     modifier = Modifier.fillMaxWidth(),
@@ -125,31 +163,64 @@ class MainActivity : ComponentActivity() {
                     verticalAlignment = Alignment.CenterVertically
                 ) {
                     Text(
-                        text = "SGSR v1 / FSR1 Sharpness",
+                        text = "FSR 1 EASU + RCAS Sharpness",
                         fontSize = 14.sp,
                         fontWeight = FontWeight.Medium,
                         color = Color(0xFFF3F4F6)
                     )
                     Text(
-                        text = if (sharpness <= 0.005f) "OFF (Pure Warp)" else "${"%.2f".format(sharpness)}",
+                        text = if (sharpness <= 0.005f) "OFF" else "${"%.2f".format(sharpness)}",
                         fontSize = 13.sp,
                         color = Color(0xFF38BDF8)
                     )
                 }
-                Spacer(modifier = Modifier.height(8.dp))
+                Spacer(modifier = Modifier.height(6.dp))
                 Slider(
-                    progress = sharpness / 0.80f,
-                    onProgressChange = { p -> sharpness = (p * 0.80f).coerceIn(0f, 0.80f) },
+                    progress = sharpness,
+                    onProgressChange = { p -> sharpness = p.coerceIn(0f, 1f) },
+                    modifier = Modifier.fillMaxWidth()
+                )
+                Spacer(modifier = Modifier.height(10.dp))
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    TextButton(
+                        text = "67% (1.5x)",
+                        onClick = { captureScale = 0.67f },
+                        modifier = Modifier.weight(1f),
+                        colors = if (captureScale < 0.70f) ButtonDefaults.textButtonColorsPrimary() else ButtonDefaults.textButtonColors()
+                    )
+                    TextButton(
+                        text = "75% (1.33x)",
+                        onClick = { captureScale = 0.75f },
+                        modifier = Modifier.weight(1f),
+                        colors = if (captureScale in 0.70f..0.90f) ButtonDefaults.textButtonColorsPrimary() else ButtonDefaults.textButtonColors()
+                    )
+                    TextButton(
+                        text = "100% Native",
+                        onClick = { captureScale = 1.0f },
+                        modifier = Modifier.weight(1f),
+                        colors = if (captureScale > 0.90f) ButtonDefaults.textButtonColorsPrimary() else ButtonDefaults.textButtonColors()
+                    )
+                }
+                Spacer(modifier = Modifier.height(8.dp))
+                TextButton(
+                    text = if (splitFsr) "Split A/B Wipe: ON (Left=Raw | Right=FSR1)" else "Split A/B Wipe: OFF (Full Screen)",
+                    onClick = {
+                        splitFsr = !splitFsr
+                        if (splitFsr && sharpness < 0.35f) sharpness = 0.70f
+                    },
                     modifier = Modifier.fillMaxWidth()
                 )
             }
 
             Card(
                 modifier = Modifier.fillMaxWidth(),
-                insideMargin = androidx.compose.foundation.layout.PaddingValues(16.dp)
+                insideMargin = PaddingValues(16.dp)
             ) {
                 TextButton(
-                    text = if (selfTesting) "Running 1080p Zero-Copy Test..." else "Run 1080p Zero-Copy Self-Test",
+                    text = if (selfTesting) "Running Zero-Copy Self-Test..." else "Run 75%->1080p Zero-Copy Self-Test",
                     onClick = { if (!selfTesting) runSelfTest() },
                     enabled = !selfTesting,
                     modifier = Modifier.fillMaxWidth(),
@@ -175,7 +246,7 @@ class MainActivity : ComponentActivity() {
 
             Card(
                 modifier = Modifier.fillMaxWidth(),
-                insideMargin = androidx.compose.foundation.layout.PaddingValues(14.dp)
+                insideMargin = PaddingValues(14.dp)
             ) {
                 Text(
                     text = "Engine Telemetry",
@@ -207,34 +278,35 @@ class MainActivity : ComponentActivity() {
 
     private fun runSelfTest() {
         selfTesting = true
-        appendLog("--- Starting 1080p Zero-Copy Self-Test ---")
+        appendLog("--- Starting 1440x810 -> 1920x1080 Self-Test ---")
         thread {
             try {
                 val (handle, msg) = FgNative.deployAndConnect(this)
                 appendLog(msg)
                 if (handle == 0L) return@thread
 
-                val initRes = FgNative.nativeInitSession(handle, 1920, 1080, 1920, 1080)
+                val inW = 1440; val inH = 810; val outW = 1920; val outH = 1080
+                val initRes = FgNative.nativeInitSession(handle, inW, inH, outW, outH)
                 if (initRes[0] != 0f) {
                     appendLog("Session init failed (status=${initRes[0]})")
                     FgNative.nativeStopAndClose(handle)
                     return@thread
                 }
-                appendLog("MDLA load: ${"%.2f".format(initRes[1])} ms | Fences: ${if (initRes[2] > 0f) "ON" else "OFF"}")
+                appendLog("Init OK | MDLA: ${"%.2f".format(initRes[1])} ms | Fences: ${if (initRes[2] > 0f) "ON" else "OFF"}")
 
                 val usage = HardwareBuffer.USAGE_GPU_SAMPLED_IMAGE or HardwareBuffer.USAGE_GPU_COLOR_OUTPUT
-                val b0 = HardwareBuffer.create(1920, 1080, HardwareBuffer.RGBA_8888, 1, usage)
-                val b1 = HardwareBuffer.create(1920, 1080, HardwareBuffer.RGBA_8888, 1, usage)
-                val bO = HardwareBuffer.create(1920, 1080, HardwareBuffer.RGBA_8888, 1, usage)
+                val b0 = HardwareBuffer.create(inW, inH, HardwareBuffer.RGBA_8888, 1, usage)
+                val b1 = HardwareBuffer.create(inW, inH, HardwareBuffer.RGBA_8888, 1, usage)
+                val bO = HardwareBuffer.create(outW, outH, HardwareBuffer.RGBA_8888, 1, usage)
 
-                repeat(15) { FgNative.nativeStepBuffers(handle, b0, b1, bO, sharpness, false) }
+                val stepFlags = if (useNpuFlow) FgOverlayService.FLAG_USE_NPU_FLOW else 0
+                repeat(15) { FgNative.nativeStepBuffers(handle, b0, b1, bO, sharpness, stepFlags) }
 
                 val rtt = DoubleArray(100)
                 val eng = DoubleArray(100)
-                var fences = false
                 for (i in 0 until 100) {
                     val t0 = System.nanoTime()
-                    val res = FgNative.nativeStepBuffers(handle, b0, b1, bO, sharpness, false)
+                    val res = FgNative.nativeStepBuffers(handle, b0, b1, bO, sharpness, stepFlags)
                     val t1 = System.nanoTime()
                     if (res[0] != 0f) {
                         appendLog("Step failed at iter $i")
@@ -242,15 +314,13 @@ class MainActivity : ComponentActivity() {
                     }
                     eng[i] = res[1].toDouble()
                     rtt[i] = (t1 - t0) / 1_000_000.0
-                    fences = res[2] > 0f
                 }
 
                 eng.sort(); rtt.sort()
-                val avgEng = eng.average()
-                val avgRtt = rtt.average()
-                appendLog("1080p (100f, fences=${if (fences) "ON" else "OFF"}):")
-                appendLog("  Engine: avg=${"%.3f".format(avgEng)} ms | min=${"%.3f".format(eng[0])} ms")
-                appendLog("  JNI RTT: avg=${"%.3f".format(avgRtt)} ms | ${"%.1f".format(1000.0 / avgRtt)} FPS")
+                val tag = if (useNpuFlow) "MDLA 5.0 + FSR1" else "GPU Flow + FSR1"
+                appendLog("$tag (1440x810->1080p):")
+                appendLog("  Engine : avg=${"%.3f".format(eng.average())} ms | min=${"%.3f".format(eng[0])} ms")
+                appendLog("  JNI RTT: avg=${"%.3f".format(rtt.average())} ms | ${"%.1f".format(1000.0 / rtt.average())} FPS")
 
                 b0.close(); b1.close(); bO.close()
                 FgNative.nativeStopAndClose(handle)

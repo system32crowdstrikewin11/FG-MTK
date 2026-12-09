@@ -19,7 +19,7 @@ object FgNative {
         t1: HardwareBuffer,
         out: HardwareBuffer,
         sharpness: Float,
-        sceneCut: Boolean
+        flags: Int
     ): FloatArray
     external fun nativeStopAndClose(handle: Long)
 

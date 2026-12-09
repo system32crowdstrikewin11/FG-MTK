@@ -136,7 +136,7 @@ Java_com_fgmtk_app_FgNative_nativeInitSession(JNIEnv* env, jobject, jlong handle
 JNIEXPORT jfloatArray JNICALL
 Java_com_fgmtk_app_FgNative_nativeStepBuffers(JNIEnv* env, jobject, jlong handle,
                                               jobject t0Buf, jobject t1Buf, jobject outBuf,
-                                              jfloat sharpness, jboolean sceneCut) {
+                                              jfloat sharpness, jint flags) {
     jfloatArray arr = env->NewFloatArray(3);
     jfloat res[3] = {-1.0f, 0.0f, 0.0f};
     auto* st = reinterpret_cast<SessionState*>(handle);
@@ -155,7 +155,7 @@ Java_com_fgmtk_app_FgNative_nativeStepBuffers(JNIEnv* env, jobject, jlong handle
     }
 
     FgIpcHdr hdr{FGMTK_IPC_MAGIC, FG_OP_STEP, sizeof(FgStepReq)};
-    FgStepReq req{s0, s1, sOut, sharpness, sceneCut ? 1u : 0u};
+    FgStepReq req{s0, s1, sOut, sharpness, uint32_t(flags)};
     FgStepResp resp{-1, 0.0f, 0};
 
     if (fgSendAll(st->fd, &hdr, sizeof(hdr)) && fgSendAll(st->fd, &req, sizeof(req)) &&

@@ -6,7 +6,7 @@
 
 constexpr const char* FGMTK_SOCKET_NAME = "fgmtk_ctl";
 constexpr uint32_t FGMTK_IPC_MAGIC = 0x4B544D46; // "FMTK"
-constexpr uint32_t FGMTK_MAX_SLOTS = 8;
+constexpr uint32_t FGMTK_MAX_SLOTS = 16;
 
 enum FgIpcOp : uint32_t {
     FG_OP_INIT    = 1,
