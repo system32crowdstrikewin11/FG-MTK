@@ -1,0 +1,32 @@
+#!/data/data/com.termux/files/usr/bin/bash
+set -euo pipefail
+
+ROOT_DIR="$(cd "$(dirname "$0")" && pwd)"
+BUILD_DIR="$ROOT_DIR/build_termux"
+mkdir -p "$BUILD_DIR" "$ROOT_DIR/core/include"
+
+echo "[1/2] Compiling GLSL compute shaders -> SPIR-V headers..."
+glslangValidator -V --vn downscale_tex_spv "$ROOT_DIR/core/shaders/downscale_tex.comp" -o "$ROOT_DIR/core/include/downscale_tex.spv.h"
+glslangValidator -V --vn warp_upscale_spv  "$ROOT_DIR/core/shaders/warp_upscale.comp"  -o "$ROOT_DIR/core/include/warp_upscale.spv.h"
+
+echo "[2/2] Compiling native arm64-v8a binaries (Android API 34 Bionic target)..."
+CXX_FLAGS=(
+  --target=aarch64-linux-android34
+  -O3 -std=c++17
+  -I"$ROOT_DIR/core/include"
+  -include "$ROOT_DIR/core/include/ahwb_dl.h"
+)
+
+if [ -f "$ROOT_DIR/benchmarks/archive/fg_pipeline_tex.cpp" ]; then
+  clang++ "${CXX_FLAGS[@]}" "$ROOT_DIR/benchmarks/archive/fg_pipeline_tex.cpp" -o "$BUILD_DIR/fg_pipeline_tex" -ldl
+fi
+
+for src in "$ROOT_DIR"/core/src/*.cpp "$ROOT_DIR"/daemon/*.cpp; do
+  [ -e "$src" ] || continue
+  name="$(basename "${src%.cpp}")"
+  echo "  Building $name..."
+  clang++ "${CXX_FLAGS[@]}" "$src" -o "$BUILD_DIR/$name" -ldl
+done
+
+echo "Done! Binaries ready in $BUILD_DIR:"
+ls -lh "$BUILD_DIR"

@@ -1,0 +1,49 @@
+#version 450
+layout(local_size_x = 16, local_size_y = 16) in;
+
+layout(push_constant) uniform Params {
+    uint fullW;
+    uint fullH;
+    uint lowW;
+    uint lowH;
+} pc;
+
+layout(std430, binding = 0) readonly buffer Frame0 { uint f0[]; };
+layout(std430, binding = 1) readonly buffer Frame1 { uint f1[]; };
+// Output: [1, lowH, lowW, 8] FP16 = 4 uint32 words per pixel
+layout(std430, binding = 2) writeonly buffer LowTensor { uint outFp16[]; };
+
+vec4 sampleBilinear(bool isFrame1, vec2 uv) {
+    vec2 pos = uv * vec2(pc.fullW, pc.fullH) - 0.5;
+    ivec2 p0 = clamp(ivec2(floor(pos)), ivec2(0), ivec2(pc.fullW - 1, pc.fullH - 1));
+    ivec2 p1 = min(p0 + 1, ivec2(pc.fullW - 1, pc.fullH - 1));
+    vec2 f = fract(max(pos, vec2(0.0)));
+
+    uint i00 = uint(p0.y) * pc.fullW + uint(p0.x);
+    uint i10 = uint(p0.y) * pc.fullW + uint(p1.x);
+    uint i01 = uint(p1.y) * pc.fullW + uint(p0.x);
+    uint i11 = uint(p1.y) * pc.fullW + uint(p1.x);
+
+    vec4 c00 = unpackUnorm4x8(isFrame1 ? f1[i00] : f0[i00]);
+    vec4 c10 = unpackUnorm4x8(isFrame1 ? f1[i10] : f0[i10]);
+    vec4 c01 = unpackUnorm4x8(isFrame1 ? f1[i01] : f0[i01]);
+    vec4 c11 = unpackUnorm4x8(isFrame1 ? f1[i11] : f0[i11]);
+
+    return mix(mix(c00, c10, f.x), mix(c01, c11, f.x), f.y);
+}
+
+void main() {
+    uint x = gl_GlobalInvocationID.x;
+    uint y = gl_GlobalInvocationID.y;
+    if (x >= pc.lowW || y >= pc.lowH) return;
+
+    vec2 uv = (vec2(x, y) + 0.5) / vec2(pc.lowW, pc.lowH);
+    vec4 c0 = sampleBilinear(false, uv);
+    vec4 c1 = sampleBilinear(true, uv);
+
+    uint base = (y * pc.lowW + x) * 4u;
+    outFp16[base + 0u] = packHalf2x16(c0.rg);
+    outFp16[base + 1u] = packHalf2x16(c0.ba);
+    outFp16[base + 2u] = packHalf2x16(c1.rg);
+    outFp16[base + 3u] = packHalf2x16(c1.ba);
+}

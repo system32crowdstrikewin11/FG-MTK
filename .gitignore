@@ -1,0 +1,14 @@
+build_termux/
+build_ci/
+build/
+.gradle/
+local.properties
+*.o
+*.a
+*.so
+*.apk
+*.dla
+*.pt
+*.pth
+*.onnx
+.DS_Store

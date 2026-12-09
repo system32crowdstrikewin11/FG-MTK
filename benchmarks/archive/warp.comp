@@ -1,0 +1,64 @@
+#version 450
+layout(local_size_x = 16, local_size_y = 16) in;
+
+layout(push_constant) uniform Params {
+    uint fullW;
+    uint fullH;
+    uint flowW;
+    uint flowH;
+} pc;
+
+layout(std430, binding = 0) readonly buffer Frame0 { uint f0[]; };
+layout(std430, binding = 1) readonly buffer Frame1 { uint f1[]; };
+// Input from MDLA 5.0: [1, flowH, flowW, 4] FP16 = 2 uint32 words per pixel (dx0, dy0, dx1, dy1)
+layout(std430, binding = 2) readonly buffer FlowTensor { uint flowFp16[]; };
+layout(std430, binding = 3) writeonly buffer OutFrame { uint outRgba[]; };
+
+vec4 readFlow(ivec2 p) {
+    ivec2 cp = clamp(p, ivec2(0), ivec2(pc.flowW - 1, pc.flowH - 1));
+    uint idx = (uint(cp.y) * pc.flowW + uint(cp.x)) * 2u;
+    vec2 mv0 = unpackHalf2x16(flowFp16[idx + 0u]);
+    vec2 mv1 = unpackHalf2x16(flowFp16[idx + 1u]);
+    return vec4(mv0, mv1);
+}
+
+vec4 sampleFrame(bool isFrame1, vec2 uv) {
+    vec2 pos = clamp(uv, vec2(0.0), vec2(1.0)) * vec2(pc.fullW - 1u, pc.fullH - 1u);
+    ivec2 p0 = ivec2(floor(pos));
+    ivec2 p1 = min(p0 + 1, ivec2(pc.fullW - 1, pc.fullH - 1));
+    vec2 f = fract(pos);
+
+    uint i00 = uint(p0.y) * pc.fullW + uint(p0.x);
+    uint i10 = uint(p0.y) * pc.fullW + uint(p1.x);
+    uint i01 = uint(p1.y) * pc.fullW + uint(p0.x);
+    uint i11 = uint(p1.y) * pc.fullW + uint(p1.x);
+
+    vec4 c00 = unpackUnorm4x8(isFrame1 ? f1[i00] : f0[i00]);
+    vec4 c10 = unpackUnorm4x8(isFrame1 ? f1[i10] : f0[i10]);
+    vec4 c01 = unpackUnorm4x8(isFrame1 ? f1[i01] : f0[i01]);
+    vec4 c11 = unpackUnorm4x8(isFrame1 ? f1[i11] : f0[i11]);
+
+    return mix(mix(c00, c10, f.x), mix(c01, c11, f.x), f.y);
+}
+
+void main() {
+    uint x = gl_GlobalInvocationID.x;
+    uint y = gl_GlobalInvocationID.y;
+    if (x >= pc.fullW || y >= pc.fullH) return;
+
+    vec2 uv = (vec2(x, y) + 0.5) / vec2(pc.fullW, pc.fullH);
+    vec2 fpos = uv * vec2(pc.flowW, pc.flowH) - 0.5;
+    ivec2 fp0 = ivec2(floor(fpos));
+    vec2 ff = fract(max(fpos, vec2(0.0)));
+
+    vec4 fl = mix(
+        mix(readFlow(fp0), readFlow(fp0 + ivec2(1, 0)), ff.x),
+        mix(readFlow(fp0 + ivec2(0, 1)), readFlow(fp0 + ivec2(1, 1)), ff.x),
+        ff.y
+    );
+
+    // Scale normalized flow offsets and backward-warp both frames
+    vec4 s0 = sampleFrame(false, uv + fl.xy * 0.05);
+    vec4 s1 = sampleFrame(true,  uv - fl.zw * 0.05);
+    outRgba[y * pc.fullW + x] = packUnorm4x8(mix(s0, s1, 0.5));
+}

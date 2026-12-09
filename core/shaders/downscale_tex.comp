@@ -1,0 +1,30 @@
+#version 450
+layout(local_size_x = 16, local_size_y = 16) in;
+
+layout(push_constant) uniform Params {
+    uint fullW;
+    uint fullH;
+    uint lowW;
+    uint lowH;
+} pc;
+
+layout(binding = 0) uniform sampler2D tex0;
+layout(binding = 1) uniform sampler2D tex1;
+// Output to shared AHardwareBuffer: [1, lowH, lowW, 8] FP16
+layout(std430, binding = 2) writeonly buffer LowTensor { uint outFp16[]; };
+
+void main() {
+    uint x = gl_GlobalInvocationID.x;
+    uint y = gl_GlobalInvocationID.y;
+    if (x >= pc.lowW || y >= pc.lowH) return;
+
+    vec2 uv = (vec2(x, y) + 0.5) / vec2(pc.lowW, pc.lowH);
+    vec4 c0 = texture(tex0, uv);
+    vec4 c1 = texture(tex1, uv);
+
+    uint base = (y * pc.lowW + x) * 4u;
+    outFp16[base + 0u] = packHalf2x16(c0.rg);
+    outFp16[base + 1u] = packHalf2x16(c0.ba);
+    outFp16[base + 2u] = packHalf2x16(c1.rg);
+    outFp16[base + 3u] = packHalf2x16(c1.ba);
+}
