@@ -10,8 +10,8 @@ import android.content.pm.ServiceInfo
 import android.graphics.Bitmap
 import android.graphics.Color
 import android.graphics.ColorSpace
-import android.graphics.PixelFormat
 import android.graphics.Paint
+import android.graphics.PixelFormat
 import android.graphics.PorterDuff
 import android.graphics.PorterDuffXfermode
 import android.graphics.Rect
@@ -27,13 +27,15 @@ import android.os.Handler
 import android.os.HandlerThread
 import android.os.IBinder
 import android.os.Looper
+import android.view.Choreographer
 import android.view.Gravity
+import android.view.Surface
 import android.view.SurfaceHolder
 import android.view.SurfaceView
 import android.view.WindowManager
 import android.widget.TextView
+import java.util.concurrent.atomic.AtomicInteger
 import kotlin.math.max
-import kotlin.math.min
 
 class FgOverlayService : Service() {
 
@@ -45,9 +47,31 @@ class FgOverlayService : Service() {
         @Volatile var lastTelemetry = "Idle"
     }
 
+    private class RefImage(val image: Image) {
+        private var refs = 1
+        @Synchronized
+        fun retain(): RefImage {
+            refs++
+            return this
+        }
+        @Synchronized
+        fun release() {
+            refs--
+            if (refs == 0) {
+                try { image.close() } catch (_: Exception) {}
+            }
+        }
+    }
+
     private val mainHandler = Handler(Looper.getMainLooper())
+    // Lock order if both acquired: pipelineLock -> presentLock (presentThread only uses presentLock)
     private val pipelineLock = Any()
-    private val blitPaint = Paint(Paint.FILTER_BITMAP_FLAG).apply { xfermode = PorterDuffXfermode(PorterDuff.Mode.SRC) }
+    private val presentLock = Any()
+
+    private val blitPaint = Paint(Paint.FILTER_BITMAP_FLAG).apply {
+        xfermode = PorterDuffXfermode(PorterDuff.Mode.SRC)
+    }
+    private val srgbColorSpace = ColorSpace.get(ColorSpace.Named.SRGB)
 
     private var mediaProjection: MediaProjection? = null
     private var virtualDisplay: VirtualDisplay? = null
@@ -55,24 +79,77 @@ class FgOverlayService : Service() {
     private var overlayView: SurfaceView? = null
     private var hudPill: TextView? = null
     private var windowManager: WindowManager? = null
+
     private var workerThread: HandlerThread? = null
     private var workerHandler: Handler? = null
+    private var presentThread: HandlerThread? = null
+    private var presentHandler: Handler? = null
+    private var choreographer: Choreographer? = null
 
     private var daemonHandle: Long = 0L
     private var outHwBufs: Array<HardwareBuffer>? = null
     private var outRingIdx = 0
-    private var prevImage: Image? = null
+    private var prevImage: RefImage? = null
     private var sharpness = 0.0f
 
     private var curCapW = 0
     private var curCapH = 0
     private var curSurfW = 0
     private var curSurfH = 0
+    private var activeSurface: Surface? = null
 
-    private var lastFrameNs = 0L
-    private var fpsWindowStartNs = 0L
-    private var inFramesInWindow = 0
-    private var outFramesInWindow = 0
+    // VSYNC presentation queue (protected by presentLock)
+    private var pendingMidBuf: HardwareBuffer? = null
+    private var pendingRealImg: RefImage? = null
+    private var realDueNs: Long = 0L
+    private var smoothedDtNs: Long = 16_666_667L
+
+    // Telemetry counters
+    private var lastCaptureNs: Long = 0L
+    private var fpsWindowStartNs: Long = 0L
+    private val inFramesCounter = AtomicInteger(0)
+    private val outFramesCounter = AtomicInteger(0)
+    @Volatile private var lastSynthMs = 0.0
+    @Volatile private var lastFencesOn = false
+
+    private val vsyncCallback = object : Choreographer.FrameCallback {
+        override fun doFrame(frameTimeNanos: Long) {
+            if (!isRunning) return
+            choreographer?.postFrameCallback(this)
+
+            synchronized(presentLock) {
+                val surf = activeSurface ?: return
+                if (!surf.isValid || curSurfW <= 0 || curSurfH <= 0) return
+                val dstRect = Rect(0, 0, curSurfW, curSurfH)
+
+                val mid = pendingMidBuf
+                if (mid != null) {
+                    pendingMidBuf = null
+                    drawHwBuffer(surf, mid, srgbColorSpace, dstRect)
+                    outFramesCounter.incrementAndGet()
+                    // Schedule real frame T1 for half an input period later (3.5 ms VSYNC snap tolerance)
+                    val halfNs = (smoothedDtNs / 2L).coerceIn(6_000_000L, 22_000_000L)
+                    realDueNs = frameTimeNanos + halfNs - 3_500_000L
+                    return
+                }
+
+                val realRef = pendingRealImg
+                if (realRef != null && frameTimeNanos >= realDueNs) {
+                    pendingRealImg = null
+                    val hb = try { realRef.image.hardwareBuffer } catch (_: Exception) { null }
+                    if (hb != null) {
+                        try {
+                            drawHwBuffer(surf, hb, srgbColorSpace, dstRect)
+                            outFramesCounter.incrementAndGet()
+                        } finally {
+                            hb.close()
+                        }
+                    }
+                    realRef.release()
+                }
+            }
+        }
+    }
 
     override fun onBind(intent: Intent?): IBinder? = null
 
@@ -100,6 +177,8 @@ class FgOverlayService : Service() {
         windowManager = getSystemService(WindowManager::class.java)
         workerThread = HandlerThread("FgMtkPipeline").apply { start() }
         workerHandler = Handler(workerThread!!.looper)
+        presentThread = HandlerThread("FgMtkPresent").apply { start() }
+        presentHandler = Handler(presentThread!!.looper)
 
         val mpm = getSystemService(Context.MEDIA_PROJECTION_SERVICE) as MediaProjectionManager
         val mp = mpm.getMediaProjection(resultCode, data) ?: run {
@@ -114,6 +193,10 @@ class FgOverlayService : Service() {
         }, workerHandler)
 
         isRunning = true
+        presentHandler?.post {
+            choreographer = Choreographer.getInstance()
+            choreographer?.postFrameCallback(vsyncCallback)
+        }
         showHudPill("FG-MTK | Connecting MDLA 5.0...")
 
         workerHandler?.post {
@@ -142,7 +225,7 @@ class FgOverlayService : Service() {
         nm.createNotificationChannel(NotificationChannel(chId, "FG-MTK Engine", NotificationManager.IMPORTANCE_LOW))
         val notif = Notification.Builder(this, chId)
             .setContentTitle("FG-MTK Active (MDLA 5.0)")
-            .setContentText("Zero-copy 120Hz frame generation running")
+            .setContentText("Zero-copy 120Hz VSYNC frame generation running")
             .setSmallIcon(android.R.drawable.ic_media_play)
             .build()
         startForeground(101, notif, ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION)
@@ -208,7 +291,14 @@ class FgOverlayService : Service() {
                 if (width <= 0 || height <= 0) return
                 workerHandler?.post { reconfigurePipeline(mp, holder, width, height) }
             }
-            override fun surfaceDestroyed(holder: SurfaceHolder) {}
+            override fun surfaceDestroyed(holder: SurfaceHolder) {
+                synchronized(presentLock) {
+                    activeSurface = null
+                    pendingMidBuf = null
+                    pendingRealImg?.release()
+                    pendingRealImg = null
+                }
+            }
         })
 
         wm.addView(sv, lp)
@@ -229,18 +319,37 @@ class FgOverlayService : Service() {
             val capW = max(64, ((surfW * scale).toInt() / 8) * 8)
             val capH = max(64, ((surfH * scale).toInt() / 8) * 8)
 
-            curSurfW = surfW
-            curSurfH = surfH
+            val surface = holder.surface
+            try {
+                surface.setFrameRate(
+                    120f,
+                    Surface.FRAME_RATE_COMPATIBILITY_FIXED_SOURCE,
+                    Surface.CHANGE_FRAME_RATE_ALWAYS
+                )
+            } catch (_: Throwable) {}
+
+            synchronized(presentLock) {
+                curSurfW = surfW
+                curSurfH = surfH
+                activeSurface = surface
+            }
+
             if (capW == curCapW && capH == curCapH && imageReader != null) return
             curCapW = capW
             curCapH = capH
 
-            prevImage?.close()
+            synchronized(presentLock) {
+                pendingMidBuf = null
+                pendingRealImg?.release()
+                pendingRealImg = null
+                outHwBufs?.forEach { it.close() }
+                outHwBufs = null
+            }
+
+            prevImage?.release()
             prevImage = null
             imageReader?.close()
             imageReader = null
-            outHwBufs?.forEach { it.close() }
-            outHwBufs = null
             outRingIdx = 0
 
             val initRes = FgNative.nativeInitSession(daemonHandle, capW, capH, capW, capH)
@@ -250,30 +359,31 @@ class FgOverlayService : Service() {
                 return
             }
 
-            // Triple-buffer output ring so SurfaceFlinger never reads a buffer being written by Vulkan
-            val ring = Array(3) {
+            // 4-buffer output ring ensures zero overlap between fgmtkd, VSYNC presenter, and SurfaceFlinger
+            val ring = Array(4) {
                 HardwareBuffer.create(
                     capW, capH, HardwareBuffer.RGBA_8888, 1,
                     HardwareBuffer.USAGE_GPU_SAMPLED_IMAGE or HardwareBuffer.USAGE_GPU_COLOR_OUTPUT
                 )
             }
-            outHwBufs = ring
+            synchronized(presentLock) {
+                outHwBufs = ring
+            }
 
             val reader = ImageReader.newInstance(
-                capW, capH, PixelFormat.RGBA_8888, 4,
+                capW, capH, PixelFormat.RGBA_8888, 5,
                 HardwareBuffer.USAGE_GPU_SAMPLED_IMAGE
             )
             imageReader = reader
-            val srgb = ColorSpace.get(ColorSpace.Named.SRGB)
             val dpi = resources.displayMetrics.densityDpi
 
             fpsWindowStartNs = System.nanoTime()
-            inFramesInWindow = 0
-            outFramesInWindow = 0
-            lastFrameNs = 0L
+            inFramesCounter.set(0)
+            outFramesCounter.set(0)
+            lastCaptureNs = 0L
 
             reader.setOnImageAvailableListener({ r ->
-                onCapturedFrame(r, holder, srgb)
+                onCapturedFrame(r)
             }, workerHandler)
 
             val vd = virtualDisplay
@@ -289,76 +399,77 @@ class FgOverlayService : Service() {
             }
 
             lastTelemetry = "Active ${capW}x${capH} | MDLA load ${"%.1f".format(initRes[1])}ms | Fences=${if (initRes[2] > 0f) "ON" else "OFF"}"
-            updateHud("FG-MTK LIVE | ${capW}x${capH} | Fences:${if (initRes[2] > 0f) "ON" else "OFF"}")
+            updateHud("FG-MTK VSYNC | ${capW}x${capH} | Fences:${if (initRes[2] > 0f) "ON" else "OFF"}")
         }
     }
 
-    private fun onCapturedFrame(reader: ImageReader, holder: SurfaceHolder, srgb: ColorSpace) {
+    private fun onCapturedFrame(reader: ImageReader) {
         synchronized(pipelineLock) {
             if (daemonHandle == 0L || reader != imageReader) return
             val ring = outHwBufs ?: return
-            val currImg = try { reader.acquireLatestImage() } catch (_: Exception) { null } ?: return
+            val rawImg = try { reader.acquireLatestImage() } catch (_: Exception) { null } ?: return
+            val currRef = RefImage(rawImg)
             val nowNs = System.nanoTime()
 
             val prev = prevImage
             if (prev == null) {
-                prevImage = currImg
-                lastFrameNs = nowNs
+                prevImage = currRef
+                lastCaptureNs = nowNs
+                synchronized(presentLock) {
+                    pendingRealImg?.release()
+                    pendingRealImg = currRef.retain()
+                    realDueNs = 0L
+                }
                 return
             }
 
-            val dtMs = if (lastFrameNs > 0L) (nowNs - lastFrameNs) / 1_000_000.0 else 16.6
-            lastFrameNs = nowNs
+            val dtNs = (nowNs - lastCaptureNs).coerceIn(10_000_000L, 45_000_000L)
+            lastCaptureNs = nowNs
 
-            val b0 = prev.hardwareBuffer
-            val b1 = currImg.hardwareBuffer
-            val surface = holder.surface
+            val b0 = try { prev.image.hardwareBuffer } catch (_: Exception) { null }
+            val b1 = try { currRef.image.hardwareBuffer } catch (_: Exception) { null }
 
             try {
-                if (b0 != null && b1 != null && surface.isValid) {
+                if (b0 != null && b1 != null) {
                     val outBuf = ring[outRingIdx]
                     outRingIdx = (outRingIdx + 1) % ring.size
 
                     val res = FgNative.nativeStepBuffers(daemonHandle, b0, b1, outBuf, sharpness, false)
                     if (res[0] == 0f) {
-                        val dstRect = Rect(0, 0, curSurfW, curSurfH)
-                        drawHwBuffer(surface, outBuf, srgb, dstRect)
-                        outFramesInWindow++
+                        lastSynthMs = res[1].toDouble()
+                        lastFencesOn = res[2] > 0f
+                        inFramesCounter.incrementAndGet()
 
-                        val synthMs = res[1].toDouble()
-                        val targetHalfMs = min(14.0, max(2.0, dtMs * 0.5))
-                        val sleepMs = (targetHalfMs - synthMs).toLong()
-                        if (sleepMs in 1..12) {
-                            try { Thread.sleep(sleepMs) } catch (_: InterruptedException) {}
+                        synchronized(presentLock) {
+                            smoothedDtNs = ((smoothedDtNs * 4L) + dtNs) / 5L
+                            pendingMidBuf = outBuf
+                            pendingRealImg?.release()
+                            pendingRealImg = currRef.retain()
                         }
-                        drawHwBuffer(surface, b1, srgb, dstRect)
-                        outFramesInWindow++
-                        inFramesInWindow++
 
-                    val winSec = (System.nanoTime() - fpsWindowStartNs) / 1_000_000_000.0
-                    if (winSec >= 0.5) {
-                        val inFps = (inFramesInWindow / winSec).toInt()
-                        val outFps = (outFramesInWindow / winSec).toInt()
-                        val fencesStr = if (res[2] > 0f) "ON" else "OFF"
-                        val hud = "FG-MTK LIVE | ${curCapW}x${curCapH} | ${inFps}->${outFps} FPS | ${"%.2f".format(synthMs)}ms | F:$fencesStr"
-                        lastTelemetry = hud
-                        updateHud(hud)
-                        fpsWindowStartNs = System.nanoTime()
-                        inFramesInWindow = 0
-                        outFramesInWindow = 0
+                        val winSec = (System.nanoTime() - fpsWindowStartNs) / 1_000_000_000.0
+                        if (winSec >= 0.5) {
+                            val inFps = (inFramesCounter.getAndSet(0) / winSec).toInt()
+                            val outFps = (outFramesCounter.getAndSet(0) / winSec).toInt()
+                            val fencesStr = if (lastFencesOn) "ON" else "OFF"
+                            val hud = "FG-MTK VSYNC | ${curCapW}x${curCapH} | ${inFps}->${outFps} FPS | ${"%.2f".format(lastSynthMs)}ms | F:$fencesStr"
+                            lastTelemetry = hud
+                            updateHud(hud)
+                            fpsWindowStartNs = System.nanoTime()
+                        }
                     }
-                }
                 }
             } finally {
                 b0?.close()
                 b1?.close()
             }
-            prev.close()
-            prevImage = currImg
+
+            prev.release()
+            prevImage = currRef
         }
     }
 
-    private fun drawHwBuffer(surface: android.view.Surface, buf: HardwareBuffer, cs: ColorSpace, dstRect: Rect) {
+    private fun drawHwBuffer(surface: Surface, buf: HardwareBuffer, cs: ColorSpace, dstRect: Rect) {
         val bmp = Bitmap.wrapHardwareBuffer(buf, cs) ?: return
         val canvas = surface.lockHardwareCanvas()
         try {
@@ -372,14 +483,20 @@ class FgOverlayService : Service() {
         isRunning = false
         setUntrustedTouchBypass(enable = false, blocking = false)
         synchronized(pipelineLock) {
+            synchronized(presentLock) {
+                activeSurface = null
+                pendingMidBuf = null
+                pendingRealImg?.release()
+                pendingRealImg = null
+                outHwBufs?.forEach { it.close() }
+                outHwBufs = null
+            }
             virtualDisplay?.release()
             virtualDisplay = null
             imageReader?.close()
             imageReader = null
-            prevImage?.close()
+            prevImage?.release()
             prevImage = null
-            outHwBufs?.forEach { it.close() }
-            outHwBufs = null
             mediaProjection?.stop()
             mediaProjection = null
             if (daemonHandle != 0L) {
@@ -393,6 +510,7 @@ class FgOverlayService : Service() {
             overlayView = null
             hudPill = null
         }
+        presentThread?.quitSafely()
         workerThread?.quitSafely()
         super.onDestroy()
     }
