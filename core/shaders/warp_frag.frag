@@ -15,22 +15,10 @@ layout(push_constant) uniform Params {
 
 layout(binding = 0) uniform sampler2D tex0;
 layout(binding = 1) uniform sampler2D tex1;
-layout(std430, binding = 2) readonly buffer FlowTensor { uint flowFp16[]; };
+layout(binding = 2) uniform sampler2D flowMvTex;
+layout(binding = 3) uniform sampler2D flowMaskTex;
 
-struct FlowSample {
-    vec2 mv0;
-    vec2 mv1;
-    float maskLogit;
-};
 
-FlowSample readFlow(ivec2 p) {
-    ivec2 cp = clamp(p, ivec2(0), ivec2(int(pc.flowW) - 1, int(pc.flowH) - 1));
-    uint idx = (uint(cp.y) * pc.flowW + uint(cp.x)) * 4u;
-    vec2 mv0 = unpackHalf2x16(flowFp16[idx + 0u]);
-    vec2 mv1 = unpackHalf2x16(flowFp16[idx + 1u]);
-    vec2 mc  = unpackHalf2x16(flowFp16[idx + 2u]);
-    return FlowSample(mv0, mv1, mc.x);
-}
 
 float luma(vec3 c) {
     return dot(c, vec3(0.299, 0.587, 0.114));
@@ -48,8 +36,14 @@ vec3 sampleSrc(vec2 uv, vec2 off0, vec2 off1, float mask, bool passthrough) {
 
     // Full-res photometric disocclusion & bad-vector guard:
     // Eliminates halo/tearing artifacts around silhouettes & glowing effects
+    bool isNpuRife = (pc.flags & 4u) != 0u;
     float warpDiff = dot(abs(c0 - c1), vec3(0.3333));
-    if (warpDiff > 0.065) {
+    if (isNpuRife) {
+        if (warpDiff > 0.26) {
+            float t = smoothstep(0.26, 0.48, warpDiff);
+            warped = mix(warped, c1, t * 0.65);
+        }
+    } else if (warpDiff > 0.065) {
         vec2 uClamp = clamp(uv, vec2(0.0), vec2(1.0));
         vec3 r0 = texture(tex0, uClamp).rgb;
         vec3 r1 = texture(tex1, uClamp).rgb;
@@ -217,23 +211,10 @@ void main() {
     float mask = 1.0;
 
     if (!passthrough) {
-        vec2 fpos = vUv * vec2(pc.flowW, pc.flowH) - 0.5;
-        ivec2 fp0 = ivec2(floor(fpos));
-        vec2 ff = fract(max(fpos, vec2(0.0)));
-
-        FlowSample f00 = readFlow(fp0);
-        FlowSample f10 = readFlow(fp0 + ivec2(1, 0));
-        FlowSample f01 = readFlow(fp0 + ivec2(0, 1));
-        FlowSample f11 = readFlow(fp0 + ivec2(1, 1));
-
-        vec2 mv0 = clamp(mix(mix(f00.mv0, f10.mv0, ff.x), mix(f01.mv0, f11.mv0, ff.x), ff.y), vec2(-36.0), vec2(36.0));
-        vec2 mv1 = clamp(mix(mix(f00.mv1, f10.mv1, ff.x), mix(f01.mv1, f11.mv1, ff.x), ff.y), vec2(-36.0), vec2(36.0));
-        float logit = mix(mix(f00.maskLogit, f10.maskLogit, ff.x), mix(f01.maskLogit, f11.maskLogit, ff.x), ff.y);
-        mask = 1.0 / (1.0 + exp(-clamp(logit, -6.0, 6.0)));
-
-        vec2 uvScale = 0.5 / vec2(pc.flowW, pc.flowH);
-        off0 = mv0 * uvScale;
-        off1 = mv1 * uvScale;
+        vec4 offs = texture(flowMvTex, vUv);
+        off0 = offs.xy;
+        off1 = offs.zw;
+        mask = texture(flowMaskTex, vUv).r;
     }
 
     bool enableUp = (!splitPreview) || (vUv.x >= 0.5);

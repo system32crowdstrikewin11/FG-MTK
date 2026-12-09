@@ -124,6 +124,7 @@ class FgOverlayService : Service() {
     // Strict 2-slot low-latency FIFO queue (never buffers old pairs)
     private val presentQueue = ArrayDeque<QueuedFrame>(4)
     private var smoothedDtNs: Long = 16_666_667L
+    private var lastMidPresentedNs: Long = 0L
 
     private var lastCaptureNs: Long = 0L
     private var fpsWindowStartNs: Long = 0L
@@ -162,6 +163,7 @@ class FgOverlayService : Service() {
                 head.release()
 
                 if (head.isSynth) {
+                    lastMidPresentedNs = frameTimeNanos
                     val next = presentQueue.firstOrNull()
                     if (next != null && !next.isSynth) {
                         val halfNs = (smoothedDtNs / 2L).coerceIn(6_000_000L, 22_000_000L)
@@ -512,8 +514,16 @@ class FgOverlayService : Service() {
                     )
                     if (resMid[0] == 0f) {
                         var totalMs = resMid[1].toDouble()
-                        var outReal: HardwareBuffer? = null
+                        inFramesCounter.incrementAndGet()
 
+                        // Push T0.5 immediately so Choreographer presents it without waiting on T1 upscaling
+                        synchronized(presentLock) {
+                            smoothedDtNs = ((smoothedDtNs * 4L) + dtNs) / 5L
+                            if (presentQueue.size >= 2) clearPresentQueueLocked()
+                            presentQueue.addLast(QueuedFrame(outMid, null, true, 0L))
+                        }
+
+                        var outReal: HardwareBuffer? = null
                         if (needT1Process) {
                             val candReal = nextOutBuf(ring)
                             val resReal = FgNative.nativeStepBuffers(
@@ -524,21 +534,16 @@ class FgOverlayService : Service() {
                                 totalMs += resReal[1].toDouble()
                             }
                         }
-
                         lastSynthMs = totalMs
-                        inFramesCounter.incrementAndGet()
 
-                        // Low-latency cap: never stack more than the latest [T0.5, T1] pair
                         synchronized(presentLock) {
-                            smoothedDtNs = ((smoothedDtNs * 4L) + dtNs) / 5L
-                            if (presentQueue.size >= 2) {
-                                clearPresentQueueLocked()
-                            }
-                            presentQueue.addLast(QueuedFrame(outMid, null, true, 0L))
+                            val midStillQueued = presentQueue.any { it.isSynth }
+                            val halfNs = (smoothedDtNs / 2L).coerceIn(6_000_000L, 22_000_000L)
+                            val dueNs = if (midStillQueued) Long.MAX_VALUE else (lastMidPresentedNs + halfNs - 2_800_000L)
                             if (outReal != null) {
-                                presentQueue.addLast(QueuedFrame(outReal, null, false, Long.MAX_VALUE))
+                                presentQueue.addLast(QueuedFrame(outReal, null, false, dueNs))
                             } else {
-                                presentQueue.addLast(QueuedFrame(null, currRef.retain(), false, Long.MAX_VALUE))
+                                presentQueue.addLast(QueuedFrame(null, currRef.retain(), false, dueNs))
                             }
                         }
 

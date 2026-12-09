@@ -14,6 +14,7 @@ glslangValidator -V --vn warp_frag_spv       "$ROOT_DIR/core/shaders/warp_frag.f
 glslangValidator -V --vn flow_coarse_spv     "$ROOT_DIR/core/shaders/flow_coarse.comp" -o "$ROOT_DIR/core/include/flow_coarse.spv.h"
 glslangValidator -V --vn flow_refine_spv     "$ROOT_DIR/core/shaders/flow_refine.comp" -o "$ROOT_DIR/core/include/flow_refine.spv.h"
 glslangValidator -V --vn flow_smooth_spv     "$ROOT_DIR/core/shaders/flow_smooth.comp" -o "$ROOT_DIR/core/include/flow_smooth.spv.h"
+glslangValidator -V --vn flow_unpack_spv     "$ROOT_DIR/core/shaders/flow_unpack.comp" -o "$ROOT_DIR/core/include/flow_unpack.spv.h"
 
 echo "[2/2] Compiling native arm64-v8a binaries (Android 16 / API 36, 16KB aligned)..."
 CXX_FLAGS=(

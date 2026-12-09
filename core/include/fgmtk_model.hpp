@@ -46,6 +46,7 @@ enum FgOpType : uint32_t {
     FG_OP_PRELU  = 2,
     FG_OP_ADD    = 3,
     FG_OP_D2S    = 4,
+    FG_OP_CONCAT = 5,
 };
 
 struct FgGraphOpDesc {

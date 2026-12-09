@@ -1,0 +1,27 @@
+#version 450
+layout(local_size_x = 16, local_size_y = 16) in;
+
+layout(push_constant) uniform PC {
+    uint flowW;
+    uint flowH;
+} pc;
+
+layout(std430, binding = 0) readonly buffer FlowTensor { uint flowFp16[]; };
+layout(binding = 1, rgba16f) writeonly uniform image2D outFlowMv;
+layout(binding = 2, r16f)    writeonly uniform image2D outFlowMask;
+
+void main() {
+    uint gx = gl_GlobalInvocationID.x;
+    uint gy = gl_GlobalInvocationID.y;
+    if (gx >= pc.flowW || gy >= pc.flowH) return;
+
+    uint idx = (gy * pc.flowW + gx) * 4u;
+    vec2 mv0 = clamp(unpackHalf2x16(flowFp16[idx + 0u]), vec2(-36.0), vec2(36.0));
+    vec2 mv1 = clamp(unpackHalf2x16(flowFp16[idx + 1u]), vec2(-36.0), vec2(36.0));
+    float logit = clamp(unpackHalf2x16(flowFp16[idx + 2u]).x, -6.0, 6.0);
+    float mask = 1.0 / (1.0 + exp(-logit));
+
+    vec2 uvScale = 0.5 / vec2(pc.flowW, pc.flowH);
+    imageStore(outFlowMv, ivec2(gx, gy), vec4(mv0 * uvScale, mv1 * uvScale));
+    imageStore(outFlowMask, ivec2(gx, gy), vec4(mask, 0.0, 0.0, 0.0));
+}

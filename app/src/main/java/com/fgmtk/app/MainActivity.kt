@@ -50,7 +50,7 @@ import kotlin.math.roundToInt
 class MainActivity : ComponentActivity() {
 
     private val logs = mutableStateListOf(
-        "Official profile active: MDLA 5.0 RIFE v4.6 (NPU) + SGSR v1 + 75% -> 1080p.",
+        "Official profile active: MDLA 5.0 RIFE v4.17L (NPU) + SGSR v1 + 75% -> 1080p.",
         "Tip: To show PerfCat on top right now, toggle PerfCat overlay off & on after starting FG-MTK."
     )
 
@@ -229,7 +229,7 @@ class MainActivity : ComponentActivity() {
                             colors = if (!useNpuFlow) ButtonDefaults.textButtonColorsPrimary() else ButtonDefaults.textButtonColors()
                         )
                         TextButton(
-                            text = "MDLA 5.0 (RIFE v4.6)",
+                            text = "MDLA 5.0 (RIFE v4.17L)",
                             onClick = { useNpuFlow = true; presetIdx = 3 },
                             modifier = Modifier.weight(1f),
                             colors = if (useNpuFlow) ButtonDefaults.textButtonColorsPrimary() else ButtonDefaults.textButtonColors()

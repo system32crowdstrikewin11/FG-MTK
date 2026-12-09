@@ -13,6 +13,7 @@
 #include <string>
 #include <sys/socket.h>
 #include <sys/un.h>
+#include <sys/resource.h>
 #include <unistd.h>
 #include <vector>
 
@@ -144,6 +145,7 @@ static void handleClient(int cfd, const FgModelSpec& spec) {
 int main(int argc, char** argv) {
     std::signal(SIGINT, onSig);
     std::signal(SIGTERM, onSig);
+    setpriority(PRIO_PROCESS, 0, -15);
 
     if (argc > 2 && std::strcmp(argv[1], "--connect") == 0) {
         const char* sockName = argv[2];
@@ -209,23 +211,26 @@ int main(int argc, char** argv) {
 
     auto runBench = [&](const char* label, uint32_t flags, float sharp) {
         for (int i = 0; i < 15; ++i) engine.synthesizeZeroCopy(f0, f1, fO, sharp, flags);
-        std::vector<double> t(100);
+        std::vector<double> t(100); bool fOn = false;
         for (int i = 0; i < 100; ++i) {
             LiveStepStats st{};
             engine.synthesizeZeroCopy(f0, f1, fO, sharp, flags, &st);
-            t[i] = st.totalSubmitToPresentMs;
+            t[i] = st.totalSubmitToPresentMs; fOn = st.usedHardwareFences;
         }
         std::sort(t.begin(), t.end());
         double avg = std::accumulate(t.begin(), t.end(), 0.0) / t.size();
-        std::printf("[fgmtkd] %-26s -> avg: %.3f ms | min: %.3f ms | p95: %.3f ms\n",
-                    label, avg, t.front(), t[95]);
+        std::printf("[fgmtkd] %-26s (F:%s) -> avg: %.3f ms | min: %.3f ms | p95: %.3f ms\n",
+                    label, fOn ? "ON " : "OFF", avg, t.front(), t[95]);
     };
 
     runBench("GPU Smooth Flow + SGSR1", (1u << 3u), 0.55f);
     runBench("GPU Smooth Flow + FSR1",  (2u << 3u), 0.65f);
     runBench("T1 Passthrough SGSR1",    FG_FLAG_PASSTHROUGH_T1 | (1u << 3u), 0.55f);
     runBench("T1 Passthrough FSR1",     FG_FLAG_PASSTHROUGH_T1 | (2u << 3u), 0.65f);
-    runBench("MDLA 5.0 RIFE v4.6 + SGSR1", FG_FLAG_USE_NPU_FLOW | (1u << 3u), 0.55f);
+    runBench("MDLA 5.0 RIFE v4.17L+SGSR1", FG_FLAG_USE_NPU_FLOW | (1u << 3u), 0.55f);
+    runBench("MDLA 5.0 SYNC (no fence)", FG_FLAG_USE_NPU_FLOW | FG_FLAG_NO_FENCE | (1u << 3u), 0.55f);
+    { LiveStepStats st{}; engine.synthesizeZeroCopy(f0, f1, fO, 0.55f, FG_FLAG_USE_NPU_FLOW | FG_FLAG_NO_FENCE | (1u << 3u), &st);
+      std::printf("[fgmtkd] Sync breakdown -> downscale: %.3f ms | MDLA: %.3f ms | warp+SGSR1: %.3f ms\n", st.dsMs, st.npuMs, st.wpMs); }
 
     // Sanity-verify RIFE v4.6 motion direction on a synthetic +16px horizontal shift (expected mv0x < 0, mv1x < 0 after sign-bake)
     AHardwareBuffer *s0 = nullptr, *s1 = nullptr;
@@ -246,7 +251,7 @@ int main(int argc, char** argv) {
             for (uint32_t y = 0; y < inH; ++y) {
                 for (uint32_t x = 0; x < inW; ++x) {
                     int sx = int(x) - shiftX;
-                    uint8_t v = (((sx / 48) + (int(y) / 48)) & 1) ? 230 : 30;
+                    uint8_t v = (((sx + 1024) % 192) < 96) ? 225 : 30;
                     size_t o = (size_t(y) * realDesc.stride + x) * 4;
                     px[o + 0] = v; px[o + 1] = uint8_t(v * 0.8f); px[o + 2] = uint8_t(255 - v); px[o + 3] = 255;
                 }
