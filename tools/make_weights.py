@@ -45,6 +45,9 @@ def export_fgbin(out_path: str, in_w: int = 480, in_h: int = 270, seed: int = 42
                                     weights[idx] = sign * kern * 0.15
                                 else:
                                     weights[idx] = rng.gauss(0.0, std * 0.5)
+            elif l_idx == len(arch) - 1:
+                # Zero-drift output head (zero flow, mask=0.5) until real RIFE weights are exported
+                pass
             else:
                 for i in range(len(weights)):
                     weights[i] = rng.gauss(0.0, std)

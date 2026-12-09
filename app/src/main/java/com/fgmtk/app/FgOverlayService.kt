@@ -55,7 +55,8 @@ class FgOverlayService : Service() {
     private var workerHandler: Handler? = null
 
     private var daemonHandle: Long = 0L
-    private var outHwBuf: HardwareBuffer? = null
+    private var outHwBufs: Array<HardwareBuffer>? = null
+    private var outRingIdx = 0
     private var prevImage: Image? = null
     private var sharpness = 0.0f
 
@@ -70,6 +71,18 @@ class FgOverlayService : Service() {
     private var outFramesInWindow = 0
 
     override fun onBind(intent: Intent?): IBinder? = null
+
+    private fun setUntrustedTouchBypass(enable: Boolean, blocking: Boolean = true) {
+        val cmd = if (enable) {
+            "settings put global block_untrusted_touches 0; settings put global maximum_obscuring_opacity_for_touch 1.0"
+        } else {
+            "settings delete global block_untrusted_touches; settings delete global maximum_obscuring_opacity_for_touch"
+        }
+        try {
+            val proc = Runtime.getRuntime().exec(arrayOf("su", "-c", cmd))
+            if (blocking) proc.waitFor()
+        } catch (_: Exception) {}
+    }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         startForegroundNotification()
@@ -99,10 +112,11 @@ class FgOverlayService : Service() {
         isRunning = true
         showHudPill("FG-MTK | Connecting MDLA 5.0...")
 
-        // Connect root daemon FIRST before attaching the full-screen overlay surface
         workerHandler?.post {
+            setUntrustedTouchBypass(enable = true, blocking = true)
             val (handle, msg) = FgNative.deployAndConnect(this)
             if (handle == 0L) {
+                setUntrustedTouchBypass(enable = false, blocking = false)
                 lastTelemetry = msg
                 updateHud("FG-MTK ERR | $msg", Color.parseColor("#CC7A1C1C"))
                 mainHandler.postDelayed({ stopSelf() }, 2500)
@@ -177,12 +191,13 @@ class FgOverlayService : Service() {
                 WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN or
                 WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS or
                 WindowManager.LayoutParams.FLAG_HARDWARE_ACCELERATED,
-            PixelFormat.TRANSLUCENT
+            PixelFormat.OPAQUE
         ).apply {
             preferredRefreshRate = 120f
             layoutInDisplayCutoutMode = WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES
         }
 
+        sv.holder.setFormat(PixelFormat.OPAQUE)
         sv.holder.addCallback(object : SurfaceHolder.Callback {
             override fun surfaceCreated(holder: SurfaceHolder) {}
             override fun surfaceChanged(holder: SurfaceHolder, format: Int, width: Int, height: Int) {
@@ -192,7 +207,6 @@ class FgOverlayService : Service() {
             override fun surfaceDestroyed(holder: SurfaceHolder) {}
         })
 
-        // Add overlay underneath the HUD pill by re-adding pill on top
         wm.addView(sv, lp)
         overlayView = sv
         hudPill?.let { pill ->
@@ -206,7 +220,6 @@ class FgOverlayService : Service() {
         synchronized(pipelineLock) {
             if (daemonHandle == 0L) return
 
-            // Cap capture/synth max dimension to 1920px (multiple of 8) preserving exact aspect ratio
             val maxDim = 1920
             val scale = if (max(surfW, surfH) > maxDim) maxDim.toFloat() / max(surfW, surfH) else 1.0f
             val capW = max(64, ((surfW * scale).toInt() / 8) * 8)
@@ -222,8 +235,9 @@ class FgOverlayService : Service() {
             prevImage = null
             imageReader?.close()
             imageReader = null
-            outHwBuf?.close()
-            outHwBuf = null
+            outHwBufs?.forEach { it.close() }
+            outHwBufs = null
+            outRingIdx = 0
 
             val initRes = FgNative.nativeInitSession(daemonHandle, capW, capH, capW, capH)
             if (initRes[0] != 0f) {
@@ -232,11 +246,14 @@ class FgOverlayService : Service() {
                 return
             }
 
-            val outBuf = HardwareBuffer.create(
-                capW, capH, HardwareBuffer.RGBA_8888, 1,
-                HardwareBuffer.USAGE_GPU_SAMPLED_IMAGE or HardwareBuffer.USAGE_GPU_COLOR_OUTPUT
-            )
-            outHwBuf = outBuf
+            // Triple-buffer output ring so SurfaceFlinger never reads a buffer being written by Vulkan
+            val ring = Array(3) {
+                HardwareBuffer.create(
+                    capW, capH, HardwareBuffer.RGBA_8888, 1,
+                    HardwareBuffer.USAGE_GPU_SAMPLED_IMAGE or HardwareBuffer.USAGE_GPU_COLOR_OUTPUT
+                )
+            }
+            outHwBufs = ring
 
             val reader = ImageReader.newInstance(
                 capW, capH, PixelFormat.RGBA_8888, 4,
@@ -252,7 +269,7 @@ class FgOverlayService : Service() {
             lastFrameNs = 0L
 
             reader.setOnImageAvailableListener({ r ->
-                onCapturedFrame(r, holder, outBuf, srgb)
+                onCapturedFrame(r, holder, srgb)
             }, workerHandler)
 
             val vd = virtualDisplay
@@ -272,9 +289,10 @@ class FgOverlayService : Service() {
         }
     }
 
-    private fun onCapturedFrame(reader: ImageReader, holder: SurfaceHolder, outBuf: HardwareBuffer, srgb: ColorSpace) {
+    private fun onCapturedFrame(reader: ImageReader, holder: SurfaceHolder, srgb: ColorSpace) {
         synchronized(pipelineLock) {
             if (daemonHandle == 0L || reader != imageReader) return
+            val ring = outHwBufs ?: return
             val currImg = try { reader.acquireLatestImage() } catch (_: Exception) { null } ?: return
             val nowNs = System.nanoTime()
 
@@ -293,14 +311,15 @@ class FgOverlayService : Service() {
             val surface = holder.surface
 
             if (b0 != null && b1 != null && surface.isValid) {
+                val outBuf = ring[outRingIdx]
+                outRingIdx = (outRingIdx + 1) % ring.size
+
                 val res = FgNative.nativeStepBuffers(daemonHandle, b0, b1, outBuf, sharpness, false)
                 if (res[0] == 0f) {
                     val dstRect = Rect(0, 0, curSurfW, curSurfH)
-                    // 1. Present MDLA 5.0 synthesized mid-frame T0.5
                     drawHwBuffer(surface, outBuf, srgb, dstRect)
                     outFramesInWindow++
 
-                    // 2. Pace remaining half-frame interval dynamically, then present real frame T1
                     val synthMs = res[1].toDouble()
                     val targetHalfMs = min(14.0, max(2.0, dtMs * 0.5))
                     val sleepMs = (targetHalfMs - synthMs).toLong()
@@ -342,6 +361,7 @@ class FgOverlayService : Service() {
 
     override fun onDestroy() {
         isRunning = false
+        setUntrustedTouchBypass(enable = false, blocking = false)
         synchronized(pipelineLock) {
             virtualDisplay?.release()
             virtualDisplay = null
@@ -349,8 +369,8 @@ class FgOverlayService : Service() {
             imageReader = null
             prevImage?.close()
             prevImage = null
-            outHwBuf?.close()
-            outHwBuf = null
+            outHwBufs?.forEach { it.close() }
+            outHwBufs = null
             mediaProjection?.stop()
             mediaProjection = null
             if (daemonHandle != 0L) {
