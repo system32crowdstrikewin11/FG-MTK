@@ -67,7 +67,7 @@ class MainActivity : ComponentActivity() {
     private var presetIdx by mutableIntStateOf(0) // 0 = Official, 1 = Perf, 2 = Quality, 3 = Custom
     private var useNpuFlow by mutableStateOf(true)
     private var upscaleAlgo by mutableIntStateOf(1) // 1 = SGSR v1, 2 = FSR 1
-    private var outCapDim by mutableIntStateOf(1920) // 0 = Native, 1920 = 1080p, 1600 = 900p
+    private var outCapDim by mutableIntStateOf(-1) // -1 = Auto Game Res, 0 = Native, 1920 = 1080p, 1600 = 900p
     private var captureScale by mutableFloatStateOf(0.75f)
     private var sharpness by mutableFloatStateOf(0.55f)
     private var splitFsr by mutableStateOf(false)
@@ -76,7 +76,7 @@ class MainActivity : ComponentActivity() {
     private var overlayRunning by mutableStateOf(FgOverlayService.isRunning)
 
     private val logs = mutableStateListOf(
-        "Official: FG + Upscaling (MDLA 5.0 RIFE v4.17L + SGSR v1 · 75% -> 1080p)."
+        "Official: FG + Upscaling (MDLA 5.0 RIFE v4.17L + SGSR v1 · Auto Game Res)."
     )
 
     private val projectionLauncher = registerForActivityResult(
@@ -141,12 +141,12 @@ class MainActivity : ComponentActivity() {
         when (idx) {
             0 -> { // Official Recommended
                 runMode = 0; useNpuFlow = true; upscaleAlgo = 1
-                outCapDim = 1920; captureScale = 0.75f; sharpness = 0.55f; splitFsr = false
+                outCapDim = -1; captureScale = 0.75f; sharpness = 0.55f; splitFsr = false
                 appendLog("Profile: Official (FG + SGSR v1 · MDLA 5.0)")
             }
             1 -> { // Performance (FG Only, zero upscaling)
                 runMode = 1; useNpuFlow = true; upscaleAlgo = 1
-                outCapDim = 1920; captureScale = 1.0f; sharpness = 0f; splitFsr = false
+                outCapDim = -1; captureScale = 1.0f; sharpness = 0f; splitFsr = false
                 appendLog("Profile: FG Only (MDLA 5.0 · 100% Native)")
             }
             2 -> { // Quality (FG + FSR 1 at Native output)
@@ -324,6 +324,7 @@ class MainActivity : ComponentActivity() {
                                 }
                             )
                             val capLabel = when (outCapDim) {
+                                -1 -> "Auto (Game Res)"
                                 0 -> "Native"
                                 1920 -> "1080p Cap"
                                 else -> "900p Cap"
@@ -340,7 +341,7 @@ class MainActivity : ComponentActivity() {
                                     )
                                 },
                                 modifier = Modifier.clickable {
-                                    outCapDim = when (outCapDim) { 1920 -> 1600; 1600 -> 0; else -> 1920 }
+                                    outCapDim = when (outCapDim) { -1 -> 0; 0 -> 1920; 1920 -> 1600; else -> -1 }
                                     presetIdx = 3
                                 }
                             )

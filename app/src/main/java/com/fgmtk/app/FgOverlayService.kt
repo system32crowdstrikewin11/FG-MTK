@@ -33,6 +33,10 @@ import android.view.Surface
 import android.view.SurfaceHolder
 import android.view.SurfaceView
 import android.view.WindowManager
+import kotlin.math.roundToInt
+import kotlin.math.min
+import kotlin.math.abs
+import android.os.Build
 import android.widget.TextView
 import java.util.concurrent.atomic.AtomicInteger
 import kotlin.math.max
@@ -107,7 +111,7 @@ class FgOverlayService : Service() {
 
     private var sharpness = 0.55f
     private var captureScale = 0.75f
-    private var outCapDim = 1920
+    private var outCapDim = -1
     private var upscaleMode = 1
     private var targetMode = 0
     private var splitFsr = false
@@ -120,6 +124,11 @@ class FgOverlayService : Service() {
     private var curSurfW = 0
     private var curSurfH = 0
     private var activeSurface: Surface? = null
+    @Volatile private var capturedContentW = 0
+    @Volatile private var capturedContentH = 0
+    @Volatile private var detectedGameLongEdge = 0
+    private var projectionCallback: MediaProjection.Callback? = null
+    private var gameProbeScheduled = false
 
     // Strict 2-slot low-latency FIFO queue (never buffers old pairs)
     private val presentQueue = ArrayDeque<QueuedFrame>(4)
@@ -197,7 +206,7 @@ class FgOverlayService : Service() {
         val data = intent.getParcelableExtra<Intent>(EXTRA_DATA) ?: return START_NOT_STICKY
         sharpness = intent.getFloatExtra(EXTRA_SHARPNESS, 0.55f).coerceIn(0f, 1f)
         captureScale = intent.getFloatExtra(EXTRA_CAPTURE_SCALE, 0.75f).coerceIn(0.50f, 1f)
-        outCapDim = intent.getIntExtra(EXTRA_OUT_CAP, 1920)
+        outCapDim = intent.getIntExtra(EXTRA_OUT_CAP, -1)
         upscaleMode = intent.getIntExtra(EXTRA_UPSCALE_MODE, 1).coerceIn(0, 2)
         targetMode = intent.getIntExtra(EXTRA_TARGET_MODE, 0).coerceIn(0, 1)
         splitFsr = intent.getBooleanExtra(EXTRA_SPLIT_FSR, false)
@@ -311,8 +320,34 @@ class FgOverlayService : Service() {
                 WindowManager.LayoutParams.FLAG_HARDWARE_ACCELERATED,
             PixelFormat.OPAQUE
         ).apply {
+            gravity = Gravity.TOP or Gravity.START
             preferredRefreshRate = 120f
-            layoutInDisplayCutoutMode = WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                layoutInDisplayCutoutMode = WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_ALWAYS
+                fitInsetsTypes = 0
+            } else {
+                layoutInDisplayCutoutMode = WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES
+            }
+        }
+
+        if (projectionCallback == null) {
+            val cb = object : MediaProjection.Callback() {
+                override fun onCapturedContentResize(width: Int, height: Int) {
+                    if (width > 0 && height > 0) {
+                        capturedContentW = width
+                        capturedContentH = height
+                        val h = overlayView?.holder
+                        if (h != null && curSurfW > 0 && curSurfH > 0) {
+                            workerHandler?.post { reconfigurePipeline(mp, h, curSurfW, curSurfH) }
+                        }
+                    }
+                }
+                override fun onStop() {
+                    mainHandler.post { stopSelf() }
+                }
+            }
+            projectionCallback = cb
+            try { mp.registerCallback(cb, mainHandler) } catch (_: Exception) {}
         }
 
         sv.holder.setFormat(PixelFormat.OPAQUE)
@@ -339,19 +374,97 @@ class FgOverlayService : Service() {
         }
     }
 
+    private fun aspectLockedEven(srcW: Int, srcH: Int, scale: Float): Pair<Int, Int> {
+        val aspect = srcW.toDouble() / srcH.toDouble().coerceAtLeast(1.0)
+        val targetW = max(64, ((srcW * scale).roundToInt() / 2) * 2)
+        var bestW = targetW
+        var bestH = max(64, ((targetW / aspect).roundToInt() / 2) * 2)
+        var bestErr = abs((bestW.toDouble() / bestH.toDouble()) - aspect)
+        for (dw in -6..6 step 2) {
+            val cw = max(64, targetW + dw)
+            val ch = max(64, ((cw / aspect).roundToInt() / 2) * 2)
+            val err = abs((cw.toDouble() / ch.toDouble()) - aspect)
+            if (err < bestErr) {
+                bestErr = err
+                bestW = cw
+                bestH = ch
+            }
+        }
+        return bestW to bestH
+    }
+
+    private fun detectActiveGameLongEdge(): Int {
+        return try {
+            val cmd = "dumpsys SurfaceFlinger | grep -E -A 10 'SurfaceView\[' | grep -v 'com.fgmtk.app' | head -n 80"
+            val proc = ProcessBuilder("su", "-c", cmd).redirectErrorStream(true).start()
+            val out = proc.inputStream.bufferedReader().readText()
+            proc.waitFor()
+            val rxBracket = Regex("activeBuffer=\[(\d+)x(\d+)")
+            val rxSize = Regex("(?:size|buffer|Buffer)[^\n]{0,40}?(\d{3,4})\s*[x×,]\s*(\d{3,4})")
+            var bestLong = 0
+            for (line in out.lineSequence()) {
+                val m = rxBracket.find(line) ?: rxSize.find(line) ?: continue
+                val w = m.groupValues[1].toIntOrNull() ?: continue
+                val h = m.groupValues[2].toIntOrNull() ?: continue
+                val longEdge = max(w, h)
+                val shortEdge = min(w, h)
+                if (longEdge in 800..4096 && shortEdge >= 360 && longEdge > bestLong) {
+                    bestLong = longEdge
+                }
+            }
+            bestLong
+        } catch (_: Exception) { 0 }
+    }
+
+    private fun scheduleGameResProbe(mp: MediaProjection, holder: SurfaceHolder, delayMs: Long) {
+        if (outCapDim != -1 || gameProbeScheduled) return
+        gameProbeScheduled = true
+        workerHandler?.postDelayed({
+            gameProbeScheduled = false
+            if (!isRunning || outCapDim != -1 || curSurfW <= 0 || curSurfH <= 0) return@postDelayed
+            val found = detectActiveGameLongEdge()
+            if (found > 0 && abs(found - detectedGameLongEdge) >= 32) {
+                detectedGameLongEdge = found
+                reconfigurePipeline(mp, holder, curSurfW, curSurfH)
+            }
+        }, delayMs)
+    }
+
     private fun reconfigurePipeline(mp: MediaProjection, holder: SurfaceHolder, surfW: Int, surfH: Int) {
         synchronized(pipelineLock) {
             if (daemonHandle == 0L) return
 
-            // Dynamic output resolution: 0 = full native surface, else cap longest edge
-            val outScale = if (outCapDim > 0 && max(surfW, surfH) > outCapDim) {
-                outCapDim.toFloat() / max(surfW, surfH)
-            } else 1.0f
-            val outW = max(64, ((surfW * outScale).toInt() / 8) * 8)
-            val outH = max(64, ((surfH * outScale).toInt() / 8) * 8)
+            // Match physical/captured content aspect ratio exactly so VirtualDisplay adds 0 pillarbox bars
+            val maxBounds = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                windowManager?.maximumWindowMetrics?.bounds
+            } else null
+            val orientIsLand = surfW >= surfH
+            val physW = if (maxBounds != null) {
+                if ((maxBounds.width() >= maxBounds.height()) == orientIsLand) maxBounds.width() else maxBounds.height()
+            } else surfW
+            val physH = if (maxBounds != null) {
+                if ((maxBounds.width() >= maxBounds.height()) == orientIsLand) maxBounds.height() else maxBounds.width()
+            } else surfH
+
+            val useCaptured = capturedContentW > 0 && capturedContentH > 0 &&
+                ((capturedContentW >= capturedContentH) == orientIsLand)
+            val srcW = if (useCaptured) capturedContentW else physW
+            val srcH = if (useCaptured) capturedContentH else physH
+            val srcLong = max(srcW, srcH)
+
+            val targetLong = when {
+                outCapDim == -1 -> {
+                    scheduleGameResProbe(mp, holder, 2500L)
+                    if (detectedGameLongEdge > 0) min(srcLong, detectedGameLongEdge) else min(srcLong, 1920)
+                }
+                outCapDim > 0 -> min(srcLong, outCapDim)
+                else -> srcLong
+            }
+
+            val outScale = targetLong.toFloat() / srcLong.toFloat().coerceAtLeast(1f)
+            val (outW, outH) = aspectLockedEven(srcW, srcH, outScale)
             val effScale = if (upscaleMode == 0) 1.0f else captureScale
-            val capW = max(64, ((outW * effScale).toInt() / 8) * 8)
-            val capH = max(64, ((outH * effScale).toInt() / 8) * 8)
+            val (capW, capH) = if (effScale >= 0.995f) (outW to outH) else aspectLockedEven(srcW, srcH, outScale * effScale)
 
             val surface = holder.surface
             try {
@@ -601,6 +714,8 @@ class FgOverlayService : Service() {
                 outHwBufs?.forEach { it.close() }
                 outHwBufs = null
             }
+            projectionCallback?.let { cb -> try { mediaProjection?.unregisterCallback(cb) } catch (_: Exception) {} }
+            projectionCallback = null
             virtualDisplay?.release()
             virtualDisplay = null
             imageReader?.close()
