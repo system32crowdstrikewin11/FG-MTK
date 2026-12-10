@@ -46,7 +46,7 @@ static int connectAbstractSocket(const char* abstractName) {
     addr.sun_family = AF_UNIX;
     std::strncpy(addr.sun_path + 1, abstractName, sizeof(addr.sun_path) - 2);
     socklen_t len = offsetof(sockaddr_un, sun_path) + 1 + std::strlen(abstractName);
-    for (int attempt = 0; attempt < 40; ++attempt) {
+    for (int attempt = 0; attempt < 200; ++attempt) {
         if (connect(fd, reinterpret_cast<sockaddr*>(&addr), len) == 0) return fd;
         usleep(25000);
     }

@@ -145,13 +145,16 @@ struct AhbApi {
 static AhbApi g_ahb;
 
 // ---------- Telemetry Emitter (500ms -> FGMTK_STAT) ----------
-static void recordTelemetry(const char* apiName, bool didSynth, float stepMs, uint32_t w, uint32_t h) {
+static const char* g_lastFailReason = "init";
+
+static void recordTelemetry(const char* apiName, bool didSynth, float stepMs, uint32_t w, uint32_t h, const char* why = "ok") {
     static std::mutex s_mtx;
     static int64_t s_lastEmitNs = 0;
     static uint32_t s_base = 0;
     static uint32_t s_gen = 0;
     static double s_msSum = 0.0;
     static uint32_t s_msCnt = 0;
+    static const char* s_lastWhy = "ok";
 
     std::lock_guard<std::mutex> lk(s_mtx);
     int64_t now = nowNs();
@@ -160,6 +163,9 @@ static void recordTelemetry(const char* apiName, bool didSynth, float stepMs, ui
     if (didSynth) {
         s_gen++;
         if (stepMs > 0.0f) { s_msSum += stepMs; s_msCnt++; }
+        s_lastWhy = "ok";
+    } else if (why && *why) {
+        s_lastWhy = why;
     }
     int64_t elapsed = now - s_lastEmitNs;
     if (elapsed >= 500'000'000LL) {
@@ -174,9 +180,9 @@ static void recordTelemetry(const char* apiName, bool didSynth, float stepMs, ui
         const char* eng = (g_cfg.backend == "gpu") ? "GPU" : "NPU";
         __android_log_print(
             ANDROID_LOG_INFO, "FGMTK_STAT",
-            "api=%s eng=%s ms=%.2f base=%.1f gen=%.1f out=%.1f target=%.0f res=%ux%u active=%d pkg=%s",
+            "api=%s eng=%s ms=%.2f base=%.1f gen=%.1f out=%.1f target=%.0f res=%ux%u active=%d why=%s pkg=%s",
             apiName, eng, avgMs, baseFps, genFps, outFps, targetFps, w, h,
-            s_gen > 0 ? 1 : 0, g_pkg.c_str()
+            s_gen > 0 ? 1 : 0, s_gen > 0 ? "ok" : s_lastWhy, g_pkg.c_str()
         );
         s_base = 0;
         s_gen = 0;
@@ -197,7 +203,8 @@ public:
         pollfd pfd{g_listenFd, POLLIN, 0};
         int pr = poll(&pfd, 1, 2000);
         if (pr <= 0) {
-            LOGW("Timed out waiting for fgmtkd daemon connection (pr=%d)", pr);
+            LOGW("Timed out waiting for fgmtkd daemon connection (pr=%d listenFd=%d)", pr, g_listenFd);
+            g_lastFailReason = "no_daemon";
             failedConnect_ = true;
             return false;
         }
@@ -222,6 +229,7 @@ public:
         if (!fgSendAll(cfd_, &hdr, sizeof(hdr)) || !fgSendAll(cfd_, &req, sizeof(req)) ||
             !fgRecvAll(cfd_, &resp, sizeof(resp)) || resp.status != 0) {
             LOGW("fgmtkd FG_OP_INIT failed (status=%d)", resp.status);
+            g_lastFailReason = "ipc_init";
             closeConnLocked();
             return false;
         }
@@ -232,6 +240,7 @@ public:
             !regBufLocked(FG_SLOT_INPUT,  1, w, h, in1) ||
             !regBufLocked(FG_SLOT_OUTPUT, 0, w, h, out0)) {
             LOGW("fgmtkd FG_OP_REG_BUF failed");
+            g_lastFailReason = "ipc_reg";
             closeConnLocked();
             return false;
         }
@@ -252,6 +261,7 @@ public:
         if (!fgSendAll(cfd_, &hdr, sizeof(hdr)) || !fgSendAll(cfd_, &req, sizeof(req)) ||
             !fgRecvAll(cfd_, &resp, sizeof(resp))) {
             LOGW("fgmtkd FG_OP_STEP IPC error");
+            g_lastFailReason = "ipc_step";
             closeConnLocked();
             return false;
         }
@@ -496,8 +506,9 @@ static bool initSwapPipe(VkSwapState* sw, uint32_t qFamily) {
     sw->pipeTried = true;
     VkDevState* d = sw->dev;
     if (!d || !d->canImportAhb || !sw->canTransfer || sw->extent.width < 64 || sw->extent.height < 64) {
-        LOGW("Skip VK NPU pipe init: canImportAhb=%d canTransfer=%d ext=%ux%u",
-             d ? (int)d->canImportAhb : 0, (int)sw->canTransfer, sw->extent.width, sw->extent.height);
+        g_lastFailReason = (!d || !d->canImportAhb) ? "no_ahb" : (!sw->canTransfer ? "no_xfer" : "small");
+        LOGW("Skip VK NPU pipe init: canImportAhb=%d canTransfer=%d ext=%ux%u why=%s",
+             d ? (int)d->canImportAhb : 0, (int)sw->canTransfer, sw->extent.width, sw->extent.height, g_lastFailReason);
         return false;
     }
     if (!createAhbVkImage(d, sw->extent.width, sw->extent.height,
@@ -506,6 +517,7 @@ static bool initSwapPipe(VkSwapState* sw, uint32_t qFamily) {
                           VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_SAMPLED_BIT, sw->inImg[1]) ||
         !createAhbVkImage(d, sw->extent.width, sw->extent.height,
                           VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT, sw->outImg)) {
+        g_lastFailReason = "ahb_alloc";
         LOGW("Failed to create AHardwareBuffer-backed VkImages (%ux%u)", sw->extent.width, sw->extent.height);
         destroySwapPipe(sw);
         return false;
@@ -600,33 +612,41 @@ static VKAPI_ATTR VkResult VKAPI_CALL hook_vkCreateDevice(
     if (allowVulkan() && g_real_gipa && g_vkInstance && pCreateInfo) {
         auto fnEnumExt = reinterpret_cast<PFN_vkEnumerateDeviceExtensionProperties>(
             g_real_gipa(g_vkInstance, "vkEnumerateDeviceExtensionProperties"));
-        bool hasAhb = false, hasForeign = false;
+        static const char* const kAhbDeps[] = {
+            "VK_KHR_get_memory_requirements2",
+            "VK_KHR_dedicated_allocation",
+            "VK_KHR_external_memory",
+            "VK_KHR_bind_memory2",
+            "VK_KHR_maintenance1",
+            "VK_KHR_sampler_ycbcr_conversion",
+            VK_EXT_QUEUE_FAMILY_FOREIGN_EXTENSION_NAME,
+            VK_ANDROID_EXTERNAL_MEMORY_ANDROID_HARDWARE_BUFFER_EXTENSION_NAME,
+        };
+        std::unordered_set<std::string> availExts;
         if (fnEnumExt) {
             uint32_t n = 0;
             if (fnEnumExt(physDev, nullptr, &n, nullptr) == VK_SUCCESS && n > 0) {
                 std::vector<VkExtensionProperties> props(n);
                 if (fnEnumExt(physDev, nullptr, &n, props.data()) == VK_SUCCESS) {
-                    for (const auto& ep : props) {
-                        if (std::strcmp(ep.extensionName, VK_ANDROID_EXTERNAL_MEMORY_ANDROID_HARDWARE_BUFFER_EXTENSION_NAME) == 0)
-                            hasAhb = true;
-                        else if (std::strcmp(ep.extensionName, VK_EXT_QUEUE_FAMILY_FOREIGN_EXTENSION_NAME) == 0)
-                            hasForeign = true;
-                    }
+                    for (const auto& ep : props) availExts.insert(ep.extensionName);
                 }
             }
         }
-        if (hasAhb) {
+        if (availExts.count(VK_ANDROID_EXTERNAL_MEMORY_ANDROID_HARDWARE_BUFFER_EXTENSION_NAME)) {
             std::vector<const char*> exts;
-            exts.reserve(pCreateInfo->enabledExtensionCount + 2);
-            bool alreadyAhb = false, alreadyForeign = false;
+            std::unordered_set<std::string> enabledSet;
+            exts.reserve(pCreateInfo->enabledExtensionCount + 8);
             for (uint32_t i = 0; i < pCreateInfo->enabledExtensionCount; ++i) {
                 const char* e = pCreateInfo->ppEnabledExtensionNames[i];
                 exts.push_back(e);
-                if (std::strcmp(e, VK_ANDROID_EXTERNAL_MEMORY_ANDROID_HARDWARE_BUFFER_EXTENSION_NAME) == 0) alreadyAhb = true;
-                if (std::strcmp(e, VK_EXT_QUEUE_FAMILY_FOREIGN_EXTENSION_NAME) == 0) alreadyForeign = true;
+                enabledSet.insert(e);
             }
-            if (!alreadyAhb) exts.push_back(VK_ANDROID_EXTERNAL_MEMORY_ANDROID_HARDWARE_BUFFER_EXTENSION_NAME);
-            if (hasForeign && !alreadyForeign) exts.push_back(VK_EXT_QUEUE_FAMILY_FOREIGN_EXTENSION_NAME);
+            for (const char* dep : kAhbDeps) {
+                if (availExts.count(dep) && !enabledSet.count(dep)) {
+                    exts.push_back(dep);
+                    enabledSet.insert(dep);
+                }
+            }
 
             VkDeviceCreateInfo modCi = *pCreateInfo;
             modCi.enabledExtensionCount = static_cast<uint32_t>(exts.size());
@@ -895,7 +915,7 @@ static VKAPI_ATTR VkResult VKAPI_CALL hook_vkQueuePresentKHR(VkQueue queue, cons
         initSwapPipe(sw, qFam);
     }
     if (!sw->pipeReady) {
-        recordTelemetry("Vulkan", false, 0.0f, sw->extent.width, sw->extent.height);
+        recordTelemetry("Vulkan", false, 0.0f, sw->extent.width, sw->extent.height, g_lastFailReason);
         return realFn(queue, pPresentInfo);
     }
 
@@ -974,12 +994,13 @@ static VKAPI_ATTR VkResult VKAPI_CALL hook_vkQueuePresentKHR(VkQueue queue, cons
     // 2) Run MDLA 5.0 NPU zero-copy synthesis & present T0.5 BEFORE real frame N
     bool didSynth = false;
     float stepMs = 0.0f;
+    const char* why = !sw->hasPrev ? "warmup" : (!withinThresh ? "thresh" : (!g_npu.isReady() ? g_lastFailReason : "acq_fail"));
     if (sw->hasPrev && withinThresh && g_npu.isReady() && d->acquireNextImage) {
         uint32_t synthIdx = UINT32_MAX;
-        VkResult acq = d->acquireNextImage(d->device, sw->handle, 2'000'000ULL, sw->semSynthAcq, VK_NULL_HANDLE, &synthIdx);
+        VkResult acq = d->acquireNextImage(d->device, sw->handle, 8'000'000ULL, sw->semSynthAcq, VK_NULL_HANDLE, &synthIdx);
         if ((acq == VK_SUCCESS || acq == VK_SUBOPTIMAL_KHR) && synthIdx < sw->images.size() && synthIdx != realIdx) {
             int64_t tStepStart = nowNs();
-            if (g_npu.step(pSlot, cSlot, &stepMs)) {
+            if (!g_npu.step(pSlot, cSlot, &stepMs)) { why = "step_fail"; } else {
                 d->resetFences(d->device, 1, &sw->fenceOut);
                 d->resetCommandBuffer(sw->cmdCopyOut, 0);
                 d->beginCommandBuffer(sw->cmdCopyOut, &bi);
@@ -1047,7 +1068,7 @@ static VKAPI_ATTR VkResult VKAPI_CALL hook_vkQueuePresentKHR(VkQueue queue, cons
 
     sw->currSlot = pSlot;
     sw->hasPrev = true;
-    recordTelemetry("Vulkan", didSynth, stepMs, sw->extent.width, sw->extent.height);
+    recordTelemetry("Vulkan", didSynth, stepMs, sw->extent.width, sw->extent.height, didSynth ? "ok" : why);
     return res;
 }
 
@@ -1377,7 +1398,7 @@ static EGLBoolean hook_eglSwapBuffers(EGLDisplay dpy, EGLSurface surface) {
         }
     }
     if (!g_glPipe.ready) {
-        recordTelemetry("OpenGLES", false, 0.0f, static_cast<uint32_t>(w), static_cast<uint32_t>(h));
+        recordTelemetry("OpenGLES", false, 0.0f, static_cast<uint32_t>(w), static_cast<uint32_t>(h), g_lastFailReason);
         return g_real_eglSwapBuffers(dpy, surface);
     }
 
@@ -1699,18 +1720,20 @@ static bool isGlobalDeniedPackage(const std::string& pkg) {
 }
 
 static void spawnFgmtkdDetached(const std::string& sockName) {
+    if (access(kDaemonBin, X_OK) != 0) {
+        LOGW("Companion: fgmtkd missing or not executable at %s", kDaemonBin);
+        return;
+    }
+    LOGI("Companion: spawning %s --connect %s", kDaemonBin, sockName.c_str());
     pid_t pid = fork();
     if (pid == 0) {
         setsid();
         pid_t pid2 = fork();
         if (pid2 == 0) {
-            int dn = open("/dev/null", O_RDWR);
-            if (dn >= 0) {
-                dup2(dn, 0);
-                dup2(dn, 1);
-                dup2(dn, 2);
-                if (dn > 2) close(dn);
-            }
+            int dn = open("/dev/null", O_RDONLY);
+            if (dn >= 0) { dup2(dn, 0); if (dn > 2) close(dn); }
+            int lg = open("/data/local/tmp/fgmtkd_zygisk.log", O_WRONLY | O_CREAT | O_TRUNC, 0644);
+            if (lg >= 0) { dup2(lg, 1); dup2(lg, 2); if (lg > 2) close(lg); }
             execl(kDaemonBin, "fgmtkd", "--connect", sockName.c_str(), kModelPath, nullptr);
             _exit(127);
         }
@@ -1725,8 +1748,9 @@ static void companionHandler(int fd) {
     if (!readFull(fd, &op, sizeof(op))) return;
 
     if (op == 1) {
+        uint32_t appPid = 0;
         uint32_t pkgLen = 0;
-        if (!readFull(fd, &pkgLen, sizeof(pkgLen)) || pkgLen == 0 || pkgLen > 256) return;
+        if (!readFull(fd, &appPid, sizeof(appPid)) || !readFull(fd, &pkgLen, sizeof(pkgLen)) || pkgLen == 0 || pkgLen > 256) return;
         std::string pkg(pkgLen, '\0');
         if (!readFull(fd, pkg.data(), pkgLen)) return;
 
@@ -1754,6 +1778,9 @@ static void companionHandler(int fd) {
         if (foundExact) { enabled = exactEn; cfgLine = exactCfg; }
         else if (foundGlobal && globalEn && !isGlobalDeniedPackage(pkg)) { enabled = 1; cfgLine = globalCfg; }
 
+        if (enabled && appPid > 0) {
+            spawnFgmtkdDetached("fgmtk_z_" + std::to_string(appPid));
+        }
         writeFull(fd, &enabled, sizeof(enabled));
         uint32_t cfgLen = static_cast<uint32_t>(cfgLine.size());
         writeFull(fd, &cfgLen, sizeof(cfgLen));
@@ -1796,13 +1823,13 @@ public:
             return;
         }
         const char* raw = env_->GetStringUTFChars(args->nice_name, nullptr);
+        bool isSubProc = false;
         if (raw) {
             pkg_ = raw;
             env_->ReleaseStringUTFChars(args->nice_name, raw);
-            auto colon = pkg_.find(':');
-            if (colon != std::string::npos) pkg_.resize(colon);
+            if (pkg_.find(':') != std::string::npos) isSubProc = true;
         }
-        if (pkg_.empty()) {
+        if (pkg_.empty() || isSubProc) {
             api_->setOption(zygisk::Option::DLCLOSE_MODULE_LIBRARY);
             return;
         }
@@ -1810,8 +1837,10 @@ public:
         int cfd = api_->connectCompanion();
         if (cfd >= 0) {
             uint8_t op = 1;
+            uint32_t appPid = static_cast<uint32_t>(getpid());
             uint32_t len = static_cast<uint32_t>(pkg_.size());
-            if (writeFull(cfd, &op, sizeof(op)) && writeFull(cfd, &len, sizeof(len)) && writeFull(cfd, pkg_.data(), len)) {
+            if (writeFull(cfd, &op, sizeof(op)) && writeFull(cfd, &appPid, sizeof(appPid)) &&
+                writeFull(cfd, &len, sizeof(len)) && writeFull(cfd, pkg_.data(), len)) {
                 uint8_t en = 0;
                 uint32_t cfgLen = 0;
                 if (readFull(cfd, &en, sizeof(en)) && readFull(cfd, &cfgLen, sizeof(cfgLen))) {
@@ -1836,29 +1865,16 @@ public:
         g_pkg = pkg_;
         parseConfigString(cfgStr_, g_cfg);
 
-        // Start abstract listener & ask root companion to connect fgmtkd (MDLA 5.0 NPU)
+        // Bind abstract listener now that app is specialized; fgmtkd spawned in preAppSpecialize connects here
         std::string sockName = "fgmtk_z_" + std::to_string(getpid());
         g_listenFd = bindAbstractListener(sockName);
-        if (g_listenFd >= 0) {
-            int cfd = api_->connectCompanion();
-            if (cfd >= 0) {
-                uint8_t op = 2;
-                uint32_t sLen = static_cast<uint32_t>(sockName.size());
-                uint8_t ack = 0;
-                writeFull(cfd, &op, sizeof(op));
-                writeFull(cfd, &sLen, sizeof(sLen));
-                writeFull(cfd, sockName.data(), sLen);
-                readFull(cfd, &ack, sizeof(ack));
-                close(cfd);
-            }
-        }
 
         int nlPatched = 0;
         dl_iterate_phdr(patchNativeLoaderCb, &nlPatched);
         patchAllAppModules();
 
-        LOGI("Armed direct %s hook (%s) for %s (nativeloader=%d sock=@%s cfg:%s)",
-             g_cfg.api.c_str(), g_cfg.backend.c_str(), pkg_.c_str(), nlPatched, sockName.c_str(), cfgStr_.c_str());
+        LOGI("Armed direct %s hook (%s) for %s (nativeloader=%d sock=@%s listenFd=%d cfg:%s)",
+             g_cfg.api.c_str(), g_cfg.backend.c_str(), pkg_.c_str(), nlPatched, sockName.c_str(), g_listenFd, cfgStr_.c_str());
     }
 
     void preServerSpecialize(zygisk::ServerSpecializeArgs*) override {

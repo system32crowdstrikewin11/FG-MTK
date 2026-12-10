@@ -224,6 +224,7 @@ class ZygiskFpsOverlayService : Service() {
         val res = map["res"] ?: ""
         val eng = map["eng"] ?: "NPU"
         val ms = map["ms"]?.toFloatOrNull() ?: 0f
+        val why = map["why"] ?: ""
         val active = (map["active"] == "1") && gen >= 1f
 
         val apiTag = when {
@@ -242,7 +243,7 @@ class ZygiskFpsOverlayService : Service() {
             val stateStr = if (active) {
                 if (ms > 0.05f) String.format("%s %.1fms", eng, ms) else "$eng ON"
             } else {
-                "BYPASS"
+                if (why.isNotEmpty() && why != "ok") "BYPASS:$why" else "BYPASS"
             }
             lineBot?.text = String.format(
                 "%s · T%.0f%s",
