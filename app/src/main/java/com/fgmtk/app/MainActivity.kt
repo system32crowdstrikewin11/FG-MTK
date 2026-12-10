@@ -766,12 +766,7 @@ class MainActivity : ComponentActivity() {
             return
         }
         val mpm = context.getSystemService(Context.MEDIA_PROJECTION_SERVICE) as MediaProjectionManager
-        val captureIntent = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
-            mpm.createScreenCaptureIntent(MediaProjectionConfig.createConfigForDefaultDisplay())
-        } else {
-            mpm.createScreenCaptureIntent()
-        }
-        projectionLauncher.launch(captureIntent)
+        projectionLauncher.launch(mpm.createScreenCaptureIntent())
     }
 
     private fun runSelfTest() {
