@@ -292,8 +292,7 @@ class MainActivity : ComponentActivity() {
         val algoOptions = remember {
             listOf(
                 DropdownOption("SGSR v1", "Fast 5-tap edge upscaler (~1.0-1.6 ms)"),
-                DropdownOption("FSR 1", "12-tap EASU + RCAS (sharper, heavier)"),
-                DropdownOption("FSR 3 (Offline)", "Use Offline Vulkan Hook card below", enabled = false)
+                DropdownOption("FSR 1", "12-tap EASU + RCAS (sharper, heavier)")
             )
         }
 
@@ -331,7 +330,11 @@ class MainActivity : ComponentActivity() {
                                 superRes -> "Hz  2x + SR"
                                 else -> "Hz  2x FG"
                             },
-                            subtitle = if (overlayRunning) FgOverlayService.lastTelemetry else "${modeLabel(runMode)} | ${pipelineTag()}",
+                            subtitle = when {
+                                overlayRunning -> FgOverlayService.lastTelemetry
+                                fsr3AttachedPkg.isNotEmpty() -> "FSR 3 Hook Armed: $fsr3AttachedPkg (${if (fsr3BackendIdx == 1) "NPU" else "GPU"})"
+                                else -> "${modeLabel(runMode)} | ${pipelineTag()}"
+                            },
                             onAction = {
                                 if (overlayRunning) {
                                     context.stopService(Intent(context, FgOverlayService::class.java))
@@ -488,6 +491,17 @@ class MainActivity : ComponentActivity() {
                                                     onCheckedChange = { checked ->
                                                         splitFsr = checked
                                                         presetIdx = 4
+                                                        if (fsr3AttachedPkg.isNotEmpty()) {
+                                                            thread {
+                                                                Fsr3HookManager.writeConfig(
+                                                                    enabled = true,
+                                                                    backend = if (fsr3BackendIdx == 1) "npu" else "gpu",
+                                                                    sharpen = sharpness > 0.01f,
+                                                                    sharpness = sharpness,
+                                                                    splitWipe = checked
+                                                                )
+                                                            }
+                                                        }
                                                     }
                                                 )
                                             }
