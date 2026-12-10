@@ -53,6 +53,7 @@ class FgOverlayService : Service() {
         const val EXTRA_TARGET_MODE = "target_mode"   // 0 = 2x Frame Gen, 1 = Upscale Only (0ms FG lag)
         const val EXTRA_SPLIT_FSR = "split_fsr"
         const val EXTRA_USE_NPU = "use_npu"
+        const val EXTRA_SUPER_RES = "super_res"
 
         const val FLAG_PASSTHROUGH_T1 = 1
         const val FLAG_SPLIT_WIPE = 2
@@ -116,6 +117,7 @@ class FgOverlayService : Service() {
     private var targetMode = 0
     private var splitFsr = false
     private var useNpuFlow = false
+    private var superRes = false
 
     private var curCapW = 0
     private var curCapH = 0
@@ -134,6 +136,9 @@ class FgOverlayService : Service() {
     private val presentQueue = ArrayDeque<QueuedFrame>(4)
     private var smoothedDtNs: Long = 16_666_667L
     private var lastMidPresentedNs: Long = 0L
+    private var lastRealPresentedNs: Long = 0L
+    private var prevVsyncNs: Long = 0L
+    @Volatile private var vsyncIntervalNs: Long = 8_333_333L
 
     private var lastCaptureNs: Long = 0L
     private var fpsWindowStartNs: Long = 0L
@@ -145,6 +150,13 @@ class FgOverlayService : Service() {
         override fun doFrame(frameTimeNanos: Long) {
             if (!isRunning) return
             choreographer?.postFrameCallback(this)
+            if (prevVsyncNs > 0L) {
+                val vd = frameTimeNanos - prevVsyncNs
+                if (vd in 6_000_000L..25_000_000L) {
+                    vsyncIntervalNs = (vsyncIntervalNs * 7L + vd) / 8L
+                }
+            }
+            prevVsyncNs = frameTimeNanos
 
             synchronized(presentLock) {
                 val surf = activeSurface ?: return
@@ -171,13 +183,19 @@ class FgOverlayService : Service() {
                 }
                 head.release()
 
+                val vNs = vsyncIntervalNs
+                val halfDelay = if (smoothedDtNs <= 21_000_000L && vNs <= 10_000_000L) {
+                    (vNs * 6L) / 10L
+                } else {
+                    (smoothedDtNs / 2L - vNs / 3L).coerceIn(4_500_000L, 20_000_000L)
+                }
                 if (head.isSynth) {
                     lastMidPresentedNs = frameTimeNanos
-                    val next = presentQueue.firstOrNull()
-                    if (next != null && !next.isSynth) {
-                        val halfInterval = (smoothedDtNs / 2L).coerceIn(6_500_000L, 20_000_000L)
-                        next.earliestShowNs = frameTimeNanos + halfInterval - 1_500_000L
-                    }
+                } else {
+                    lastRealPresentedNs = frameTimeNanos
+                }
+                presentQueue.firstOrNull()?.let { next ->
+                    next.earliestShowNs = frameTimeNanos + halfDelay
                 }
             }
         }
@@ -211,6 +229,7 @@ class FgOverlayService : Service() {
         targetMode = intent.getIntExtra(EXTRA_TARGET_MODE, 0).coerceIn(0, 1)
         splitFsr = intent.getBooleanExtra(EXTRA_SPLIT_FSR, false)
         useNpuFlow = intent.getBooleanExtra(EXTRA_USE_NPU, false)
+        superRes = intent.getBooleanExtra(EXTRA_SUPER_RES, false)
 
         windowManager = getSystemService(WindowManager::class.java)
         workerThread = HandlerThread("FgMtkPipeline").apply { start() }
@@ -417,11 +436,11 @@ class FgOverlayService : Service() {
     }
 
     private fun scheduleGameResProbe(mp: MediaProjection, holder: SurfaceHolder, delayMs: Long) {
-        if (outCapDim != -1 || gameProbeScheduled) return
+        if ((outCapDim != -1 && !superRes) || gameProbeScheduled) return
         gameProbeScheduled = true
         workerHandler?.postDelayed({
             gameProbeScheduled = false
-            if (!isRunning || outCapDim != -1 || curSurfW <= 0 || curSurfH <= 0) return@postDelayed
+            if (!isRunning || (outCapDim != -1 && !superRes) || curSurfW <= 0 || curSurfH <= 0) return@postDelayed
             val found = detectActiveGameLongEdge()
             if (found > 0 && abs(found - detectedGameLongEdge) >= 32) {
                 detectedGameLongEdge = found
@@ -452,19 +471,32 @@ class FgOverlayService : Service() {
             val srcH = if (useCaptured) capturedContentH else physH
             val srcLong = max(srcW, srcH)
 
+            if (outCapDim == -1 || superRes) {
+                scheduleGameResProbe(mp, holder, 2000L)
+            }
             val targetLong = when {
-                outCapDim == -1 -> {
-                    scheduleGameResProbe(mp, holder, 2500L)
-                    if (detectedGameLongEdge > 0) min(srcLong, detectedGameLongEdge) else min(srcLong, 1920)
-                }
+                superRes && upscaleMode != 0 -> if (outCapDim > 0) min(srcLong, outCapDim) else srcLong
+                outCapDim == -1 -> if (detectedGameLongEdge > 0) min(srcLong, detectedGameLongEdge) else min(srcLong, 1920)
                 outCapDim > 0 -> min(srcLong, outCapDim)
                 else -> srcLong
             }
 
             val outScale = targetLong.toFloat() / srcLong.toFloat().coerceAtLeast(1f)
             val (outW, outH) = aspectLockedEven(srcW, srcH, outScale)
-            val effScale = if (upscaleMode == 0) 1.0f else captureScale
-            val (capW, capH) = if (effScale >= 0.995f) (outW to outH) else aspectLockedEven(srcW, srcH, outScale * effScale)
+            val (capW, capH) = when {
+                upscaleMode == 0 -> outW to outH
+                superRes -> {
+                    val baseLong = if (detectedGameLongEdge in 640 until targetLong) {
+                        detectedGameLongEdge
+                    } else {
+                        (targetLong * captureScale.coerceIn(0.55f, 0.80f)).roundToInt()
+                    }
+                    val baseScale = baseLong.toFloat() / srcLong.toFloat().coerceAtLeast(1f)
+                    aspectLockedEven(srcW, srcH, baseScale)
+                }
+                captureScale >= 0.995f -> outW to outH
+                else -> aspectLockedEven(srcW, srcH, outScale * captureScale)
+            }
 
             val surface = holder.surface
             try {
@@ -504,7 +536,7 @@ class FgOverlayService : Service() {
                 return
             }
 
-            val ring = Array(6) {
+            val ring = Array(12) {
                 HardwareBuffer.create(
                     outW, outH, HardwareBuffer.RGBA_8888, 1,
                     HardwareBuffer.USAGE_GPU_SAMPLED_IMAGE or HardwareBuffer.USAGE_GPU_COLOR_OUTPUT
@@ -594,7 +626,8 @@ class FgOverlayService : Service() {
                                 presentQueue.addLast(QueuedFrame(null, currRef.retain(), false, 0L))
                             }
                         }
-                        maybeUpdateHud("UP-${upTag()}")
+                        val hz = (1_000_000_000.0 / vsyncIntervalNs.coerceAtLeast(1L)).roundToInt()
+                        maybeUpdateHud("${if (superRes) "SR" else "UP"}-${upTag()}@${hz}Hz")
                     }
                 } finally {
                     b1?.close()
@@ -614,7 +647,12 @@ class FgOverlayService : Service() {
                 return
             }
 
-            val dtNs = (nowNs - lastCaptureNs).coerceIn(10_000_000L, 45_000_000L)
+            val rawDtNs = nowNs - lastCaptureNs
+            if (rawDtNs < 6_500_000L) {
+                currRef.release()
+                return
+            }
+            val dtNs = rawDtNs.coerceIn(8_000_000L, 45_000_000L)
             lastCaptureNs = nowNs
 
             val b0 = try { prev.image.hardwareBuffer } catch (_: Exception) { null }
@@ -630,13 +668,28 @@ class FgOverlayService : Service() {
                         var totalMs = resMid[1].toDouble()
                         inFramesCounter.incrementAndGet()
 
-                        // Push T0.5 immediately so Choreographer presents it without waiting on T1 upscaling
+                        // Push T0.5 with strict chronological ordering and symmetric VSYNC pacing
                         synchronized(presentLock) {
                             smoothedDtNs = ((smoothedDtNs * 4L) + dtNs) / 5L
-                            while (presentQueue.size >= 3) {
-                                presentQueue.removeFirst().release()
+                            if (presentQueue.any { it.isSynth }) {
+                                clearPresentQueueLocked()
+                            } else {
+                                while (presentQueue.size >= 2) {
+                                    presentQueue.removeFirst().release()
+                                }
                             }
-                            presentQueue.addLast(QueuedFrame(outMid, null, true, 0L))
+                            val vNs = vsyncIntervalNs
+                            val halfDelay = if (smoothedDtNs <= 21_000_000L && vNs <= 10_000_000L) {
+                                (vNs * 6L) / 10L
+                            } else {
+                                (smoothedDtNs / 2L - vNs / 3L).coerceIn(4_500_000L, 20_000_000L)
+                            }
+                            val midDueNs = when {
+                                presentQueue.isNotEmpty() -> Long.MAX_VALUE
+                                lastRealPresentedNs > 0L -> lastRealPresentedNs + halfDelay
+                                else -> 0L
+                            }
+                            presentQueue.addLast(QueuedFrame(outMid, null, true, midDueNs))
                         }
 
                         var outReal: HardwareBuffer? = null
@@ -654,11 +707,16 @@ class FgOverlayService : Service() {
 
                         synchronized(presentLock) {
                             val midStillQueued = presentQueue.any { it.isSynth }
-                            val halfInterval = (smoothedDtNs / 2L).coerceIn(6_500_000L, 20_000_000L)
-                            val dueNs = if (midStillQueued || lastMidPresentedNs == 0L) {
-                                Long.MAX_VALUE
+                            val vNs = vsyncIntervalNs
+                            val halfDelay = if (smoothedDtNs <= 21_000_000L && vNs <= 10_000_000L) {
+                                (vNs * 6L) / 10L
                             } else {
-                                lastMidPresentedNs + halfInterval - 1_500_000L
+                                (smoothedDtNs / 2L - vNs / 3L).coerceIn(4_500_000L, 20_000_000L)
+                            }
+                            val dueNs = when {
+                                midStillQueued -> Long.MAX_VALUE
+                                lastMidPresentedNs > 0L -> lastMidPresentedNs + halfDelay
+                                else -> 0L
                             }
                             if (outReal != null) {
                                 presentQueue.addLast(QueuedFrame(outReal, null, false, dueNs))
@@ -668,7 +726,9 @@ class FgOverlayService : Service() {
                         }
 
                         val engTag = if (useNpuFlow) "NPU" else "FLOW"
-                        maybeUpdateHud("$engTag+${upTag()}")
+                        val hz = (1_000_000_000.0 / vsyncIntervalNs.coerceAtLeast(1L)).roundToInt()
+                        val uTag = if (superRes && upscaleMode != 0) "SR-${upTag()}" else upTag()
+                        maybeUpdateHud("$engTag+$uTag@${hz}Hz")
                     }
                 }
             } finally {
