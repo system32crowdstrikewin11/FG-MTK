@@ -395,12 +395,12 @@ class FgOverlayService : Service() {
 
     private fun detectActiveGameLongEdge(): Int {
         return try {
-            val cmd = "dumpsys SurfaceFlinger | grep -E -A 10 'SurfaceView\[' | grep -v 'com.fgmtk.app' | head -n 80"
+            val cmd = """dumpsys SurfaceFlinger | grep -E -A 10 'SurfaceView\[' | grep -v 'com.fgmtk.app' | head -n 80"""
             val proc = ProcessBuilder("su", "-c", cmd).redirectErrorStream(true).start()
             val out = proc.inputStream.bufferedReader().readText()
             proc.waitFor()
-            val rxBracket = Regex("activeBuffer=\[(\d+)x(\d+)")
-            val rxSize = Regex("(?:size|buffer|Buffer)[^\n]{0,40}?(\d{3,4})\s*[x×,]\s*(\d{3,4})")
+            val rxBracket = Regex("""activeBuffer=\[(\d+)x(\d+)""")
+            val rxSize = Regex("""(?:size|buffer|Buffer)[^\n]{0,40}?(\d{3,4})\s*[x×,]\s*(\d{3,4})""")
             var bestLong = 0
             for (line in out.lineSequence()) {
                 val m = rxBracket.find(line) ?: rxSize.find(line) ?: continue
