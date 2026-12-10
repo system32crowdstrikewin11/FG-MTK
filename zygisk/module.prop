@@ -1,0 +1,6 @@
+id=fgmtk_zygisk
+name=FG-MTK Vulkan Layer Loader
+version=v1.0.0
+versionCode=100
+author=system32crowdstrikewin11
+description=Clean-room ReZygisk loader for VK_LAYER_FGMTK_fsr3 (AMD FidelityFX Optical Flow v1.1.4) on user builds

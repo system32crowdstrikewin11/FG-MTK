@@ -308,6 +308,7 @@ public:
     }
 
     bool ready() const { return ready_; }
+    bool hasHistory() const { return hasHistory_; }
 
     FrameSlot& acquireSlot(uint32_t& outSlotIdx) {
         outSlotIdx = slotCursor_;

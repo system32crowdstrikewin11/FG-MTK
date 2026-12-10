@@ -116,7 +116,8 @@ jobs:
           glslangValidator "${FFX_FLAGS[@]}" --vn ffx_of_scale_v5_spv     third_party/amd_ffx/shaders/opticalflow/ffx_opticalflow_scale_optical_flow_advanced_pass_v5.glsl -o layer/ffx_of_scale_v5.spv.h
           glslangValidator -V --target-env vulkan1.2 --vn fsr3_interp_spv layer/shaders/fsr3_interp.comp -o layer/fsr3_interp.spv.h
           "$CXX" -shared -fPIC -O3 -std=c++17 -static-libstdc++ -Wl,-z,max-page-size=16384 -Wl,--exclude-libs,ALL \
-            -Ilayer layer/vk_layer_fgmtk_fsr3.cpp -o build_ci/libVkLayer_FGMTK_fsr3.so -llog
+            -Ilayer layer/vk_layer_fgmtk_fsr3.cpp -o build_ci/libVkLayer_FGMTK_fsr3.so
+            build_ci/fgmtk-zygisk-arm64.zip -llog
           readelf -d build_ci/libVkLayer_FGMTK_fsr3.so | grep NEEDED
           if readelf -d build_ci/libVkLayer_FGMTK_fsr3.so | grep -qE "libc\+\+_shared\.so|libvulkan\.so"; then
             echo "ERROR: libVkLayer_FGMTK_fsr3.so has forbidden dynamic deps!"
@@ -125,6 +126,26 @@ jobs:
           mkdir -p app/src/main/jniLibs/arm64-v8a
           cp build_ci/libVkLayer_FGMTK_fsr3.so app/src/main/jniLibs/arm64-v8a/libVkLayer_FGMTK_fsr3.so
           cp layer/VkLayer_FGMTK_fsr3.json app/src/main/assets/VkLayer_FGMTK_fsr3.json
+          mkdir -p build_ci/zygisk_mod/zygisk build_ci/zygisk_mod/system/lib64/fgmtk
+          "$CXX" -shared -fPIC -O3 -std=c++17 -static-libstdc++ -fvisibility=hidden -Wl,-z,max-page-size=16384 -Wl,--exclude-libs,ALL \
+            -Izygisk zygisk/fgmtk_zygisk.cpp -o build_ci/zygisk_mod/zygisk/arm64-v8a.so -llog -ldl
+          cp build_ci/libVkLayer_FGMTK_fsr3.so build_ci/zygisk_mod/system/lib64/fgmtk/libVkLayer_FGMTK_fsr3.so
+          cp zygisk/module.prop zygisk/customize.sh build_ci/zygisk_mod/
+          cp -r zygisk/META-INF build_ci/zygisk_mod/
+          python3 - <<'ZPY'
+import os, zipfile
+root = "build_ci/zygisk_mod"
+with zipfile.ZipFile("build_ci/fgmtk-zygisk-arm64.zip", "w", zipfile.ZIP_DEFLATED) as zf:
+    for dp, _, files in os.walk(root):
+        for fn in sorted(files):
+            full = os.path.join(dp, fn)
+            rel = os.path.relpath(full, root)
+            zi = zipfile.ZipInfo(rel)
+            zi.external_attr = (0o755 if (fn.endswith(".sh") or fn == "update-binary") else 0o644) << 16
+            with open(full, "rb") as f:
+                zf.writestr(zi, f.read())
+print("Packaged build_ci/fgmtk-zygisk-arm64.zip")
+ZPY
 
       - name: Set up Gradle 8.11.1
         uses: gradle/actions/setup-gradle@v4

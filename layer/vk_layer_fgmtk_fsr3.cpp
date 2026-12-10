@@ -7,7 +7,9 @@
 #include <chrono>
 #include <condition_variable>
 #include <cstdint>
+#include <cstdlib>
 #include <cstring>
+#include <sstream>
 #include <deque>
 #include <fstream>
 #include <memory>
@@ -71,15 +73,62 @@ inline int64_t nowNs() {
 
 struct LiveConfig {
     bool enabled = true;
-    bool useNpu = false;     // false = Mali-G615 FSR3 GPU Flow, true = MDLA 5.0 NPU (next step)
+    bool useNpu = false;
     bool sharpen = true;
     bool splitWipe = false;
     bool asyncPacing = true;
-    float sharpness = 0.55f;
+    bool forcePresentMode = true;
+    VkPresentModeKHR forcedPresentMode = VK_PRESENT_MODE_FIFO_KHR;
+    int64_t targetInputNs = 16'666'667LL; // default 60 -> 120 half-RR cap
+    float minFps = 22.0f;
+    float maxFps = 105.0f;
+    float sharpness = 0.35f;
+    bool envLoaded = false;
     int64_t lastCheckNs = 0;
     time_t lastMtime = 0;
 
+    void applyKv(const std::string& k, const std::string& v) {
+        if (k == "enabled") enabled = (v != "0");
+        else if (k == "backend") useNpu = (v == "npu");
+        else if (k == "sharpen") {
+            float fv = std::strtof(v.c_str(), nullptr);
+            if (v == "0" || v == "false") { sharpen = false; sharpness = 0.0f; }
+            else if (v == "1" || v == "true") { sharpen = true; }
+            else { sharpness = std::clamp<float>(fv, 0.0f, 1.0f); sharpen = (sharpness > 0.01f); }
+        }
+        else if (k == "sharpness") { sharpness = std::clamp<float>(std::strtof(v.c_str(), nullptr), 0.0f, 1.0f); sharpen = (sharpness > 0.01f); }
+        else if (k == "split") splitWipe = (v == "1");
+        else if (k == "pacing") asyncPacing = (v != "sync");
+        else if (k == "present") {
+            if (v == "fifo") { forcePresentMode = true; forcedPresentMode = VK_PRESENT_MODE_FIFO_KHR; }
+            else if (v == "mailbox") { forcePresentMode = true; forcedPresentMode = VK_PRESENT_MODE_MAILBOX_KHR; }
+            else if (v == "app") { forcePresentMode = false; }
+        }
+        else if (k == "preset") {
+            if (v == "60to120") targetInputNs = 16'666'667LL;
+            else if (v == "45to90") targetInputNs = 22'222'222LL;
+            else if (v == "40to120") targetInputNs = 25'000'000LL;
+            else if (v == "30to60") targetInputNs = 33'333'333LL;
+            else if (v == "auto" || v == "uncapped") targetInputNs = 0LL;
+        }
+        else if (k == "minfps") minFps = std::clamp<float>(std::strtof(v.c_str(), nullptr), 10.0f, 60.0f);
+        else if (k == "maxfps") maxFps = std::clamp<float>(std::strtof(v.c_str(), nullptr), 45.0f, 240.0f);
+    }
+
     void maybeReload(int64_t now) {
+        if (!envLoaded) {
+            envLoaded = true;
+            if (const char* env = std::getenv("FGMTK_CFG")) {
+                std::istringstream iss(env);
+                std::string tok;
+                while (iss >> tok) {
+                    auto eq = tok.find('=');
+                    if (eq != std::string::npos) applyKv(tok.substr(0, eq), tok.substr(eq + 1));
+                }
+                LOGI("Loaded FGMTK_CFG: enabled=%d capMs=%.2f fifo=%d sharpen=%.2f split=%d",
+                     enabled, targetInputNs / 1e6, forcePresentMode ? static_cast<int>(forcedPresentMode) : -1, sharpness, splitWipe);
+            }
+        }
         if (now - lastCheckNs < 500'000'000LL) return;
         lastCheckNs = now;
         struct stat st{};
@@ -90,17 +139,10 @@ struct LiveConfig {
         while (std::getline(f, line)) {
             auto eq = line.find('=');
             if (eq == std::string::npos) continue;
-            auto k = line.substr(0, eq);
-            auto v = line.substr(eq + 1);
-            if (k == "enabled") enabled = (v != "0");
-            else if (k == "backend") useNpu = (v == "npu");
-            else if (k == "sharpen") sharpen = (v != "0");
-            else if (k == "split") splitWipe = (v == "1");
-            else if (k == "pacing") asyncPacing = (v != "sync");
-            else if (k == "sharpness") sharpness = std::clamp(std::stof(v), 0.0f, 1.0f);
+            applyKv(line.substr(0, eq), line.substr(eq + 1));
         }
-        LOGI("Config reloaded: enabled=%d backend=%s sharpen=%d(%.2f) async=%d",
-             enabled, useNpu ? "npu" : "gpu", sharpen, sharpness, asyncPacing);
+        LOGI("File config reloaded: enabled=%d capMs=%.2f sharpen=%d(%.2f) async=%d",
+             enabled, targetInputNs / 1e6, sharpen, sharpness, asyncPacing);
     }
 };
 
@@ -138,6 +180,7 @@ struct SwapchainData {
 
     // Pacing state
     int64_t lastFrameNs = 0;
+    int64_t lastCapNs = 0;
     int64_t smoothedDtNs = 16'666'667LL;
     int64_t fpsWindowNs = 0;
     uint32_t inFrames = 0;
@@ -152,6 +195,7 @@ struct SwapchainData {
 
     void startPacer();
     void stopAndDrainPacer();
+    void flushPendingReal();
 };
 
 struct DeviceData {
@@ -432,13 +476,41 @@ VKAPI_ATTR VkResult VKAPI_CALL hook_vkQueueWaitIdle(VkQueue queue) {
     return d->fn.queueWaitIdle(queue);
 }
 
+void SwapchainData::flushPendingReal() {
+    while (true) {
+        PendingRealPresent item{};
+        {
+            std::lock_guard<std::mutex> plk(paceMtx);
+            if (paceQ.empty()) break;
+            item = paceQ.front();
+            paceQ.pop_front();
+        }
+        if (dev && item.queue != VK_NULL_HANDLE) {
+            auto* qs = dev->getQueueState(item.queue);
+            std::lock_guard<std::mutex> qlk(qs->mtx);
+            VkPresentInfoKHR pi{VK_STRUCTURE_TYPE_PRESENT_INFO_KHR};
+            pi.waitSemaphoreCount = item.waitSem ? 1u : 0u;
+            pi.pWaitSemaphores = item.waitSem ? &item.waitSem : nullptr;
+            pi.swapchainCount = 1u;
+            pi.pSwapchains = &item.swapchain;
+            pi.pImageIndices = &item.imageIndex;
+            dev->fn.queuePresentKHR(item.queue, &pi);
+            outFrames++;
+        }
+    }
+}
+
 VKAPI_ATTR VkResult VKAPI_CALL hook_vkCreateSwapchainKHR(
     VkDevice device,
     const VkSwapchainCreateInfoKHR* pCreateInfo,
     const VkAllocationCallbacks* pAllocator,
     VkSwapchainKHR* pSwapchain) {
     auto* d = getDev(device);
+    d->cfg.maybeReload(nowNs());
     VkSwapchainCreateInfoKHR mod = *pCreateInfo;
+    if (d->cfg.enabled && d->cfg.forcePresentMode) {
+        mod.presentMode = d->cfg.forcedPresentMode;
+    }
 
     if (d->inst && d->inst->getSurfCaps && d->physDev) {
         VkSurfaceCapabilitiesKHR caps{};
@@ -525,23 +597,44 @@ VKAPI_ATTR VkResult VKAPI_CALL hook_vkQueuePresentKHR(VkQueue queue, const VkPre
         LOGI("FSR3 GPU pipeline ready (%ux%u, AMD FidelityFX OpticalFlow v1.1.4 + Mali-G615 wave16)", sw->extent.width, sw->extent.height);
     }
 
+    // Enforce strict temporal order: never present Synth(N) before Real(N-1)
+    sw->flushPendingReal();
+
+    // Half-RR input frame limiter (e.g., 60 -> 120 locks input cadence to 16.67 ms)
+    if (d->cfg.targetInputNs > 0 && sw->lastCapNs > 0) {
+        int64_t dueCap = sw->lastCapNs + d->cfg.targetInputNs;
+        int64_t rem = dueCap - tNow;
+        if (rem > 500'000LL && rem < 60'000'000LL) {
+            std::this_thread::sleep_for(std::chrono::nanoseconds(rem));
+            tNow = nowNs();
+        }
+    }
+    sw->lastCapNs = tNow;
+
     // Update smoothed input frame interval
     if (sw->lastFrameNs > 0) {
-        int64_t dt = std::clamp<int64_t>(tNow - sw->lastFrameNs, 8'000'000LL, 50'000'000LL);
+        int64_t dt = std::clamp<int64_t>(tNow - sw->lastFrameNs, 6'000'000LL, 50'000'000LL);
         sw->smoothedDtNs = (sw->smoothedDtNs * 4LL + dt) / 5LL;
     }
     sw->lastFrameNs = tNow;
     sw->inFrames++;
 
+    double estInFps = 1e9 / static_cast<double>(std::max<int64_t>(sw->smoothedDtNs, 1'000'000LL));
+    bool withinThreshold = (d->cfg.targetInputNs > 0) || (estInFps >= d->cfg.minFps && estInFps <= d->cfg.maxFps);
+    bool wantSynth = sw->gpuPipe.hasHistory() && withinThreshold;
+
     uint32_t realIdx = pPresentInfo->pImageIndices[0];
     uint32_t slotIdx = 0;
     FrameSlot& slot = sw->gpuPipe.acquireSlot(slotIdx);
 
-    // Non-blocking acquire for T0.5 swapchain image (2ms max -> never deadlocks)
+    // Non-blocking acquire for T0.5 swapchain image only when history is ready
     uint32_t synthIdx = UINT32_MAX;
-    VkResult acqRes = d->fn.acquireNextImageKHR(d->device, sw->handle, 2'000'000ULL, slot.semSynthAcq, VK_NULL_HANDLE, &synthIdx);
-    bool doSynth = (acqRes == VK_SUCCESS || acqRes == VK_SUBOPTIMAL_KHR) &&
-                   synthIdx < sw->images.size() && synthIdx != realIdx;
+    bool doSynth = false;
+    if (wantSynth) {
+        VkResult acqRes = d->fn.acquireNextImageKHR(d->device, sw->handle, 2'000'000ULL, slot.semSynthAcq, VK_NULL_HANDLE, &synthIdx);
+        doSynth = (acqRes == VK_SUCCESS || acqRes == VK_SUBOPTIMAL_KHR) &&
+                  synthIdx < sw->images.size() && synthIdx != realIdx;
+    }
 
     uint32_t interpFlags = (d->cfg.sharpen ? 1u : 0u) | (d->cfg.splitWipe ? 2u : 0u);
     sw->gpuPipe.recordFrame(slot, slotIdx, sw->images[realIdx],
@@ -592,7 +685,8 @@ VKAPI_ATTR VkResult VKAPI_CALL hook_vkQueuePresentKHR(VkQueue queue, const VkPre
     }
 
     if (doSynth) {
-        int64_t halfDt = std::clamp<int64_t>(sw->smoothedDtNs / 2LL - 1'500'000LL, 4'000'000LL, 20'000'000LL);
+        int64_t baseDt = (d->cfg.targetInputNs > 0) ? d->cfg.targetInputNs : sw->smoothedDtNs;
+        int64_t halfDt = std::clamp<int64_t>(baseDt / 2LL - 600'000LL, 3'500'000LL, 20'000'000LL);
         if (d->cfg.asyncPacing) {
             {
                 std::lock_guard<std::mutex> plk(sw->paceMtx);
