@@ -520,7 +520,7 @@ VKAPI_ATTR VkResult VKAPI_CALL hook_vkQueuePresentKHR(VkQueue queue, const VkPre
 
     // Update smoothed input frame interval
     if (sw->lastFrameNs > 0) {
-        int64_t dt = std::clamp(tNow - sw->lastFrameNs, 8'000'000LL, 50'000'000LL);
+        int64_t dt = std::clamp<int64_t>(tNow - sw->lastFrameNs, 8'000'000LL, 50'000'000LL);
         sw->smoothedDtNs = (sw->smoothedDtNs * 4LL + dt) / 5LL;
     }
     sw->lastFrameNs = tNow;
@@ -585,7 +585,7 @@ VKAPI_ATTR VkResult VKAPI_CALL hook_vkQueuePresentKHR(VkQueue queue, const VkPre
     }
 
     if (doSynth) {
-        int64_t halfDt = std::clamp(sw->smoothedDtNs / 2LL - 1'500'000LL, 4'000'000LL, 20'000'000LL);
+        int64_t halfDt = std::clamp<int64_t>(sw->smoothedDtNs / 2LL - 1'500'000LL, 4'000'000LL, 20'000'000LL);
         if (d->cfg.asyncPacing) {
             {
                 std::lock_guard<std::mutex> plk(sw->paceMtx);
