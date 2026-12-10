@@ -1,0 +1,110 @@
+#version 450
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+
+layout(push_constant) uniform FlowPC {
+    uint flowW;
+    uint flowH;
+    uint imgW;
+    uint imgH;
+    float zeroBias;
+    uint flags;
+} pc;
+
+layout(binding = 0) uniform sampler2D texPrev;
+layout(binding = 1) uniform sampler2D texCurr;
+layout(binding = 2, rgba16f) uniform writeonly image2D outFlow;
+
+float luma(vec3 c) {
+    return dot(c, vec3(0.299, 0.587, 0.114));
+}
+
+// 5-tap cross patch SAD in UV space (fast on Mali-G615 TMU)
+float patchCost(vec2 uv, vec2 halfOff, vec2 pStep) {
+    vec2 u0 = uv - halfOff;
+    vec2 u1 = uv + halfOff;
+    float cost = 0.0;
+    const vec2 taps[5] = vec2[5](
+        vec2( 0.0,  0.0),
+        vec2(-1.0,  0.0),
+        vec2( 1.0,  0.0),
+        vec2( 0.0, -1.0),
+        vec2( 0.0,  1.0)
+    );
+    for (int i = 0; i < 5; ++i) {
+        vec2 d = taps[i] * pStep;
+        vec3 c0 = texture(texPrev, clamp(u0 + d, vec2(0.0), vec2(1.0))).rgb;
+        vec3 c1 = texture(texCurr, clamp(u1 + d, vec2(0.0), vec2(1.0))).rgb;
+        vec3 diff = abs(c0 - c1);
+        cost += diff.r * 0.30 + diff.g * 0.55 + diff.b * 0.15;
+    }
+    return cost * 0.2;
+}
+
+void main() {
+    uvec2 gid = gl_GlobalInvocationID.xy;
+    if (gid.x >= pc.flowW || gid.y >= pc.flowH) return;
+
+    vec2 invFlow = 1.0 / vec2(max(pc.flowW, 1u), max(pc.flowH, 1u));
+    vec2 uv = (vec2(gid) + 0.5) * invFlow;
+    vec2 pStep = invFlow * 0.75;
+
+    // 0) Static baseline with slight zero-motion bias so HUD/text stays rock-solid
+    float zeroCost = patchCost(uv, vec2(0.0), pStep);
+    vec2 bestGrid = vec2(0.0);
+    float bestCost = zeroCost;
+
+    // 1) Coarse 5x5 search (stride 2.5 flow-texels -> covers ~+-40px at 1080p)
+    const float coarseStride = 2.5;
+    for (int dy = -2; dy <= 2; ++dy) {
+        for (int dx = -2; dx <= 2; ++dx) {
+            if (dx == 0 && dy == 0) continue;
+            vec2 cand = vec2(float(dx), float(dy)) * coarseStride;
+            float c = patchCost(uv, cand * invFlow, pStep) + pc.zeroBias;
+            if (c < bestCost) {
+                bestCost = c;
+                bestGrid = cand;
+            }
+        }
+    }
+
+    // 2) Fine 3x3 refinement around coarse winner (stride 1.0 flow-texel)
+    vec2 center = bestGrid;
+    float cGrid[9];
+    int idx = 0;
+    for (int dy = -1; dy <= 1; ++dy) {
+        for (int dx = -1; dx <= 1; ++dx) {
+            vec2 cand = center + vec2(float(dx), float(dy));
+            float pen = (dot(cand, cand) < 0.01) ? 0.0 : pc.zeroBias;
+            float c = patchCost(uv, cand * invFlow, pStep) + pen;
+            cGrid[idx++] = c;
+            if (c < bestCost) {
+                bestCost = c;
+                bestGrid = cand;
+            }
+        }
+    }
+
+    // 3) Sub-pixel parabolic refinement when winner is at center of 3x3
+    vec2 sub = vec2(0.0);
+    if (distance(bestGrid, center) < 0.01) {
+        float cL = cGrid[3], cC = cGrid[4], cR = cGrid[5];
+        float cU = cGrid[1], cD = cGrid[7];
+        float denX = (cL - 2.0 * cC + cR);
+        float denY = (cU - 2.0 * cC + cD);
+        if (abs(denX) > 1e-4) sub.x = clamp(0.5 * (cL - cR) / denX, -0.5, 0.5);
+        if (abs(denY) > 1e-4) sub.y = clamp(0.5 * (cU - cD) / denY, -0.5, 0.5);
+    }
+
+    vec2 halfOffUv = (bestGrid + sub) * invFlow;
+    // Clamp max half-offset to avoid wild streaks on scene cuts
+    halfOffUv = clamp(halfOffUv, vec2(-0.08), vec2(0.08));
+
+    // Confidence & disocclusion mask: 1.0 = clean match, 0.0 = scene cut / disocclusion
+    float conf = 1.0 - smoothstep(0.06, 0.24, bestCost);
+    if (zeroCost <= bestCost + 0.004) {
+        halfOffUv = vec2(0.0);
+    }
+
+    // Store: xy = half-frame UV offset, z = confidence, w = default 0.5 blend mask
+    imageStore(outFlow, ivec2(gid), vec4(halfOffUv, conf, 0.5));
+}

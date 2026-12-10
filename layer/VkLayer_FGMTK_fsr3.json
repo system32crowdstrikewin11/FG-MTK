@@ -1,0 +1,11 @@
+{
+  "file_format_version": "1.0.0",
+  "layer": {
+    "name": "VK_LAYER_FGMTK_fsr3",
+    "type": "GLOBAL",
+    "library_path": "libVkLayer_FGMTK_fsr3.so",
+    "api_version": "1.3.247",
+    "implementation_version": "1",
+    "description": "FG-MTK Offline FSR 3 Swapchain Frame Generation (Mali-G615 GPU / MDLA 5.0 NPU)"
+  }
+}

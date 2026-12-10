@@ -115,6 +115,9 @@ class MainActivity : ComponentActivity() {
 
     private var selfTesting by mutableStateOf(false)
     private var overlayRunning by mutableStateOf(FgOverlayService.isRunning)
+    private var fsr3TargetIdx by mutableIntStateOf(0)
+    private var fsr3BackendIdx by mutableIntStateOf(0) // 0 = Mali-G615 GPU, 1 = MDLA 5.0 NPU
+    private var fsr3AttachedPkg by mutableStateOf("")
 
     private val logs = mutableStateListOf(
         "Official: FG + Upscale (MDLA 5.0 RIFE v4.17L + SGSR v1 · Auto Game Res)."
@@ -168,6 +171,7 @@ class MainActivity : ComponentActivity() {
     override fun onResume() {
         super.onResume()
         overlayRunning = FgOverlayService.isRunning
+        thread { val cur = Fsr3HookManager.currentTarget(); runOnUiThread { fsr3AttachedPkg = cur } }
     }
 
     private fun modeLabel(mode: Int): String = when (mode) {
@@ -289,7 +293,7 @@ class MainActivity : ComponentActivity() {
             listOf(
                 DropdownOption("SGSR v1", "Fast 5-tap edge upscaler (~1.0-1.6 ms)"),
                 DropdownOption("FSR 1", "12-tap EASU + RCAS (sharper, heavier)"),
-                DropdownOption("FSR 3 (Soon)", "Offline VK_LAYER_FGMTK_fsr3 hook", enabled = false)
+                DropdownOption("FSR 3 (Offline)", "Use Offline Vulkan Hook card below", enabled = false)
             )
         }
 
@@ -490,6 +494,94 @@ class MainActivity : ComponentActivity() {
                                         )
                                     }
                                 }
+                            }
+                        }
+                    }
+
+                    
+                    item(key = "fsr3_offline") {
+                        val fsr3Targets = remember {
+                            listOf(
+                                DropdownOption("Minecraft Bedrock", "com.mojang.minecraftpe (Vulkan)"),
+                                DropdownOption("MojoLauncher (Java)", "git.artdeell.mojo (Zink / Vulkan)"),
+                                DropdownOption("PojavLauncher (Java)", "net.kdt.pojavlaunch (Zink / Vulkan)")
+                            )
+                        }
+                        val fsr3Pkgs = remember {
+                            listOf("com.mojang.minecraftpe", "git.artdeell.mojo", "net.kdt.pojavlaunch")
+                        }
+                        val fsr3Backends = remember {
+                            listOf(
+                                DropdownOption("Mali-G615 GPU", "Native FSR 3 compute optical flow + warp"),
+                                DropdownOption("MDLA 5.0 NPU (WIP)", "Hybrid NPU flow bridge (falls back to GPU)")
+                            )
+                        }
+                        val attached = fsr3AttachedPkg.isNotEmpty()
+                        SmallTitle(text = "Offline FSR 3 Vulkan Hook")
+                        Card(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(horizontal = 12.dp)
+                        ) {
+                            HyperDropdownRow(
+                                title = "Target offline app",
+                                value = fsr3Targets[fsr3TargetIdx].title,
+                                summary = if (attached) "Attached: $fsr3AttachedPkg" else "Offline single-player Vulkan apps only",
+                                onClick = {
+                                    openMenu(fsr3Targets, fsr3TargetIdx) { idx -> fsr3TargetIdx = idx }
+                                }
+                            )
+                            HyperDropdownRow(
+                                title = "FSR 3 backend",
+                                value = fsr3Backends[fsr3BackendIdx].title,
+                                onClick = {
+                                    openMenu(fsr3Backends, fsr3BackendIdx) { idx ->
+                                        fsr3BackendIdx = idx
+                                        if (attached) {
+                                            thread {
+                                                Fsr3HookManager.writeConfig(
+                                                    enabled = true,
+                                                    backend = if (idx == 1) "npu" else "gpu",
+                                                    sharpen = sharpness > 0.01f,
+                                                    sharpness = sharpness,
+                                                    splitWipe = splitFsr
+                                                )
+                                            }
+                                        }
+                                    }
+                                }
+                            )
+                            Box(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .clickable {
+                                        val pkg = fsr3Pkgs[fsr3TargetIdx]
+                                        val backend = if (fsr3BackendIdx == 1) "npu" else "gpu"
+                                        thread {
+                                            val (ok, msg) = if (attached) {
+                                                Fsr3HookManager.detachAll()
+                                            } else {
+                                                Fsr3HookManager.attachToPackage(context, pkg, backend, sharpness, splitFsr)
+                                            }
+                                            appendLog(msg)
+                                            if (ok) {
+                                                runOnUiThread { fsr3AttachedPkg = if (attached) "" else pkg }
+                                            }
+                                        }
+                                    }
+                            ) {
+                                BasicComponent(
+                                    title = if (attached) "Detach Vulkan layer" else "Attach VK_LAYER_FGMTK_fsr3",
+                                    summary = if (attached) "Clears gpu_debug_layers cleanly" else "Injects into ${fsr3Pkgs[fsr3TargetIdx]} on next launch",
+                                    rightActions = {
+                                        Text(
+                                            text = if (attached) "Detach" else "Attach",
+                                            fontSize = 13.5.sp,
+                                            fontWeight = FontWeight.Medium,
+                                            color = if (attached) Color(0xFFFF453A) else MiuixTheme.colorScheme.primary
+                                        )
+                                    }
+                                )
                             }
                         }
                     }

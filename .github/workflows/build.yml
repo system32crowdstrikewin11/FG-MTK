@@ -106,6 +106,18 @@ jobs:
           mkdir -p app/src/main/assets
           cp build_ci/fgmtkd app/src/main/assets/fgmtkd
           cp models/ifnet_lite_480x270.fgbin app/src/main/assets/ifnet_lite_480x270.fgbin
+          glslangValidator -V --vn fsr3_flow_spv   layer/shaders/fsr3_flow.comp   -o layer/fsr3_flow.spv.h
+          glslangValidator -V --vn fsr3_interp_spv layer/shaders/fsr3_interp.comp -o layer/fsr3_interp.spv.h
+          "$CXX" -shared -fPIC -O3 -std=c++17 -static-libstdc++ -Wl,-z,max-page-size=16384 -Wl,--exclude-libs,ALL \
+            -Ilayer layer/vk_layer_fgmtk_fsr3.cpp -o build_ci/libVkLayer_FGMTK_fsr3.so -llog
+          readelf -d build_ci/libVkLayer_FGMTK_fsr3.so | grep NEEDED
+          if readelf -d build_ci/libVkLayer_FGMTK_fsr3.so | grep -qE "libc\+\+_shared\.so|libvulkan\.so"; then
+            echo "ERROR: libVkLayer_FGMTK_fsr3.so has forbidden dynamic deps!"
+            exit 1
+          fi
+          mkdir -p app/src/main/jniLibs/arm64-v8a
+          cp build_ci/libVkLayer_FGMTK_fsr3.so app/src/main/jniLibs/arm64-v8a/libVkLayer_FGMTK_fsr3.so
+          cp layer/VkLayer_FGMTK_fsr3.json app/src/main/assets/VkLayer_FGMTK_fsr3.json
 
       - name: Set up Gradle 8.11.1
         uses: gradle/actions/setup-gradle@v4
@@ -144,3 +156,4 @@ jobs:
           path: |
             app/build/outputs/apk/release/app-release.apk
             app/build/outputs/apk/debug/app-debug.apk
+            build_ci/libVkLayer_FGMTK_fsr3.so

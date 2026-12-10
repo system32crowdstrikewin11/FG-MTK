@@ -1,0 +1,94 @@
+#version 450
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+
+layout(push_constant) uniform InterpPC {
+    uint outW;
+    uint outH;
+    float sharpness;
+    uint flags; // bit 0: RCAS sharpen, bit 1: split A/B debug wipe
+} pc;
+
+layout(binding = 0) uniform sampler2D texPrev;
+layout(binding = 1) uniform sampler2D texCurr;
+layout(binding = 2) uniform sampler2D texFlow;
+layout(binding = 3, rgba8) uniform writeonly image2D outSynth;
+
+float luma(vec3 c) {
+    return dot(c, vec3(0.299, 0.587, 0.114));
+}
+
+vec3 evalInterp(vec2 uv, vec2 flowStep) {
+    // 5-tap edge-smoothed flow vector eliminates coarse grid boundaries
+    vec4 fC = texture(texFlow, uv);
+    vec4 fL = texture(texFlow, clamp(uv - vec2(flowStep.x, 0.0), vec2(0.0), vec2(1.0)));
+    vec4 fR = texture(texFlow, clamp(uv + vec2(flowStep.x, 0.0), vec2(0.0), vec2(1.0)));
+    vec4 fU = texture(texFlow, clamp(uv - vec2(0.0, flowStep.y), vec2(0.0), vec2(1.0)));
+    vec4 fD = texture(texFlow, clamp(uv + vec2(0.0, flowStep.y), vec2(0.0), vec2(1.0)));
+
+    float wC = 2.0 * max(fC.z, 0.05);
+    float wL = max(fL.z, 0.05);
+    float wR = max(fR.z, 0.05);
+    float wU = max(fU.z, 0.05);
+    float wD = max(fD.z, 0.05);
+    float wSum = wC + wL + wR + wU + wD;
+
+    vec2 off = (fC.xy * wC + fL.xy * wL + fR.xy * wR + fU.xy * wU + fD.xy * wD) / wSum;
+    float conf = fC.z;
+
+    vec3 c0 = texture(texPrev, clamp(uv - off, vec2(0.0), vec2(1.0))).rgb;
+    vec3 c1 = texture(texCurr, clamp(uv + off, vec2(0.0), vec2(1.0))).rgb;
+    vec3 warped = mix(c0, c1, 0.5);
+
+    // Photometric disocclusion & scene-cut protection
+    float warpDiff = dot(abs(c0 - c1), vec3(0.3333));
+    if (warpDiff > 0.075 || conf < 0.35) {
+        vec3 r0 = texture(texPrev, uv).rgb;
+        vec3 r1 = texture(texCurr, uv).rgb;
+        float staticDiff = dot(abs(r0 - r1), vec3(0.3333));
+        if (staticDiff < warpDiff * 0.90) {
+            float t = smoothstep(0.075, 0.18, warpDiff);
+            warped = mix(warped, mix(r0, r1, 0.5), t);
+        } else {
+            float t = smoothstep(0.08, 0.25, warpDiff);
+            warped = mix(warped, r1, t * 0.85);
+        }
+    }
+    return warped;
+}
+
+void main() {
+    uvec2 gid = gl_GlobalInvocationID.xy;
+    if (gid.x >= pc.outW || gid.y >= pc.outH) return;
+
+    vec2 invOut = 1.0 / vec2(max(pc.outW, 1u), max(pc.outH, 1u));
+    vec2 uv = (vec2(gid) + 0.5) * invOut;
+    vec2 flowStep = 1.0 / vec2(max(textureSize(texFlow, 0), ivec2(1)));
+
+    bool splitWipe = (pc.flags & 2u) != 0u;
+    if (splitWipe && uv.x < 0.5) {
+        vec3 raw = texture(texCurr, uv).rgb;
+        imageStore(outSynth, ivec2(gid), vec4(raw, 1.0));
+        return;
+    }
+
+    vec3 c = evalInterp(uv, flowStep);
+
+    // Optional lightweight 5-tap RCAS sharpening
+    if ((pc.flags & 1u) != 0u && pc.sharpness > 0.01) {
+        vec3 n = evalInterp(clamp(uv + vec2(0.0, -invOut.y), vec2(0.0), vec2(1.0)), flowStep);
+        vec3 s = evalInterp(clamp(uv + vec2(0.0,  invOut.y), vec2(0.0), vec2(1.0)), flowStep);
+        vec3 e = evalInterp(clamp(uv + vec2( invOut.x, 0.0), vec2(0.0), vec2(1.0)), flowStep);
+        vec3 w = evalInterp(clamp(uv + vec2(-invOut.x, 0.0), vec2(0.0), vec2(1.0)), flowStep);
+        vec3 mn = min(c, min(min(n, s), min(e, w)));
+        vec3 mx = max(c, max(max(n, s), max(e, w)));
+        vec3 amp = clamp(min(mn, 1.0 - mx) / max(mx, vec3(1e-4)), 0.0, 1.0);
+        float weight = -0.18 * pc.sharpness * luma(sqrt(amp));
+        c = clamp((c + (n + s + e + w) * weight) / (1.0 + 4.0 * weight), 0.0, 1.0);
+    }
+
+    if (splitWipe && abs(uv.x - 0.5) < 0.0014) {
+        c = vec3(0.22, 0.74, 0.97);
+    }
+
+    imageStore(outSynth, ivec2(gid), vec4(c, 1.0));
+}
