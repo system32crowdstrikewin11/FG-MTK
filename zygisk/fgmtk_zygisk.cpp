@@ -1,225 +1,1566 @@
+#define VK_USE_PLATFORM_ANDROID_KHR 1
+
+#include <EGL/egl.h>
+#include <EGL/eglext.h>
+#include <GLES3/gl3.h>
+#include <android/hardware_buffer.h>
 #include <android/log.h>
 #include <dlfcn.h>
 #include <elf.h>
+#include <fcntl.h>
 #include <link.h>
+#include <poll.h>
 #include <sys/mman.h>
+#include <sys/socket.h>
+#include <sys/un.h>
+#include <sys/wait.h>
 #include <unistd.h>
+#include <vulkan/vulkan.h>
+#include <vulkan/vulkan_android.h>
 
+#include <algorithm>
+#include <atomic>
+#include <chrono>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <fstream>
+#include <memory>
+#include <mutex>
 #include <sstream>
 #include <string>
+#include <thread>
+#include <unordered_map>
+#include <unordered_set>
+#include <vector>
 
+#include "fgmtk_flags.h"
+#include "fgmtk_ipc.hpp"
 #include "zygisk.hpp"
 
 #define LOGI(...) __android_log_print(ANDROID_LOG_INFO,  "FGMTK_ZYGISK", __VA_ARGS__)
 #define LOGW(...) __android_log_print(ANDROID_LOG_WARN,  "FGMTK_ZYGISK", __VA_ARGS__)
 
+#ifndef EGL_NATIVE_BUFFER_ANDROID
+#define EGL_NATIVE_BUFFER_ANDROID 0x3140
+#endif
+#ifndef EGL_IMAGE_PRESERVED_KHR
+#define EGL_IMAGE_PRESERVED_KHR 0x30D2
+#endif
+#ifndef GL_TEXTURE_EXTERNAL_OES
+#define GL_TEXTURE_EXTERNAL_OES 0x8D65
+#endif
+
 namespace {
 
-constexpr const char* kConfigPath  = "/data/adb/fgmtk/targets.conf";
-constexpr const char* kLayerDir    = "/system/lib64/fgmtk";
-constexpr const char* kLayerName   = "VK_LAYER_FGMTK_fsr3";
-constexpr const char* kLayerSoName = "libVkLayer_FGMTK_fsr3.so";
+constexpr const char* kConfigPath = "/data/adb/fgmtk/targets.conf";
+constexpr const char* kDaemonBin  = "/data/adb/modules/fgmtk_zygisk/bin/fgmtkd";
+constexpr const char* kModelPath  = "/data/adb/modules/fgmtk_zygisk/bin/ifnet_lite_480x270.fgbin";
 
-constexpr uint64_t kAndroidDlextUseNamespace = 0x200ULL;
+static int64_t nowNs() {
+    return std::chrono::duration_cast<std::chrono::nanoseconds>(
+               std::chrono::steady_clock::now().time_since_epoch())
+        .count();
+}
 
-struct BionicDlExtInfo {
-    uint64_t flags;
-    void*    reserved_addr;
-    size_t   reserved_size;
-    int      relro_fd;
-    int      library_fd;
-    int64_t  library_fd_offset;
-    void*    library_namespace;
+// ---------- Runtime Config ----------
+struct FgConfig {
+    bool enabled = true;
+    std::string api = "auto";      // auto | vulkan | opengl | lib*.so
+    std::string backend = "npu";   // npu | gpu
+    int64_t targetInputNs = 16'666'667LL; // 60 -> 120 default
+    bool forcePresentMode = true;
+    VkPresentModeKHR forcedPresentMode = VK_PRESENT_MODE_FIFO_KHR;
+    float sharpness = 0.25f;
+    bool splitWipe = false;
+    float minFps = 22.0f;
+    float maxFps = 105.0f;
 };
 
-static void* const kFakeNs = reinterpret_cast<void*>(static_cast<uintptr_t>(1));
+static FgConfig g_cfg;
+static std::string g_pkg;
+static int g_listenFd = -1;
 
-alignas(16) static uint8_t g_layerPathsBuf[64]{};
-alignas(16) static uint8_t g_debugLayersBuf[64]{};
-
-using StrAssignFn = void* (*)(void*, const char*);
-using IsDbgFn     = bool (*)(void*);
-using GetStrFn    = const void* (*)(void*);
-using GetNsFn     = void* (*)(void*);
-using DlOpenExtFn = void* (*)(const char*, int, const BionicDlExtInfo*);
-
-static StrAssignFn g_strAssign         = nullptr;
-static bool        g_strLayoutProbed   = false;
-static bool        g_strAltLayout      = false;
-static int         g_strLongPtrWordIdx = 2;
-
-static IsDbgFn     orig_isDebuggable    = nullptr;
-static GetStrFn    orig_getLayerPaths   = nullptr;
-static GetStrFn    orig_getDebugLayers  = nullptr;
-static GetNsFn     orig_getAppNamespace = nullptr;
-static DlOpenExtFn orig_android_dlopen  = nullptr;
-
-static bool g_loggedLayerPaths  = false;
-static bool g_loggedDebugLayers = false;
-
-static void probeSystemLibcxxLayout() {
-    if (g_strLayoutProbed) return;
-    g_strLayoutProbed = true;
-    g_strAssign = reinterpret_cast<StrAssignFn>(
-        dlsym(RTLD_DEFAULT, "_ZNSt3__112basic_stringIcNS_11char_traitsIcEENS_9allocatorIcEEE6assignEPKc"));
-    if (!g_strAssign) return;
-
-    alignas(16) uint8_t shortProbe[64]{};
-    g_strAssign(shortProbe, "fgmtk");
-    if (std::memcmp(shortProbe, "fgmtk", 5) == 0) {
-        g_strAltLayout = true;
-    } else {
-        g_strAltLayout = false;
-    }
-
-    alignas(16) uint8_t longProbe[64]{};
-    const char* longLit = "0123456789012345678901234567890123456789";
-    g_strAssign(longProbe, longLit);
-    const auto* words = reinterpret_cast<const uintptr_t*>(longProbe);
-    for (int i = 0; i < 3; ++i) {
-        if (words[i] > 0x10000ULL) {
-            const char* p = reinterpret_cast<const char*>(words[i]);
-            if (p[0] == '0' && p[1] == '1' && p[2] == '2' && p[3] == '3') {
-                g_strLongPtrWordIdx = i;
-                break;
+static void parseConfigString(const std::string& raw, FgConfig& c) {
+    std::istringstream iss(raw);
+    std::string tok;
+    while (iss >> tok) {
+        auto eq = tok.find('=');
+        if (eq == std::string::npos) continue;
+        std::string k = tok.substr(0, eq);
+        std::string v = tok.substr(eq + 1);
+        if (k == "enabled") c.enabled = (v != "0");
+        else if (k == "api") c.api = v;
+        else if (k == "backend") c.backend = v;
+        else if (k == "preset") {
+            if (v == "60to120")      c.targetInputNs = 16'666'667LL;
+            else if (v == "45to90")  c.targetInputNs = 22'222'222LL;
+            else if (v == "40to120") c.targetInputNs = 25'000'000LL;
+            else if (v == "30to60")  c.targetInputNs = 33'333'333LL;
+            else                     c.targetInputNs = 0;
+        } else if (k == "present") {
+            if (v == "fifo") {
+                c.forcePresentMode = true;
+                c.forcedPresentMode = VK_PRESENT_MODE_FIFO_KHR;
+            } else if (v == "mailbox") {
+                c.forcePresentMode = true;
+                c.forcedPresentMode = VK_PRESENT_MODE_MAILBOX_KHR;
+            } else {
+                c.forcePresentMode = false;
             }
+        } else if (k == "sharpen" || k == "sharpness") {
+            c.sharpness = std::clamp(std::strtof(v.c_str(), nullptr), 0.0f, 1.0f);
+        } else if (k == "split") {
+            c.splitWipe = (v == "1");
+        } else if (k == "minfps") {
+            c.minFps = std::clamp(std::strtof(v.c_str(), nullptr), 10.0f, 60.0f);
+        } else if (k == "maxfps") {
+            c.maxFps = std::clamp(std::strtof(v.c_str(), nullptr), 45.0f, 240.0f);
         }
     }
-    LOGI("Probed libc++ std::string layout: alt=%d longPtrWord=%d", g_strAltLayout ? 1 : 0, g_strLongPtrWordIdx);
 }
 
-static std::string readSystemString(const void* strObj) {
-    if (!strObj) return {};
-    probeSystemLibcxxLayout();
-    const auto* b = static_cast<const uint8_t*>(strObj);
-    const auto* words = static_cast<const uintptr_t*>(strObj);
-    bool isLong = g_strAltLayout ? ((b[23] & 0x80u) != 0u) : ((b[0] & 0x01u) != 0u);
-    if (!isLong) {
-        const char* p = reinterpret_cast<const char*>(g_strAltLayout ? b : (b + 1));
-        return std::string(p, strnlen(p, 22));
+static bool allowVulkan() { return g_cfg.api != "opengl"; }
+static bool allowOpenGL() { return g_cfg.api != "vulkan"; }
+
+// ---------- Dynamic libandroid AHardwareBuffer loader ----------
+struct AhbApi {
+    int  (*allocate)(const AHardwareBuffer_Desc*, AHardwareBuffer**) = nullptr;
+    void (*release)(AHardwareBuffer*) = nullptr;
+    int  (*sendHandle)(const AHardwareBuffer*, int) = nullptr;
+    bool loaded = false;
+
+    bool init() {
+        if (loaded) return allocate && release && sendHandle;
+        loaded = true;
+        void* h = dlopen("libandroid.so", RTLD_NOW | RTLD_LOCAL);
+        if (!h) return false;
+        allocate   = reinterpret_cast<decltype(allocate)>(dlsym(h, "AHardwareBuffer_allocate"));
+        release    = reinterpret_cast<decltype(release)>(dlsym(h, "AHardwareBuffer_release"));
+        sendHandle = reinterpret_cast<decltype(sendHandle)>(dlsym(h, "AHardwareBuffer_sendHandleToUnixSocket"));
+        return allocate && release && sendHandle;
     }
-    const char* p = reinterpret_cast<const char*>(words[g_strLongPtrWordIdx]);
-    return p ? std::string(p) : std::string();
-}
+};
+static AhbApi g_ahb;
 
-static void writeSystemString(uint8_t* dstBuf, const std::string& val) {
-    probeSystemLibcxxLayout();
-    if (g_strAssign) {
-        g_strAssign(dstBuf, val.c_str());
-    } else {
-        size_t n = val.size() > 22 ? 22 : val.size();
-        dstBuf[0] = static_cast<uint8_t>(n << 1);
-        std::memcpy(dstBuf + 1, val.data(), n);
-        dstBuf[1 + n] = '\0';
+// ---------- Telemetry Emitter (500ms -> FGMTK_STAT) ----------
+static void recordTelemetry(const char* apiName, bool didSynth, float stepMs, uint32_t w, uint32_t h) {
+    static std::mutex s_mtx;
+    static int64_t s_lastEmitNs = 0;
+    static uint32_t s_base = 0;
+    static uint32_t s_gen = 0;
+    static double s_msSum = 0.0;
+    static uint32_t s_msCnt = 0;
+
+    std::lock_guard<std::mutex> lk(s_mtx);
+    int64_t now = nowNs();
+    if (s_lastEmitNs == 0) s_lastEmitNs = now;
+    s_base++;
+    if (didSynth) {
+        s_gen++;
+        if (stepMs > 0.0f) { s_msSum += stepMs; s_msCnt++; }
+    }
+    int64_t elapsed = now - s_lastEmitNs;
+    if (elapsed >= 500'000'000LL) {
+        double sec = static_cast<double>(elapsed) / 1e9;
+        double baseFps = static_cast<double>(s_base) / sec;
+        double genFps  = static_cast<double>(s_gen) / sec;
+        double outFps  = baseFps + genFps;
+        double targetFps = (g_cfg.targetInputNs > 0)
+            ? (2e9 / static_cast<double>(g_cfg.targetInputNs))
+            : std::min(baseFps * 2.0, 120.0);
+        double avgMs = (s_msCnt > 0) ? (s_msSum / s_msCnt) : 0.0;
+        const char* eng = (g_cfg.backend == "gpu") ? "GPU" : "NPU";
+        __android_log_print(
+            ANDROID_LOG_INFO, "FGMTK_STAT",
+            "api=%s eng=%s ms=%.2f base=%.1f gen=%.1f out=%.1f target=%.0f res=%ux%u active=%d pkg=%s",
+            apiName, eng, avgMs, baseFps, genFps, outFps, targetFps, w, h,
+            s_gen > 0 ? 1 : 0, g_pkg.c_str()
+        );
+        s_base = 0;
+        s_gen = 0;
+        s_msSum = 0.0;
+        s_msCnt = 0;
+        s_lastEmitNs = now;
     }
 }
 
-static bool hook_isDebuggable(void*) {
+// ---------- Zero-Copy AHardwareBuffer IPC Client to root fgmtkd (MDLA 5.0 NPU) ----------
+class FgmtkNpuClient {
+public:
+    bool ensureConnected() {
+        std::lock_guard<std::mutex> lk(mtx_);
+        if (cfd_ >= 0) return true;
+        if (g_listenFd < 0 || failedConnect_) return false;
+
+        pollfd pfd{g_listenFd, POLLIN, 0};
+        int pr = poll(&pfd, 1, 2000);
+        if (pr <= 0) {
+            LOGW("Timed out waiting for fgmtkd daemon connection (pr=%d)", pr);
+            failedConnect_ = true;
+            return false;
+        }
+        cfd_ = accept(g_listenFd, nullptr, nullptr);
+        if (cfd_ < 0) {
+            LOGW("accept() from fgmtkd failed");
+            failedConnect_ = true;
+            return false;
+        }
+        LOGI("Connected to root fgmtkd MDLA 5.0 NPU daemon (cfd=%d)", cfd_);
+        return true;
+    }
+
+    bool initSession(uint32_t w, uint32_t h, AHardwareBuffer* in0, AHardwareBuffer* in1, AHardwareBuffer* out0) {
+        if (!ensureConnected() || !g_ahb.init()) return false;
+        std::lock_guard<std::mutex> lk(mtx_);
+        if (cfd_ < 0) return false;
+
+        FgIpcHdr hdr{FGMTK_IPC_MAGIC, FG_OP_INIT, sizeof(FgInitReq)};
+        FgInitReq req{w, h, w, h};
+        FgInitResp resp{};
+        if (!fgSendAll(cfd_, &hdr, sizeof(hdr)) || !fgSendAll(cfd_, &req, sizeof(req)) ||
+            !fgRecvAll(cfd_, &resp, sizeof(resp)) || resp.status != 0) {
+            LOGW("fgmtkd FG_OP_INIT failed (status=%d)", resp.status);
+            closeConnLocked();
+            return false;
+        }
+        LOGI("fgmtkd MDLA 5.0 NPU session ready %ux%u | compile=%.2f ms | hwFences=%u",
+             w, h, resp.compileMs, resp.hwFences);
+
+        if (!regBufLocked(FG_SLOT_INPUT,  0, w, h, in0) ||
+            !regBufLocked(FG_SLOT_INPUT,  1, w, h, in1) ||
+            !regBufLocked(FG_SLOT_OUTPUT, 0, w, h, out0)) {
+            LOGW("fgmtkd FG_OP_REG_BUF failed");
+            closeConnLocked();
+            return false;
+        }
+        ready_ = true;
+        return true;
+    }
+
+    bool step(uint32_t t0Slot, uint32_t t1Slot, float* outMs) {
+        std::lock_guard<std::mutex> lk(mtx_);
+        if (cfd_ < 0 || !ready_) return false;
+        uint32_t flags = 0u;
+        if (g_cfg.backend != "gpu") flags |= FG_FLAG_USE_NPU_FLOW;
+        if (g_cfg.splitWipe)        flags |= FG_FLAG_SPLIT_WIPE;
+
+        FgIpcHdr hdr{FGMTK_IPC_MAGIC, FG_OP_STEP, sizeof(FgStepReq)};
+        FgStepReq req{t0Slot, t1Slot, 0u, g_cfg.sharpness, flags};
+        FgStepResp resp{};
+        if (!fgSendAll(cfd_, &hdr, sizeof(hdr)) || !fgSendAll(cfd_, &req, sizeof(req)) ||
+            !fgRecvAll(cfd_, &resp, sizeof(resp))) {
+            LOGW("fgmtkd FG_OP_STEP IPC error");
+            closeConnLocked();
+            return false;
+        }
+        if (outMs) *outMs = resp.frameMs;
+        return resp.status == 0;
+    }
+
+    bool isReady() const { return ready_; }
+
+private:
+    bool regBufLocked(uint32_t kind, uint32_t slot, uint32_t w, uint32_t h, AHardwareBuffer* ahb) {
+        FgIpcHdr hdr{FGMTK_IPC_MAGIC, FG_OP_REG_BUF, sizeof(FgRegBufReq)};
+        FgRegBufReq req{kind, slot, w, h};
+        int32_t status = -1;
+        if (!fgSendAll(cfd_, &hdr, sizeof(hdr)) || !fgSendAll(cfd_, &req, sizeof(req))) return false;
+        if (g_ahb.sendHandle(ahb, cfd_) != 0) return false;
+        if (!fgRecvAll(cfd_, &status, sizeof(status))) return false;
+        return status == 0;
+    }
+
+    void closeConnLocked() {
+        if (cfd_ >= 0) { close(cfd_); cfd_ = -1; }
+        ready_ = false;
+    }
+
+    std::mutex mtx_;
+    int cfd_ = -1;
+    bool ready_ = false;
+    bool failedConnect_ = false;
+};
+
+static FgmtkNpuClient g_npu;
+
+// =========================================================================
+// DIRECT VULKAN SWAPCHAIN HOOK (Zero GraphicsEnv / Zero vkCreateInstance mod)
+// =========================================================================
+static std::mutex g_vkMtx;
+static VkInstance g_vkInstance = VK_NULL_HANDLE;
+
+static PFN_vkGetInstanceProcAddr g_real_gipa = nullptr;
+static PFN_vkGetDeviceProcAddr   g_real_gdpa = nullptr;
+static PFN_vkCreateInstance      g_real_createInstance = nullptr;
+static PFN_vkCreateDevice        g_real_createDevice = nullptr;
+static PFN_vkDestroyDevice       g_real_destroyDevice = nullptr;
+static PFN_vkGetDeviceQueue      g_real_getDeviceQueue = nullptr;
+static PFN_vkGetDeviceQueue2     g_real_getDeviceQueue2 = nullptr;
+static PFN_vkCreateSwapchainKHR  g_real_createSwapchain = nullptr;
+static PFN_vkDestroySwapchainKHR g_real_destroySwapchain = nullptr;
+static PFN_vkQueuePresentKHR     g_real_queuePresent = nullptr;
+
+struct VkAhbImage {
+    AHardwareBuffer* ahb = nullptr;
+    VkImage image = VK_NULL_HANDLE;
+    VkDeviceMemory memory = VK_NULL_HANDLE;
+    VkImageLayout layout = VK_IMAGE_LAYOUT_UNDEFINED;
+};
+
+struct VkDevState {
+    VkDevice device = VK_NULL_HANDLE;
+    VkPhysicalDevice physDev = VK_NULL_HANDLE;
+    VkPhysicalDeviceMemoryProperties memProps{};
+    uint32_t defaultQueueFamily = 0;
+    bool canImportAhb = false;
+
+    PFN_vkGetDeviceProcAddr gdpa = nullptr;
+    PFN_vkDestroyDevice destroyDevice = nullptr;
+    PFN_vkGetDeviceQueue getDeviceQueue = nullptr;
+    PFN_vkGetDeviceQueue2 getDeviceQueue2 = nullptr;
+    PFN_vkCreateSwapchainKHR createSwapchain = nullptr;
+    PFN_vkDestroySwapchainKHR destroySwapchain = nullptr;
+    PFN_vkGetSwapchainImagesKHR getSwapchainImages = nullptr;
+    PFN_vkAcquireNextImageKHR acquireNextImage = nullptr;
+    PFN_vkQueuePresentKHR queuePresent = nullptr;
+    PFN_vkQueueSubmit queueSubmit = nullptr;
+    PFN_vkDeviceWaitIdle deviceWaitIdle = nullptr;
+    PFN_vkCreateCommandPool createCommandPool = nullptr;
+    PFN_vkDestroyCommandPool destroyCommandPool = nullptr;
+    PFN_vkAllocateCommandBuffers allocateCommandBuffers = nullptr;
+    PFN_vkResetCommandBuffer resetCommandBuffer = nullptr;
+    PFN_vkBeginCommandBuffer beginCommandBuffer = nullptr;
+    PFN_vkEndCommandBuffer endCommandBuffer = nullptr;
+    PFN_vkCmdPipelineBarrier cmdPipelineBarrier = nullptr;
+    PFN_vkCmdBlitImage cmdBlitImage = nullptr;
+    PFN_vkCreateFence createFence = nullptr;
+    PFN_vkDestroyFence destroyFence = nullptr;
+    PFN_vkWaitForFences waitForFences = nullptr;
+    PFN_vkResetFences resetFences = nullptr;
+    PFN_vkCreateSemaphore createSemaphore = nullptr;
+    PFN_vkDestroySemaphore destroySemaphore = nullptr;
+    PFN_vkCreateImage createImage = nullptr;
+    PFN_vkDestroyImage destroyImage = nullptr;
+    PFN_vkAllocateMemory allocateMemory = nullptr;
+    PFN_vkFreeMemory freeMemory = nullptr;
+    PFN_vkBindImageMemory bindImageMemory = nullptr;
+    PFN_vkGetAndroidHardwareBufferPropertiesANDROID getAhbProps = nullptr;
+
+    std::unordered_map<VkQueue, uint32_t> queueFamilies;
+
+    uint32_t findMemType(uint32_t typeBits, VkMemoryPropertyFlags req) const {
+        for (uint32_t i = 0; i < memProps.memoryTypeCount; ++i) {
+            if ((typeBits & (1u << i)) && ((memProps.memoryTypes[i].propertyFlags & req) == req)) {
+                return i;
+            }
+        }
+        return UINT32_MAX;
+    }
+};
+
+struct VkSwapState {
+    VkDevState* dev = nullptr;
+    VkSwapchainKHR handle = VK_NULL_HANDLE;
+    VkExtent2D extent{0, 0};
+    VkFormat format = VK_FORMAT_R8G8B8A8_UNORM;
+    std::vector<VkImage> images;
+    bool canTransfer = false;
+
+    bool pipeTried = false;
+    bool pipeReady = false;
+    VkCommandPool cmdPool = VK_NULL_HANDLE;
+    VkCommandBuffer cmdCopyIn = VK_NULL_HANDLE;
+    VkCommandBuffer cmdCopyOut = VK_NULL_HANDLE;
+    VkFence fenceIn = VK_NULL_HANDLE;
+    VkFence fenceOut = VK_NULL_HANDLE;
+    VkSemaphore semSynthAcq = VK_NULL_HANDLE;
+    VkSemaphore semSynthDone = VK_NULL_HANDLE;
+
+    VkAhbImage inImg[2]{};
+    VkAhbImage outImg{};
+
+    uint32_t currSlot = 0;
+    bool hasPrev = false;
+    int64_t lastCapNs = 0;
+    int64_t lastFrameNs = 0;
+    int64_t smoothedDtNs = 16'666'667LL;
+};
+
+static std::unordered_map<VkDevice, std::unique_ptr<VkDevState>> g_vkDevs;
+static std::unordered_map<VkQueue, VkDevState*> g_vkQueueToDev;
+static std::unordered_map<VkSwapchainKHR, std::unique_ptr<VkSwapState>> g_vkSwaps;
+
+static void destroyAhbVkImage(VkDevState* d, VkAhbImage& img) {
+    if (img.image && d->destroyImage) d->destroyImage(d->device, img.image, nullptr);
+    if (img.memory && d->freeMemory) d->freeMemory(d->device, img.memory, nullptr);
+    if (img.ahb && g_ahb.release) g_ahb.release(img.ahb);
+    img = {};
+}
+
+static bool createAhbVkImage(VkDevState* d, uint32_t w, uint32_t h, VkImageUsageFlags usage, VkAhbImage& out) {
+    if (!g_ahb.init() || !d->getAhbProps || !d->createImage || !d->allocateMemory || !d->bindImageMemory) {
+        return false;
+    }
+    AHardwareBuffer_Desc desc{};
+    desc.width = w;
+    desc.height = h;
+    desc.layers = 1;
+    desc.format = AHARDWAREBUFFER_FORMAT_R8G8B8A8_UNORM;
+    desc.usage = AHARDWAREBUFFER_USAGE_GPU_SAMPLED_IMAGE | AHARDWAREBUFFER_USAGE_GPU_FRAMEBUFFER;
+    if (g_ahb.allocate(&desc, &out.ahb) != 0 || !out.ahb) return false;
+
+    VkAndroidHardwareBufferPropertiesANDROID ahbProps{};
+    ahbProps.sType = VK_STRUCTURE_TYPE_ANDROID_HARDWARE_BUFFER_PROPERTIES_ANDROID;
+    if (d->getAhbProps(d->device, out.ahb, &ahbProps) != VK_SUCCESS) {
+        destroyAhbVkImage(d, out);
+        return false;
+    }
+
+    VkExternalMemoryImageCreateInfo extImg{};
+    extImg.sType = VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_IMAGE_CREATE_INFO;
+    extImg.handleTypes = VK_EXTERNAL_MEMORY_HANDLE_TYPE_ANDROID_HARDWARE_BUFFER_BIT_ANDROID;
+
+    VkImageCreateInfo ici{};
+    ici.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO;
+    ici.pNext = &extImg;
+    ici.imageType = VK_IMAGE_TYPE_2D;
+    ici.format = VK_FORMAT_R8G8B8A8_UNORM;
+    ici.extent = {w, h, 1};
+    ici.mipLevels = 1;
+    ici.arrayLayers = 1;
+    ici.samples = VK_SAMPLE_COUNT_1_BIT;
+    ici.tiling = VK_IMAGE_TILING_OPTIMAL;
+    ici.usage = usage;
+    ici.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+    ici.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+    if (d->createImage(d->device, &ici, nullptr, &out.image) != VK_SUCCESS) {
+        destroyAhbVkImage(d, out);
+        return false;
+    }
+
+    uint32_t memIdx = d->findMemType(ahbProps.memoryTypeBits, 0);
+    if (memIdx == UINT32_MAX) {
+        destroyAhbVkImage(d, out);
+        return false;
+    }
+
+    VkMemoryDedicatedAllocateInfo ded{};
+    ded.sType = VK_STRUCTURE_TYPE_MEMORY_DEDICATED_ALLOCATE_INFO;
+    ded.image = out.image;
+
+    VkImportAndroidHardwareBufferInfoANDROID imp{};
+    imp.sType = VK_STRUCTURE_TYPE_IMPORT_ANDROID_HARDWARE_BUFFER_INFO_ANDROID;
+    imp.pNext = &ded;
+    imp.buffer = out.ahb;
+
+    VkMemoryAllocateInfo mai{};
+    mai.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO;
+    mai.pNext = &imp;
+    mai.allocationSize = ahbProps.allocationSize;
+    mai.memoryTypeIndex = memIdx;
+    if (d->allocateMemory(d->device, &mai, nullptr, &out.memory) != VK_SUCCESS) {
+        destroyAhbVkImage(d, out);
+        return false;
+    }
+    if (d->bindImageMemory(d->device, out.image, out.memory, 0) != VK_SUCCESS) {
+        destroyAhbVkImage(d, out);
+        return false;
+    }
+    out.layout = VK_IMAGE_LAYOUT_UNDEFINED;
     return true;
 }
 
-static const void* hook_getLayerPaths(void* self) {
-    std::string orig = orig_getLayerPaths ? readSystemString(orig_getLayerPaths(self)) : std::string();
-    std::string merged;
-    if (orig.find(kLayerDir) == std::string::npos) {
-        merged = std::string(kLayerDir) + ":" + orig;
-    } else {
-        merged = orig;
-    }
-    if (!merged.empty() && merged.back() != ':') {
-        merged.push_back(':');
-    }
-    writeSystemString(g_layerPathsBuf, merged);
-    if (!g_loggedLayerPaths) {
-        g_loggedLayerPaths = true;
-        LOGI("hook_getLayerPaths -> %s", merged.c_str());
-    }
-    return g_layerPathsBuf;
+static void destroySwapPipe(VkSwapState* sw) {
+    if (!sw || !sw->dev) return;
+    VkDevState* d = sw->dev;
+    if (d->deviceWaitIdle) d->deviceWaitIdle(d->device);
+    if (sw->semSynthAcq && d->destroySemaphore) d->destroySemaphore(d->device, sw->semSynthAcq, nullptr);
+    if (sw->semSynthDone && d->destroySemaphore) d->destroySemaphore(d->device, sw->semSynthDone, nullptr);
+    if (sw->fenceIn && d->destroyFence) d->destroyFence(d->device, sw->fenceIn, nullptr);
+    if (sw->fenceOut && d->destroyFence) d->destroyFence(d->device, sw->fenceOut, nullptr);
+    if (sw->cmdPool && d->destroyCommandPool) d->destroyCommandPool(d->device, sw->cmdPool, nullptr);
+    destroyAhbVkImage(d, sw->inImg[0]);
+    destroyAhbVkImage(d, sw->inImg[1]);
+    destroyAhbVkImage(d, sw->outImg);
+    sw->cmdPool = VK_NULL_HANDLE;
+    sw->semSynthAcq = VK_NULL_HANDLE;
+    sw->semSynthDone = VK_NULL_HANDLE;
+    sw->fenceIn = VK_NULL_HANDLE;
+    sw->fenceOut = VK_NULL_HANDLE;
+    sw->pipeReady = false;
 }
 
-static const void* hook_getDebugLayers(void* self) {
-    std::string orig = orig_getDebugLayers ? readSystemString(orig_getDebugLayers(self)) : std::string();
-    std::string merged = orig;
-    if (merged.find(kLayerName) == std::string::npos) {
-        if (!merged.empty() && merged.back() != ':') merged.push_back(':');
-        merged += kLayerName;
+static bool initSwapPipe(VkSwapState* sw, uint32_t qFamily) {
+    sw->pipeTried = true;
+    VkDevState* d = sw->dev;
+    if (!d || !d->canImportAhb || !sw->canTransfer || sw->extent.width < 64 || sw->extent.height < 64) {
+        LOGW("Skip VK NPU pipe init: canImportAhb=%d canTransfer=%d ext=%ux%u",
+             d ? (int)d->canImportAhb : 0, (int)sw->canTransfer, sw->extent.width, sw->extent.height);
+        return false;
     }
-    writeSystemString(g_debugLayersBuf, merged);
-    if (!g_loggedDebugLayers) {
-        g_loggedDebugLayers = true;
-        LOGI("hook_getDebugLayers -> %s", merged.c_str());
+    if (!createAhbVkImage(d, sw->extent.width, sw->extent.height,
+                          VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_SAMPLED_BIT, sw->inImg[0]) ||
+        !createAhbVkImage(d, sw->extent.width, sw->extent.height,
+                          VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_SAMPLED_BIT, sw->inImg[1]) ||
+        !createAhbVkImage(d, sw->extent.width, sw->extent.height,
+                          VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT, sw->outImg)) {
+        LOGW("Failed to create AHardwareBuffer-backed VkImages (%ux%u)", sw->extent.width, sw->extent.height);
+        destroySwapPipe(sw);
+        return false;
     }
-    return g_debugLayersBuf;
+
+    VkCommandPoolCreateInfo pci{};
+    pci.sType = VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO;
+    pci.flags = VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT;
+    pci.queueFamilyIndex = qFamily;
+    if (d->createCommandPool(d->device, &pci, nullptr, &sw->cmdPool) != VK_SUCCESS) {
+        destroySwapPipe(sw);
+        return false;
+    }
+    VkCommandBuffer bufs[2]{};
+    VkCommandBufferAllocateInfo cai{};
+    cai.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO;
+    cai.commandPool = sw->cmdPool;
+    cai.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
+    cai.commandBufferCount = 2;
+    if (d->allocateCommandBuffers(d->device, &cai, bufs) != VK_SUCCESS) {
+        destroySwapPipe(sw);
+        return false;
+    }
+    sw->cmdCopyIn = bufs[0];
+    sw->cmdCopyOut = bufs[1];
+
+    VkFenceCreateInfo fci{VK_STRUCTURE_TYPE_FENCE_CREATE_INFO, nullptr, 0};
+    VkSemaphoreCreateInfo sci{VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO, nullptr, 0};
+    if (d->createFence(d->device, &fci, nullptr, &sw->fenceIn) != VK_SUCCESS ||
+        d->createFence(d->device, &fci, nullptr, &sw->fenceOut) != VK_SUCCESS ||
+        d->createSemaphore(d->device, &sci, nullptr, &sw->semSynthAcq) != VK_SUCCESS ||
+        d->createSemaphore(d->device, &sci, nullptr, &sw->semSynthDone) != VK_SUCCESS) {
+        destroySwapPipe(sw);
+        return false;
+    }
+
+    if (!g_npu.initSession(sw->extent.width, sw->extent.height,
+                           sw->inImg[0].ahb, sw->inImg[1].ahb, sw->outImg.ahb)) {
+        destroySwapPipe(sw);
+        return false;
+    }
+
+    sw->pipeReady = true;
+    LOGI("VK MDLA 5.0 NPU swapchain pipeline READY (%ux%u, images=%zu)",
+         sw->extent.width, sw->extent.height, sw->images.size());
+    return true;
 }
 
-static void* hook_getAppNamespace(void* self) {
-    void* ns = orig_getAppNamespace ? orig_getAppNamespace(self) : nullptr;
-    return ns ? ns : kFakeNs;
+static void recordBarrier(VkDevState* d, VkCommandBuffer cmd, VkImage img,
+                          VkImageLayout oldL, VkImageLayout newL,
+                          VkAccessFlags srcA, VkAccessFlags dstA,
+                          VkPipelineStageFlags srcS, VkPipelineStageFlags dstS) {
+    VkImageMemoryBarrier b{};
+    b.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
+    b.oldLayout = oldL;
+    b.newLayout = newL;
+    b.srcAccessMask = srcA;
+    b.dstAccessMask = dstA;
+    b.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+    b.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+    b.image = img;
+    b.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+    d->cmdPipelineBarrier(cmd, srcS, dstS, 0, 0, nullptr, 0, nullptr, 1, &b);
 }
 
-static void* hook_android_dlopen_ext(const char* filename, int flag, const BionicDlExtInfo* ext) {
-    const bool isOurs = (filename && std::strstr(filename, kLayerSoName) != nullptr);
-    const bool isFake = (ext && (ext->flags & kAndroidDlextUseNamespace) && ext->library_namespace == kFakeNs);
-    if (isOurs || isFake) {
-        void* handle = dlopen(filename, flag);
-        LOGI("dlopen bypass for %s -> %p (%s)", filename ? filename : "null", handle, handle ? "ok" : dlerror());
-        return handle;
+static VKAPI_ATTR VkResult VKAPI_CALL hook_vkCreateInstance(
+    const VkInstanceCreateInfo* pCreateInfo, const VkAllocationCallbacks* pAllocator, VkInstance* pInstance) {
+    if (!g_real_createInstance) {
+        void* vk = dlopen("libvulkan.so", RTLD_NOW | RTLD_LOCAL);
+        if (vk) g_real_createInstance = reinterpret_cast<PFN_vkCreateInstance>(dlsym(vk, "vkCreateInstance"));
     }
-    return orig_android_dlopen ? orig_android_dlopen(filename, flag, ext) : dlopen(filename, flag);
+    VkResult res = g_real_createInstance(pCreateInfo, pAllocator, pInstance);
+    if (res == VK_SUCCESS && pInstance && *pInstance) {
+        std::lock_guard<std::mutex> lk(g_vkMtx);
+        g_vkInstance = *pInstance;
+        LOGI("Observed vkCreateInstance -> %p (unmodified, zero fallback)", *pInstance);
+    }
+    return res;
 }
 
-struct GotHookEntry {
-    const char* sym;
-    void*       replacement;
-    void**      origOut;
-    bool        patched;
-};
+static VKAPI_ATTR VkResult VKAPI_CALL hook_vkCreateDevice(
+    VkPhysicalDevice physDev, const VkDeviceCreateInfo* pCreateInfo,
+    const VkAllocationCallbacks* pAllocator, VkDevice* pDevice) {
+    if (!g_real_createDevice && g_real_gipa && g_vkInstance) {
+        g_real_createDevice = reinterpret_cast<PFN_vkCreateDevice>(g_real_gipa(g_vkInstance, "vkCreateDevice"));
+    }
+    if (!g_real_createDevice) return VK_ERROR_INITIALIZATION_FAILED;
 
-struct GotPatchCtx {
-    GotHookEntry* hooks;
-    size_t        count;
-    int           patchedCount;
-};
+    bool addedAhb = false;
+    VkResult res = VK_ERROR_INITIALIZATION_FAILED;
 
-static void scanRelaTable(uintptr_t bias, const Elf64_Rela* rela, size_t relaBytes,
-                          const Elf64_Sym* symtab, const char* strtab,
-                          size_t pageSize, GotPatchCtx* ctx) {
-    if (!rela || !relaBytes || !symtab || !strtab) return;
-    size_t n = relaBytes / sizeof(Elf64_Rela);
-    for (size_t i = 0; i < n; ++i) {
-        uint32_t type = ELF64_R_TYPE(rela[i].r_info);
-        if (type != R_AARCH64_JUMP_SLOT && type != R_AARCH64_GLOB_DAT) continue;
-        uint32_t symIdx = ELF64_R_SYM(rela[i].r_info);
-        const char* name = strtab + symtab[symIdx].st_name;
-        if (!name || !*name) continue;
-        for (size_t j = 0; j < ctx->count; ++j) {
-            auto& h = ctx->hooks[j];
-            if (std::strcmp(name, h.sym) != 0) continue;
-            void** slot = reinterpret_cast<void**>(bias + rela[i].r_offset);
-            uintptr_t page = reinterpret_cast<uintptr_t>(slot) & ~(pageSize - 1);
-            if (mprotect(reinterpret_cast<void*>(page), pageSize, PROT_READ | PROT_WRITE) == 0) {
-                if (h.origOut && !*h.origOut) *h.origOut = *slot;
-                *slot = h.replacement;
-                h.patched = true;
-                ctx->patchedCount++;
-                LOGI("GOT patched %s @ %p (orig=%p)", h.sym, slot, h.origOut ? *h.origOut : nullptr);
-            } else {
-                LOGW("mprotect failed for %s @ %p", h.sym, slot);
+    if (allowVulkan() && g_real_gipa && g_vkInstance && pCreateInfo) {
+        auto fnEnumExt = reinterpret_cast<PFN_vkEnumerateDeviceExtensionProperties>(
+            g_real_gipa(g_vkInstance, "vkEnumerateDeviceExtensionProperties"));
+        bool hasAhb = false, hasForeign = false;
+        if (fnEnumExt) {
+            uint32_t n = 0;
+            if (fnEnumExt(physDev, nullptr, &n, nullptr) == VK_SUCCESS && n > 0) {
+                std::vector<VkExtensionProperties> props(n);
+                if (fnEnumExt(physDev, nullptr, &n, props.data()) == VK_SUCCESS) {
+                    for (const auto& ep : props) {
+                        if (std::strcmp(ep.extensionName, VK_ANDROID_EXTERNAL_MEMORY_ANDROID_HARDWARE_BUFFER_EXTENSION_NAME) == 0)
+                            hasAhb = true;
+                        else if (std::strcmp(ep.extensionName, VK_EXT_QUEUE_FAMILY_FOREIGN_EXTENSION_NAME) == 0)
+                            hasForeign = true;
+                    }
+                }
+            }
+        }
+        if (hasAhb) {
+            std::vector<const char*> exts;
+            exts.reserve(pCreateInfo->enabledExtensionCount + 2);
+            bool alreadyAhb = false, alreadyForeign = false;
+            for (uint32_t i = 0; i < pCreateInfo->enabledExtensionCount; ++i) {
+                const char* e = pCreateInfo->ppEnabledExtensionNames[i];
+                exts.push_back(e);
+                if (std::strcmp(e, VK_ANDROID_EXTERNAL_MEMORY_ANDROID_HARDWARE_BUFFER_EXTENSION_NAME) == 0) alreadyAhb = true;
+                if (std::strcmp(e, VK_EXT_QUEUE_FAMILY_FOREIGN_EXTENSION_NAME) == 0) alreadyForeign = true;
+            }
+            if (!alreadyAhb) exts.push_back(VK_ANDROID_EXTERNAL_MEMORY_ANDROID_HARDWARE_BUFFER_EXTENSION_NAME);
+            if (hasForeign && !alreadyForeign) exts.push_back(VK_EXT_QUEUE_FAMILY_FOREIGN_EXTENSION_NAME);
+
+            VkDeviceCreateInfo modCi = *pCreateInfo;
+            modCi.enabledExtensionCount = static_cast<uint32_t>(exts.size());
+            modCi.ppEnabledExtensionNames = exts.data();
+            res = g_real_createDevice(physDev, &modCi, pAllocator, pDevice);
+            if (res == VK_SUCCESS) addedAhb = true;
+        }
+    }
+
+    if (res != VK_SUCCESS) {
+        res = g_real_createDevice(physDev, pCreateInfo, pAllocator, pDevice);
+        addedAhb = false;
+    }
+    if (res != VK_SUCCESS || !pDevice || !*pDevice) return res;
+
+    auto st = std::make_unique<VkDevState>();
+    st->device = *pDevice;
+    st->physDev = physDev;
+    st->canImportAhb = addedAhb;
+    if (pCreateInfo && pCreateInfo->queueCreateInfoCount > 0 && pCreateInfo->pQueueCreateInfos) {
+        st->defaultQueueFamily = pCreateInfo->pQueueCreateInfos[0].queueFamilyIndex;
+    }
+
+    PFN_vkGetDeviceProcAddr gdpa = g_real_gdpa;
+    if (!gdpa && g_real_gipa && g_vkInstance) {
+        gdpa = reinterpret_cast<PFN_vkGetDeviceProcAddr>(g_real_gipa(g_vkInstance, "vkGetDeviceProcAddr"));
+    }
+    if (!gdpa) {
+        void* vk = dlopen("libvulkan.so", RTLD_NOW | RTLD_LOCAL);
+        if (vk) gdpa = reinterpret_cast<PFN_vkGetDeviceProcAddr>(dlsym(vk, "vkGetDeviceProcAddr"));
+    }
+    st->gdpa = gdpa;
+
+    if (g_real_gipa && g_vkInstance) {
+        auto fnMemProps = reinterpret_cast<PFN_vkGetPhysicalDeviceMemoryProperties>(
+            g_real_gipa(g_vkInstance, "vkGetPhysicalDeviceMemoryProperties"));
+        if (fnMemProps) fnMemProps(physDev, &st->memProps);
+    }
+
+    auto loadD = [&](auto& fn, const char* name) {
+        if (gdpa) fn = reinterpret_cast<std::remove_reference_t<decltype(fn)>>(gdpa(*pDevice, name));
+    };
+    loadD(st->destroyDevice, "vkDestroyDevice");
+    loadD(st->getDeviceQueue, "vkGetDeviceQueue");
+    loadD(st->getDeviceQueue2, "vkGetDeviceQueue2");
+    loadD(st->createSwapchain, "vkCreateSwapchainKHR");
+    loadD(st->destroySwapchain, "vkDestroySwapchainKHR");
+    loadD(st->getSwapchainImages, "vkGetSwapchainImagesKHR");
+    loadD(st->acquireNextImage, "vkAcquireNextImageKHR");
+    loadD(st->queuePresent, "vkQueuePresentKHR");
+    loadD(st->queueSubmit, "vkQueueSubmit");
+    loadD(st->deviceWaitIdle, "vkDeviceWaitIdle");
+    loadD(st->createCommandPool, "vkCreateCommandPool");
+    loadD(st->destroyCommandPool, "vkDestroyCommandPool");
+    loadD(st->allocateCommandBuffers, "vkAllocateCommandBuffers");
+    loadD(st->resetCommandBuffer, "vkResetCommandBuffer");
+    loadD(st->beginCommandBuffer, "vkBeginCommandBuffer");
+    loadD(st->endCommandBuffer, "vkEndCommandBuffer");
+    loadD(st->cmdPipelineBarrier, "vkCmdPipelineBarrier");
+    loadD(st->cmdBlitImage, "vkCmdBlitImage");
+    loadD(st->createFence, "vkCreateFence");
+    loadD(st->destroyFence, "vkDestroyFence");
+    loadD(st->waitForFences, "vkWaitForFences");
+    loadD(st->resetFences, "vkResetFences");
+    loadD(st->createSemaphore, "vkCreateSemaphore");
+    loadD(st->destroySemaphore, "vkDestroySemaphore");
+    loadD(st->createImage, "vkCreateImage");
+    loadD(st->destroyImage, "vkDestroyImage");
+    loadD(st->allocateMemory, "vkAllocateMemory");
+    loadD(st->freeMemory, "vkFreeMemory");
+    loadD(st->bindImageMemory, "vkBindImageMemory");
+    loadD(st->getAhbProps, "vkGetAndroidHardwareBufferPropertiesANDROID");
+    if (!st->getAhbProps) st->canImportAhb = false;
+
+    LOGI("Hooked vkCreateDevice -> %p (canImportAhb=%d)", *pDevice, st->canImportAhb ? 1 : 0);
+    {
+        std::lock_guard<std::mutex> lk(g_vkMtx);
+        g_vkDevs[*pDevice] = std::move(st);
+    }
+    return VK_SUCCESS;
+}
+
+static VKAPI_ATTR void VKAPI_CALL hook_vkDestroyDevice(VkDevice device, const VkAllocationCallbacks* pAllocator) {
+    PFN_vkDestroyDevice realFn = g_real_destroyDevice;
+    {
+        std::lock_guard<std::mutex> lk(g_vkMtx);
+        auto it = g_vkDevs.find(device);
+        if (it != g_vkDevs.end()) {
+            VkDevState* d = it->second.get();
+            if (d->destroyDevice) realFn = d->destroyDevice;
+            for (auto sit = g_vkSwaps.begin(); sit != g_vkSwaps.end();) {
+                if (sit->second->dev == d) {
+                    destroySwapPipe(sit->second.get());
+                    sit = g_vkSwaps.erase(sit);
+                } else {
+                    ++sit;
+                }
+            }
+            for (auto qit = g_vkQueueToDev.begin(); qit != g_vkQueueToDev.end();) {
+                if (qit->second == d) qit = g_vkQueueToDev.erase(qit);
+                else ++qit;
+            }
+            g_vkDevs.erase(it);
+        }
+    }
+    if (realFn) realFn(device, pAllocator);
+}
+
+static VKAPI_ATTR void VKAPI_CALL hook_vkGetDeviceQueue(
+    VkDevice device, uint32_t queueFamilyIndex, uint32_t queueIndex, VkQueue* pQueue) {
+    VkDevState* d = nullptr;
+    PFN_vkGetDeviceQueue realFn = g_real_getDeviceQueue;
+    {
+        std::lock_guard<std::mutex> lk(g_vkMtx);
+        auto it = g_vkDevs.find(device);
+        if (it != g_vkDevs.end()) {
+            d = it->second.get();
+            if (d->getDeviceQueue) realFn = d->getDeviceQueue;
+        }
+    }
+    if (realFn) realFn(device, queueFamilyIndex, queueIndex, pQueue);
+    if (d && pQueue && *pQueue) {
+        std::lock_guard<std::mutex> lk(g_vkMtx);
+        d->queueFamilies[*pQueue] = queueFamilyIndex;
+        g_vkQueueToDev[*pQueue] = d;
+    }
+}
+
+static VKAPI_ATTR void VKAPI_CALL hook_vkGetDeviceQueue2(
+    VkDevice device, const VkDeviceQueueInfo2* pQueueInfo, VkQueue* pQueue) {
+    VkDevState* d = nullptr;
+    PFN_vkGetDeviceQueue2 realFn = g_real_getDeviceQueue2;
+    {
+        std::lock_guard<std::mutex> lk(g_vkMtx);
+        auto it = g_vkDevs.find(device);
+        if (it != g_vkDevs.end()) {
+            d = it->second.get();
+            if (d->getDeviceQueue2) realFn = d->getDeviceQueue2;
+        }
+    }
+    if (realFn) realFn(device, pQueueInfo, pQueue);
+    if (d && pQueueInfo && pQueue && *pQueue) {
+        std::lock_guard<std::mutex> lk(g_vkMtx);
+        d->queueFamilies[*pQueue] = pQueueInfo->queueFamilyIndex;
+        g_vkQueueToDev[*pQueue] = d;
+    }
+}
+
+static VKAPI_ATTR VkResult VKAPI_CALL hook_vkCreateSwapchainKHR(
+    VkDevice device, const VkSwapchainCreateInfoKHR* pCreateInfo,
+    const VkAllocationCallbacks* pAllocator, VkSwapchainKHR* pSwapchain) {
+    VkDevState* d = nullptr;
+    PFN_vkCreateSwapchainKHR realFn = g_real_createSwapchain;
+    {
+        std::lock_guard<std::mutex> lk(g_vkMtx);
+        auto it = g_vkDevs.find(device);
+        if (it != g_vkDevs.end()) {
+            d = it->second.get();
+            if (d->createSwapchain) realFn = d->createSwapchain;
+        }
+    }
+    if (!realFn) return VK_ERROR_INITIALIZATION_FAILED;
+
+    VkSwapchainCreateInfoKHR modCi = *pCreateInfo;
+    bool canXfer = false;
+    if (d && allowVulkan()) {
+        VkSurfaceCapabilitiesKHR caps{};
+        bool haveCaps = false;
+        if (g_real_gipa && g_vkInstance) {
+            auto fnCaps = reinterpret_cast<PFN_vkGetPhysicalDeviceSurfaceCapabilitiesKHR>(
+                g_real_gipa(g_vkInstance, "vkGetPhysicalDeviceSurfaceCapabilitiesKHR"));
+            if (fnCaps && fnCaps(d->physDev, modCi.surface, &caps) == VK_SUCCESS) haveCaps = true;
+        }
+        if (!haveCaps || ((caps.supportedUsageFlags & (VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT)) ==
+                          (VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT))) {
+            modCi.imageUsage |= VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
+            canXfer = true;
+        }
+        uint32_t wantCnt = std::max<uint32_t>(modCi.minImageCount, 4u);
+        if (haveCaps && caps.maxImageCount > 0) wantCnt = std::min(wantCnt, caps.maxImageCount);
+        modCi.minImageCount = wantCnt;
+        if (g_cfg.forcePresentMode) modCi.presentMode = g_cfg.forcedPresentMode;
+    }
+
+    VkResult res = realFn(device, &modCi, pAllocator, pSwapchain);
+    if (res != VK_SUCCESS) {
+        canXfer = (pCreateInfo->imageUsage & (VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT)) ==
+                  (VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT);
+        res = realFn(device, pCreateInfo, pAllocator, pSwapchain);
+    }
+    if (res != VK_SUCCESS || !pSwapchain || !*pSwapchain || !d) return res;
+
+    auto sw = std::make_unique<VkSwapState>();
+    sw->dev = d;
+    sw->handle = *pSwapchain;
+    sw->extent = pCreateInfo->imageExtent;
+    sw->format = pCreateInfo->imageFormat;
+    sw->canTransfer = canXfer;
+
+    if (d->getSwapchainImages) {
+        uint32_t cnt = 0;
+        if (d->getSwapchainImages(device, *pSwapchain, &cnt, nullptr) == VK_SUCCESS && cnt > 0) {
+            sw->images.resize(cnt);
+            d->getSwapchainImages(device, *pSwapchain, &cnt, sw->images.data());
+        }
+    }
+    LOGI("Swapchain hooked: %ux%u fmt=%d imgs=%zu present=%d canXfer=%d",
+         sw->extent.width, sw->extent.height, static_cast<int>(sw->format),
+         sw->images.size(), static_cast<int>(modCi.presentMode), canXfer ? 1 : 0);
+    {
+        std::lock_guard<std::mutex> lk(g_vkMtx);
+        g_vkSwaps[*pSwapchain] = std::move(sw);
+    }
+    return VK_SUCCESS;
+}
+
+static VKAPI_ATTR void VKAPI_CALL hook_vkDestroySwapchainKHR(
+    VkDevice device, VkSwapchainKHR swapchain, const VkAllocationCallbacks* pAllocator) {
+    PFN_vkDestroySwapchainKHR realFn = g_real_destroySwapchain;
+    {
+        std::lock_guard<std::mutex> lk(g_vkMtx);
+        auto dit = g_vkDevs.find(device);
+        if (dit != g_vkDevs.end() && dit->second->destroySwapchain) realFn = dit->second->destroySwapchain;
+        auto sit = g_vkSwaps.find(swapchain);
+        if (sit != g_vkSwaps.end()) {
+            destroySwapPipe(sit->second.get());
+            g_vkSwaps.erase(sit);
+        }
+    }
+    if (realFn) realFn(device, swapchain, pAllocator);
+}
+
+static VKAPI_ATTR VkResult VKAPI_CALL hook_vkQueuePresentKHR(VkQueue queue, const VkPresentInfoKHR* pPresentInfo) {
+    VkDevState* d = nullptr;
+    VkSwapState* sw = nullptr;
+    uint32_t qFam = 0;
+    PFN_vkQueuePresentKHR realFn = g_real_queuePresent;
+
+    {
+        std::lock_guard<std::mutex> lk(g_vkMtx);
+        auto qit = g_vkQueueToDev.find(queue);
+        if (qit != g_vkQueueToDev.end()) d = qit->second;
+        if (pPresentInfo && pPresentInfo->swapchainCount == 1) {
+            auto sit = g_vkSwaps.find(pPresentInfo->pSwapchains[0]);
+            if (sit != g_vkSwaps.end()) {
+                sw = sit->second.get();
+                if (!d) d = sw->dev;
+            }
+        }
+        if (d) {
+            if (d->queuePresent) realFn = d->queuePresent;
+            auto fit = d->queueFamilies.find(queue);
+            qFam = (fit != d->queueFamilies.end()) ? fit->second : d->defaultQueueFamily;
+        }
+    }
+
+    if (!realFn) return VK_ERROR_DEVICE_LOST;
+    if (!g_cfg.enabled || !allowVulkan() || !d || !sw || !pPresentInfo || pPresentInfo->swapchainCount != 1) {
+        return realFn(queue, pPresentInfo);
+    }
+
+    uint32_t realIdx = pPresentInfo->pImageIndices[0];
+    if (realIdx >= sw->images.size()) return realFn(queue, pPresentInfo);
+
+    if (!sw->pipeReady && !sw->pipeTried) {
+        initSwapPipe(sw, qFam);
+    }
+    if (!sw->pipeReady) {
+        recordTelemetry("Vulkan", false, 0.0f, sw->extent.width, sw->extent.height);
+        return realFn(queue, pPresentInfo);
+    }
+
+    // Half-RR input frame limiter (e.g. 60 -> 120 locks input to 16.67 ms)
+    int64_t tNow = nowNs();
+    if (g_cfg.targetInputNs > 0 && sw->lastCapNs > 0) {
+        int64_t rem = (sw->lastCapNs + g_cfg.targetInputNs) - tNow;
+        if (rem > 500'000LL && rem < 60'000'000LL) {
+            std::this_thread::sleep_for(std::chrono::nanoseconds(rem));
+            tNow = nowNs();
+        }
+    }
+    sw->lastCapNs = tNow;
+
+    if (sw->lastFrameNs > 0) {
+        int64_t dt = std::clamp<int64_t>(tNow - sw->lastFrameNs, 6'000'000LL, 50'000'000LL);
+        sw->smoothedDtNs = (sw->smoothedDtNs * 4LL + dt) / 5LL;
+    }
+    sw->lastFrameNs = tNow;
+
+    double estInFps = 1e9 / static_cast<double>(std::max<int64_t>(sw->smoothedDtNs, 1'000'000LL));
+    bool withinThresh = (g_cfg.targetInputNs > 0) || (estInFps >= g_cfg.minFps && estInFps <= g_cfg.maxFps);
+
+    // 1) Blit real swapchain image -> AHardwareBuffer inImg[currSlot]
+    uint32_t cSlot = sw->currSlot;
+    uint32_t pSlot = cSlot ^ 1u;
+    VkAhbImage& dstIn = sw->inImg[cSlot];
+
+    d->resetFences(d->device, 1, &sw->fenceIn);
+    d->resetCommandBuffer(sw->cmdCopyIn, 0);
+    VkCommandBufferBeginInfo bi{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO, nullptr, VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT, nullptr};
+    d->beginCommandBuffer(sw->cmdCopyIn, &bi);
+
+    recordBarrier(d, sw->cmdCopyIn, sw->images[realIdx],
+                  VK_IMAGE_LAYOUT_PRESENT_SRC_KHR, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                  VK_ACCESS_MEMORY_READ_BIT, VK_ACCESS_TRANSFER_READ_BIT,
+                  VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT);
+    recordBarrier(d, sw->cmdCopyIn, dstIn.image,
+                  VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                  0, VK_ACCESS_TRANSFER_WRITE_BIT,
+                  VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT);
+
+    VkImageBlit blit{};
+    blit.srcSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+    blit.srcOffsets[1] = {static_cast<int32_t>(sw->extent.width), static_cast<int32_t>(sw->extent.height), 1};
+    blit.dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+    blit.dstOffsets[1] = {static_cast<int32_t>(sw->extent.width), static_cast<int32_t>(sw->extent.height), 1};
+    d->cmdBlitImage(sw->cmdCopyIn, sw->images[realIdx], VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                    dstIn.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &blit, VK_FILTER_NEAREST);
+
+    recordBarrier(d, sw->cmdCopyIn, sw->images[realIdx],
+                  VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_IMAGE_LAYOUT_PRESENT_SRC_KHR,
+                  VK_ACCESS_TRANSFER_READ_BIT, VK_ACCESS_MEMORY_READ_BIT,
+                  VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT);
+    recordBarrier(d, sw->cmdCopyIn, dstIn.image,
+                  VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+                  VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_MEMORY_READ_BIT,
+                  VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT);
+    dstIn.layout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+    d->endCommandBuffer(sw->cmdCopyIn);
+
+    std::vector<VkPipelineStageFlags> waitStages(pPresentInfo->waitSemaphoreCount, VK_PIPELINE_STAGE_TRANSFER_BIT);
+    VkSubmitInfo subIn{VK_STRUCTURE_TYPE_SUBMIT_INFO};
+    subIn.waitSemaphoreCount = pPresentInfo->waitSemaphoreCount;
+    subIn.pWaitSemaphores = pPresentInfo->pWaitSemaphores;
+    subIn.pWaitDstStageMask = waitStages.empty() ? nullptr : waitStages.data();
+    subIn.commandBufferCount = 1;
+    subIn.pCommandBuffers = &sw->cmdCopyIn;
+
+    if (d->queueSubmit(queue, 1, &subIn, sw->fenceIn) != VK_SUCCESS) {
+        recordTelemetry("Vulkan", false, 0.0f, sw->extent.width, sw->extent.height);
+        return realFn(queue, pPresentInfo);
+    }
+    d->waitForFences(d->device, 1, &sw->fenceIn, VK_TRUE, 100'000'000ULL);
+
+    // 2) Run MDLA 5.0 NPU zero-copy synthesis & present T0.5 BEFORE real frame N
+    bool didSynth = false;
+    float stepMs = 0.0f;
+    if (sw->hasPrev && withinThresh && g_npu.isReady() && d->acquireNextImage) {
+        uint32_t synthIdx = UINT32_MAX;
+        VkResult acq = d->acquireNextImage(d->device, sw->handle, 2'000'000ULL, sw->semSynthAcq, VK_NULL_HANDLE, &synthIdx);
+        if ((acq == VK_SUCCESS || acq == VK_SUBOPTIMAL_KHR) && synthIdx < sw->images.size() && synthIdx != realIdx) {
+            int64_t tStepStart = nowNs();
+            if (g_npu.step(pSlot, cSlot, &stepMs)) {
+                d->resetFences(d->device, 1, &sw->fenceOut);
+                d->resetCommandBuffer(sw->cmdCopyOut, 0);
+                d->beginCommandBuffer(sw->cmdCopyOut, &bi);
+
+                recordBarrier(d, sw->cmdCopyOut, sw->outImg.image,
+                              VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                              VK_ACCESS_MEMORY_WRITE_BIT, VK_ACCESS_TRANSFER_READ_BIT,
+                              VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT);
+                recordBarrier(d, sw->cmdCopyOut, sw->images[synthIdx],
+                              VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                              0, VK_ACCESS_TRANSFER_WRITE_BIT,
+                              VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT);
+
+                d->cmdBlitImage(sw->cmdCopyOut, sw->outImg.image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                                sw->images[synthIdx], VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &blit, VK_FILTER_NEAREST);
+
+                recordBarrier(d, sw->cmdCopyOut, sw->images[synthIdx],
+                              VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_PRESENT_SRC_KHR,
+                              VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_MEMORY_READ_BIT,
+                              VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT);
+                recordBarrier(d, sw->cmdCopyOut, sw->outImg.image,
+                              VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_IMAGE_LAYOUT_GENERAL,
+                              VK_ACCESS_TRANSFER_READ_BIT, VK_ACCESS_MEMORY_WRITE_BIT,
+                              VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT);
+                d->endCommandBuffer(sw->cmdCopyOut);
+
+                VkPipelineStageFlags acqStage = VK_PIPELINE_STAGE_TRANSFER_BIT;
+                VkSubmitInfo subOut{VK_STRUCTURE_TYPE_SUBMIT_INFO};
+                subOut.waitSemaphoreCount = 1;
+                subOut.pWaitSemaphores = &sw->semSynthAcq;
+                subOut.pWaitDstStageMask = &acqStage;
+                subOut.commandBufferCount = 1;
+                subOut.pCommandBuffers = &sw->cmdCopyOut;
+                subOut.signalSemaphoreCount = 1;
+                subOut.pSignalSemaphores = &sw->semSynthDone;
+
+                if (d->queueSubmit(queue, 1, &subOut, sw->fenceOut) == VK_SUCCESS) {
+                    VkPresentInfoKHR synthPi{VK_STRUCTURE_TYPE_PRESENT_INFO_KHR};
+                    synthPi.waitSemaphoreCount = 1;
+                    synthPi.pWaitSemaphores = &sw->semSynthDone;
+                    synthPi.swapchainCount = 1;
+                    synthPi.pSwapchains = &sw->handle;
+                    synthPi.pImageIndices = &synthIdx;
+                    VkResult spRes = realFn(queue, &synthPi);
+                    d->waitForFences(d->device, 1, &sw->fenceOut, VK_TRUE, 50'000'000ULL);
+                    if (spRes == VK_SUCCESS || spRes == VK_SUBOPTIMAL_KHR) {
+                        didSynth = true;
+                        int64_t halfDt = sw->smoothedDtNs / 2LL;
+                        int64_t spent = nowNs() - tStepStart;
+                        if (halfDt > spent + 500'000LL) {
+                            int64_t nap = std::min<int64_t>(halfDt - spent, 12'000'000LL);
+                            std::this_thread::sleep_for(std::chrono::nanoseconds(nap));
+                        }
+                    }
+                }
             }
         }
     }
+
+    // 3) Present real frame N (wait semaphores were already consumed & fenced in step 1)
+    VkPresentInfoKHR realPi = *pPresentInfo;
+    realPi.waitSemaphoreCount = 0;
+    realPi.pWaitSemaphores = nullptr;
+    VkResult res = realFn(queue, &realPi);
+
+    sw->currSlot = pSlot;
+    sw->hasPrev = true;
+    recordTelemetry("Vulkan", didSynth, stepMs, sw->extent.width, sw->extent.height);
+    return res;
 }
 
-static int patchLibVulkanCb(struct dl_phdr_info* info, size_t, void* data) {
-    if (!info || !info->dlpi_name || !std::strstr(info->dlpi_name, "/libvulkan.so")) return 0;
-    auto* ctx = static_cast<GotPatchCtx*>(data);
-    uintptr_t bias = static_cast<uintptr_t>(info->dlpi_addr);
+static VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL hook_vkGetDeviceProcAddr(VkDevice device, const char* pName) {
+    if (!pName) return nullptr;
+    PFN_vkGetDeviceProcAddr realGdpa = g_real_gdpa;
+    {
+        std::lock_guard<std::mutex> lk(g_vkMtx);
+        auto it = g_vkDevs.find(device);
+        if (it != g_vkDevs.end() && it->second->gdpa) realGdpa = it->second->gdpa;
+    }
+    if (!realGdpa) {
+        void* vk = dlopen("libvulkan.so", RTLD_NOW | RTLD_LOCAL);
+        if (vk) realGdpa = reinterpret_cast<PFN_vkGetDeviceProcAddr>(dlsym(vk, "vkGetDeviceProcAddr"));
+    }
+    PFN_vkVoidFunction fn = realGdpa ? realGdpa(device, pName) : nullptr;
+    if (!fn) return nullptr;
 
+    if (std::strcmp(pName, "vkGetDeviceProcAddr") == 0)   return reinterpret_cast<PFN_vkVoidFunction>(hook_vkGetDeviceProcAddr);
+    if (std::strcmp(pName, "vkDestroyDevice") == 0)       { g_real_destroyDevice = reinterpret_cast<PFN_vkDestroyDevice>(fn); return reinterpret_cast<PFN_vkVoidFunction>(hook_vkDestroyDevice); }
+    if (std::strcmp(pName, "vkGetDeviceQueue") == 0)      { g_real_getDeviceQueue = reinterpret_cast<PFN_vkGetDeviceQueue>(fn); return reinterpret_cast<PFN_vkVoidFunction>(hook_vkGetDeviceQueue); }
+    if (std::strcmp(pName, "vkGetDeviceQueue2") == 0)     { g_real_getDeviceQueue2 = reinterpret_cast<PFN_vkGetDeviceQueue2>(fn); return reinterpret_cast<PFN_vkVoidFunction>(hook_vkGetDeviceQueue2); }
+    if (std::strcmp(pName, "vkCreateSwapchainKHR") == 0)  { g_real_createSwapchain = reinterpret_cast<PFN_vkCreateSwapchainKHR>(fn); return reinterpret_cast<PFN_vkVoidFunction>(hook_vkCreateSwapchainKHR); }
+    if (std::strcmp(pName, "vkDestroySwapchainKHR") == 0) { g_real_destroySwapchain = reinterpret_cast<PFN_vkDestroySwapchainKHR>(fn); return reinterpret_cast<PFN_vkVoidFunction>(hook_vkDestroySwapchainKHR); }
+    if (std::strcmp(pName, "vkQueuePresentKHR") == 0)     { g_real_queuePresent = reinterpret_cast<PFN_vkQueuePresentKHR>(fn); return reinterpret_cast<PFN_vkVoidFunction>(hook_vkQueuePresentKHR); }
+    return fn;
+}
+
+static VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL hook_vkGetInstanceProcAddr(VkInstance instance, const char* pName) {
+    if (!pName) return nullptr;
+    if (instance != VK_NULL_HANDLE) {
+        std::lock_guard<std::mutex> lk(g_vkMtx);
+        if (!g_vkInstance) g_vkInstance = instance;
+    }
+    if (!g_real_gipa) {
+        void* vk = dlopen("libvulkan.so", RTLD_NOW | RTLD_LOCAL);
+        if (vk) g_real_gipa = reinterpret_cast<PFN_vkGetInstanceProcAddr>(dlsym(vk, "vkGetInstanceProcAddr"));
+    }
+    PFN_vkVoidFunction fn = g_real_gipa ? g_real_gipa(instance, pName) : nullptr;
+    if (!fn) return nullptr;
+
+    if (std::strcmp(pName, "vkGetInstanceProcAddr") == 0) return reinterpret_cast<PFN_vkVoidFunction>(hook_vkGetInstanceProcAddr);
+    if (std::strcmp(pName, "vkCreateInstance") == 0)      { g_real_createInstance = reinterpret_cast<PFN_vkCreateInstance>(fn); return reinterpret_cast<PFN_vkVoidFunction>(hook_vkCreateInstance); }
+    if (std::strcmp(pName, "vkCreateDevice") == 0)        { g_real_createDevice = reinterpret_cast<PFN_vkCreateDevice>(fn); return reinterpret_cast<PFN_vkVoidFunction>(hook_vkCreateDevice); }
+    if (std::strcmp(pName, "vkGetDeviceProcAddr") == 0)   { g_real_gdpa = reinterpret_cast<PFN_vkGetDeviceProcAddr>(fn); return reinterpret_cast<PFN_vkVoidFunction>(hook_vkGetDeviceProcAddr); }
+    if (std::strcmp(pName, "vkDestroyDevice") == 0)       { g_real_destroyDevice = reinterpret_cast<PFN_vkDestroyDevice>(fn); return reinterpret_cast<PFN_vkVoidFunction>(hook_vkDestroyDevice); }
+    if (std::strcmp(pName, "vkGetDeviceQueue") == 0)      { g_real_getDeviceQueue = reinterpret_cast<PFN_vkGetDeviceQueue>(fn); return reinterpret_cast<PFN_vkVoidFunction>(hook_vkGetDeviceQueue); }
+    if (std::strcmp(pName, "vkGetDeviceQueue2") == 0)     { g_real_getDeviceQueue2 = reinterpret_cast<PFN_vkGetDeviceQueue2>(fn); return reinterpret_cast<PFN_vkVoidFunction>(hook_vkGetDeviceQueue2); }
+    if (std::strcmp(pName, "vkCreateSwapchainKHR") == 0)  { g_real_createSwapchain = reinterpret_cast<PFN_vkCreateSwapchainKHR>(fn); return reinterpret_cast<PFN_vkVoidFunction>(hook_vkCreateSwapchainKHR); }
+    if (std::strcmp(pName, "vkDestroySwapchainKHR") == 0) { g_real_destroySwapchain = reinterpret_cast<PFN_vkDestroySwapchainKHR>(fn); return reinterpret_cast<PFN_vkVoidFunction>(hook_vkDestroySwapchainKHR); }
+    if (std::strcmp(pName, "vkQueuePresentKHR") == 0)     { g_real_queuePresent = reinterpret_cast<PFN_vkQueuePresentKHR>(fn); return reinterpret_cast<PFN_vkVoidFunction>(hook_vkQueuePresentKHR); }
+    return fn;
+}
+
+// =========================================================================
+// DIRECT OPENGL ES (eglSwapBuffers) HOOK -> MDLA 5.0 NPU
+// =========================================================================
+using PfnEglSwapBuffers = EGLBoolean (*)(EGLDisplay, EGLSurface);
+using PfnEglGetProcAddress = void* (*)(const char*);
+using PfnEglQuerySurface = EGLBoolean (*)(EGLDisplay, EGLSurface, EGLint, EGLint*);
+using PfnEglGetCurrentContext = EGLContext (*)();
+using PfnEglGetNativeClientBuf = EGLClientBuffer (*)(const AHardwareBuffer*);
+using PfnEglCreateImageKHR = EGLImageKHR (*)(EGLDisplay, EGLContext, EGLenum, EGLClientBuffer, const EGLint*);
+using PfnEglDestroyImageKHR = EGLBoolean (*)(EGLDisplay, EGLImageKHR);
+using PfnGlEglImageTargetTex2D = void (*)(GLenum, void*);
+
+static PfnEglSwapBuffers g_real_eglSwapBuffers = nullptr;
+static PfnEglGetProcAddress g_real_eglGetProcAddress = nullptr;
+
+struct GlApi {
+    PfnEglQuerySurface eglQuerySurface = nullptr;
+    PfnEglGetCurrentContext eglGetCurrentContext = nullptr;
+    PfnEglGetNativeClientBuf eglGetNativeClientBuf = nullptr;
+    PfnEglCreateImageKHR eglCreateImageKHR = nullptr;
+    PfnEglDestroyImageKHR eglDestroyImageKHR = nullptr;
+    PfnGlEglImageTargetTex2D glEglImageTargetTex2D = nullptr;
+
+    void (*glGenTextures)(GLsizei, GLuint*) = nullptr;
+    void (*glDeleteTextures)(GLsizei, const GLuint*) = nullptr;
+    void (*glBindTexture)(GLenum, GLuint) = nullptr;
+    void (*glTexParameteri)(GLenum, GLenum, GLint) = nullptr;
+    void (*glActiveTexture)(GLenum) = nullptr;
+    void (*glGenFramebuffers)(GLsizei, GLuint*) = nullptr;
+    void (*glDeleteFramebuffers)(GLsizei, const GLuint*) = nullptr;
+    void (*glBindFramebuffer)(GLenum, GLuint) = nullptr;
+    void (*glFramebufferTexture2D)(GLenum, GLenum, GLenum, GLuint, GLint) = nullptr;
+    void (*glBlitFramebuffer)(GLint, GLint, GLint, GLint, GLint, GLint, GLint, GLint, GLbitfield, GLenum) = nullptr;
+    void (*glFinish)() = nullptr;
+    void (*glViewport)(GLint, GLint, GLsizei, GLsizei) = nullptr;
+    void (*glDisable)(GLenum) = nullptr;
+    void (*glEnable)(GLenum) = nullptr;
+    GLboolean (*glIsEnabled)(GLenum) = nullptr;
+    void (*glGetIntegerv)(GLenum, GLint*) = nullptr;
+    GLuint (*glCreateShader)(GLenum) = nullptr;
+    void (*glShaderSource)(GLuint, GLsizei, const GLchar* const*, const GLint*) = nullptr;
+    void (*glCompileShader)(GLuint) = nullptr;
+    void (*glDeleteShader)(GLuint) = nullptr;
+    GLuint (*glCreateProgram)() = nullptr;
+    void (*glAttachShader)(GLuint, GLuint) = nullptr;
+    void (*glLinkProgram)(GLuint) = nullptr;
+    void (*glUseProgram)(GLuint) = nullptr;
+    void (*glDeleteProgram)(GLuint) = nullptr;
+    GLint (*glGetUniformLocation)(GLuint, const GLchar*) = nullptr;
+    void (*glUniform1i)(GLint, GLint) = nullptr;
+    void (*glGenVertexArrays)(GLsizei, GLuint*) = nullptr;
+    void (*glDeleteVertexArrays)(GLsizei, const GLuint*) = nullptr;
+    void (*glBindVertexArray)(GLuint) = nullptr;
+    void (*glDrawArrays)(GLenum, GLint, GLsizei) = nullptr;
+    bool loaded = false;
+
+    bool init() {
+        if (loaded) return glBlitFramebuffer && eglCreateImageKHR && glEglImageTargetTex2D && glDrawArrays;
+        loaded = true;
+        void* egl = dlopen("libEGL.so", RTLD_NOW | RTLD_LOCAL);
+        void* gl3 = dlopen("libGLESv3.so", RTLD_NOW | RTLD_LOCAL);
+        if (!egl || !gl3) return false;
+
+        if (!g_real_eglSwapBuffers) g_real_eglSwapBuffers = reinterpret_cast<PfnEglSwapBuffers>(dlsym(egl, "eglSwapBuffers"));
+        if (!g_real_eglGetProcAddress) g_real_eglGetProcAddress = reinterpret_cast<PfnEglGetProcAddress>(dlsym(egl, "eglGetProcAddress"));
+        eglQuerySurface = reinterpret_cast<PfnEglQuerySurface>(dlsym(egl, "eglQuerySurface"));
+        eglGetCurrentContext = reinterpret_cast<PfnEglGetCurrentContext>(dlsym(egl, "eglGetCurrentContext"));
+
+        auto getExt = [&](auto& fn, const char* name) {
+            void* p = g_real_eglGetProcAddress ? g_real_eglGetProcAddress(name) : nullptr;
+            if (!p) p = dlsym(egl, name);
+            if (!p) p = dlsym(gl3, name);
+            fn = reinterpret_cast<std::remove_reference_t<decltype(fn)>>(p);
+        };
+        getExt(eglGetNativeClientBuf, "eglGetNativeClientBufferANDROID");
+        getExt(eglCreateImageKHR, "eglCreateImageKHR");
+        getExt(eglDestroyImageKHR, "eglDestroyImageKHR");
+        getExt(glEglImageTargetTex2D, "glEGLImageTargetTexture2DOES");
+
+        auto getGl = [&](auto& fn, const char* name) {
+            fn = reinterpret_cast<std::remove_reference_t<decltype(fn)>>(dlsym(gl3, name));
+        };
+        getGl(glGenTextures, "glGenTextures");
+        getGl(glDeleteTextures, "glDeleteTextures");
+        getGl(glBindTexture, "glBindTexture");
+        getGl(glTexParameteri, "glTexParameteri");
+        getGl(glActiveTexture, "glActiveTexture");
+        getGl(glGenFramebuffers, "glGenFramebuffers");
+        getGl(glDeleteFramebuffers, "glDeleteFramebuffers");
+        getGl(glBindFramebuffer, "glBindFramebuffer");
+        getGl(glFramebufferTexture2D, "glFramebufferTexture2D");
+        getGl(glBlitFramebuffer, "glBlitFramebuffer");
+        getGl(glFinish, "glFinish");
+        getGl(glViewport, "glViewport");
+        getGl(glDisable, "glDisable");
+        getGl(glEnable, "glEnable");
+        getGl(glIsEnabled, "glIsEnabled");
+        getGl(glGetIntegerv, "glGetIntegerv");
+        getGl(glCreateShader, "glCreateShader");
+        getGl(glShaderSource, "glShaderSource");
+        getGl(glCompileShader, "glCompileShader");
+        getGl(glDeleteShader, "glDeleteShader");
+        getGl(glCreateProgram, "glCreateProgram");
+        getGl(glAttachShader, "glAttachShader");
+        getGl(glLinkProgram, "glLinkProgram");
+        getGl(glUseProgram, "glUseProgram");
+        getGl(glDeleteProgram, "glDeleteProgram");
+        getGl(glGetUniformLocation, "glGetUniformLocation");
+        getGl(glUniform1i, "glUniform1i");
+        getGl(glGenVertexArrays, "glGenVertexArrays");
+        getGl(glDeleteVertexArrays, "glDeleteVertexArrays");
+        getGl(glBindVertexArray, "glBindVertexArray");
+        getGl(glDrawArrays, "glDrawArrays");
+
+        return glBlitFramebuffer && eglCreateImageKHR && glEglImageTargetTex2D && glDrawArrays;
+    }
+};
+
+static GlApi g_gl;
+
+struct GlPipeState {
+    EGLDisplay dpy = EGL_NO_DISPLAY;
+    EGLContext ctx = EGL_NO_CONTEXT;
+    uint32_t w = 0, h = 0;
+    bool ready = false;
+    bool failed = false;
+
+    AHardwareBuffer* inAhb[2]{};
+    AHardwareBuffer* outAhb = nullptr;
+    EGLImageKHR inImg[2]{};
+    EGLImageKHR outImg = EGL_NO_IMAGE_KHR;
+    GLuint inTex[2]{};
+    GLuint outTex = 0;
+    GLuint inFbo[2]{};
+    GLuint prog = 0;
+    GLuint vao = 0;
+    GLint uTexLoc = -1;
+
+    uint32_t currSlot = 0;
+    bool hasPrev = false;
+    int64_t lastCapNs = 0;
+    int64_t lastFrameNs = 0;
+    int64_t smoothedDtNs = 16'666'667LL;
+
+    void reset() {
+        if (g_gl.glDeleteFramebuffers && (inFbo[0] || inFbo[1])) g_gl.glDeleteFramebuffers(2, inFbo);
+        if (g_gl.glDeleteTextures && (inTex[0] || inTex[1])) g_gl.glDeleteTextures(2, inTex);
+        if (g_gl.glDeleteTextures && outTex) g_gl.glDeleteTextures(1, &outTex);
+        if (g_gl.glDeleteVertexArrays && vao) g_gl.glDeleteVertexArrays(1, &vao);
+        if (g_gl.glDeleteProgram && prog) g_gl.glDeleteProgram(prog);
+        if (g_gl.eglDestroyImageKHR && dpy != EGL_NO_DISPLAY) {
+            if (inImg[0]) g_gl.eglDestroyImageKHR(dpy, inImg[0]);
+            if (inImg[1]) g_gl.eglDestroyImageKHR(dpy, inImg[1]);
+            if (outImg)   g_gl.eglDestroyImageKHR(dpy, outImg);
+        }
+        if (g_ahb.release) {
+            if (inAhb[0]) g_ahb.release(inAhb[0]);
+            if (inAhb[1]) g_ahb.release(inAhb[1]);
+            if (outAhb)   g_ahb.release(outAhb);
+        }
+        *this = GlPipeState{};
+    }
+
+    bool init(EGLDisplay display, EGLContext context, uint32_t width, uint32_t height) {
+        reset();
+        dpy = display;
+        ctx = context;
+        w = width;
+        h = height;
+        if (!g_gl.init() || !g_ahb.init()) { failed = true; return false; }
+
+        auto makeTex = [&](AHardwareBuffer*& ahb, EGLImageKHR& eimg, GLuint& tex) -> bool {
+            AHardwareBuffer_Desc d{w, h, 1, AHARDWAREBUFFER_FORMAT_R8G8B8A8_UNORM,
+                                   AHARDWAREBUFFER_USAGE_GPU_SAMPLED_IMAGE | AHARDWAREBUFFER_USAGE_GPU_FRAMEBUFFER, 0, 0, 0};
+            if (g_ahb.allocate(&d, &ahb) != 0 || !ahb) return false;
+            EGLClientBuffer cb = g_gl.eglGetNativeClientBuf(ahb);
+            if (!cb) return false;
+            const EGLint attrs[] = {EGL_IMAGE_PRESERVED_KHR, EGL_TRUE, EGL_NONE};
+            eimg = g_gl.eglCreateImageKHR(dpy, EGL_NO_CONTEXT, EGL_NATIVE_BUFFER_ANDROID, cb, attrs);
+            if (!eimg) return false;
+            g_gl.glGenTextures(1, &tex);
+            g_gl.glBindTexture(GL_TEXTURE_2D, tex);
+            g_gl.glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+            g_gl.glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+            g_gl.glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+            g_gl.glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+            g_gl.glEglImageTargetTex2D(GL_TEXTURE_2D, eimg);
+            return true;
+        };
+
+        if (!makeTex(inAhb[0], inImg[0], inTex[0]) ||
+            !makeTex(inAhb[1], inImg[1], inTex[1]) ||
+            !makeTex(outAhb,   outImg,   outTex)) {
+            reset();
+            failed = true;
+            return false;
+        }
+
+        g_gl.glGenFramebuffers(2, inFbo);
+        for (int i = 0; i < 2; ++i) {
+            g_gl.glBindFramebuffer(GL_FRAMEBUFFER, inFbo[i]);
+            g_gl.glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, inTex[i], 0);
+        }
+        g_gl.glBindFramebuffer(GL_FRAMEBUFFER, 0);
+
+        static const char* kVs =
+            "#version 300 es\n"
+            "out vec2 vUv;\n"
+            "void main(){\n"
+            "  vec2 p = vec2((gl_VertexID == 1) ? 3.0 : -1.0, (gl_VertexID == 2) ? 3.0 : -1.0);\n"
+            "  gl_Position = vec4(p, 0.0, 1.0);\n"
+            "  vUv = vec2(p.x * 0.5 + 0.5, 0.5 - p.y * 0.5);\n"
+            "}\n";
+        static const char* kFs =
+            "#version 300 es\n"
+            "precision mediump float;\n"
+            "in vec2 vUv;\n"
+            "uniform sampler2D uTex;\n"
+            "out vec4 oCol;\n"
+            "void main(){ oCol = texture(uTex, vUv); }\n";
+
+        GLuint vs = g_gl.glCreateShader(GL_VERTEX_SHADER);
+        g_gl.glShaderSource(vs, 1, &kVs, nullptr);
+        g_gl.glCompileShader(vs);
+        GLuint fs = g_gl.glCreateShader(GL_FRAGMENT_SHADER);
+        g_gl.glShaderSource(fs, 1, &kFs, nullptr);
+        g_gl.glCompileShader(fs);
+        prog = g_gl.glCreateProgram();
+        g_gl.glAttachShader(prog, vs);
+        g_gl.glAttachShader(prog, fs);
+        g_gl.glLinkProgram(prog);
+        g_gl.glDeleteShader(vs);
+        g_gl.glDeleteShader(fs);
+        uTexLoc = g_gl.glGetUniformLocation(prog, "uTex");
+        g_gl.glGenVertexArrays(1, &vao);
+
+        if (!g_npu.initSession(w, h, inAhb[0], inAhb[1], outAhb)) {
+            reset();
+            failed = true;
+            return false;
+        }
+        ready = true;
+        LOGI("OpenGL ES MDLA 5.0 NPU pipeline READY (%ux%u)", w, h);
+        return true;
+    }
+};
+
+static std::mutex g_glMtx;
+static GlPipeState g_glPipe;
+
+static EGLBoolean hook_eglSwapBuffers(EGLDisplay dpy, EGLSurface surface) {
+    if (!g_real_eglSwapBuffers) {
+        void* egl = dlopen("libEGL.so", RTLD_NOW | RTLD_LOCAL);
+        if (egl) g_real_eglSwapBuffers = reinterpret_cast<PfnEglSwapBuffers>(dlsym(egl, "eglSwapBuffers"));
+    }
+    if (!g_real_eglSwapBuffers) return EGL_FALSE;
+    if (!g_cfg.enabled || !allowOpenGL() || !g_gl.init()) {
+        return g_real_eglSwapBuffers(dpy, surface);
+    }
+
+    EGLint w = 0, h = 0;
+    g_gl.eglQuerySurface(dpy, surface, EGL_WIDTH, &w);
+    g_gl.eglQuerySurface(dpy, surface, EGL_HEIGHT, &h);
+    EGLContext ctx = g_gl.eglGetCurrentContext();
+    if (w < 320 || h < 320 || ctx == EGL_NO_CONTEXT) {
+        return g_real_eglSwapBuffers(dpy, surface);
+    }
+
+    std::lock_guard<std::mutex> lk(g_glMtx);
+    if (!g_glPipe.ready || g_glPipe.ctx != ctx || g_glPipe.w != static_cast<uint32_t>(w) || g_glPipe.h != static_cast<uint32_t>(h)) {
+        if (!g_glPipe.failed || g_glPipe.w != static_cast<uint32_t>(w) || g_glPipe.h != static_cast<uint32_t>(h)) {
+            g_glPipe.init(dpy, ctx, static_cast<uint32_t>(w), static_cast<uint32_t>(h));
+        }
+    }
+    if (!g_glPipe.ready) {
+        recordTelemetry("OpenGLES", false, 0.0f, static_cast<uint32_t>(w), static_cast<uint32_t>(h));
+        return g_real_eglSwapBuffers(dpy, surface);
+    }
+
+    int64_t tNow = nowNs();
+    if (g_cfg.targetInputNs > 0 && g_glPipe.lastCapNs > 0) {
+        int64_t rem = (g_glPipe.lastCapNs + g_cfg.targetInputNs) - tNow;
+        if (rem > 500'000LL && rem < 60'000'000LL) {
+            std::this_thread::sleep_for(std::chrono::nanoseconds(rem));
+            tNow = nowNs();
+        }
+    }
+    g_glPipe.lastCapNs = tNow;
+    if (g_glPipe.lastFrameNs > 0) {
+        int64_t dt = std::clamp<int64_t>(tNow - g_glPipe.lastFrameNs, 6'000'000LL, 50'000'000LL);
+        g_glPipe.smoothedDtNs = (g_glPipe.smoothedDtNs * 4LL + dt) / 5LL;
+    }
+    g_glPipe.lastFrameNs = tNow;
+
+    // Save GL state
+    GLint prevDrawFbo = 0, prevReadFbo = 0, prevProg = 0, prevVao = 0, prevActTex = 0, prevTex2D = 0;
+    GLint prevVp[4]{0, 0, w, h};
+    g_gl.glGetIntegerv(GL_DRAW_FRAMEBUFFER_BINDING, &prevDrawFbo);
+    g_gl.glGetIntegerv(GL_READ_FRAMEBUFFER_BINDING, &prevReadFbo);
+    g_gl.glGetIntegerv(GL_CURRENT_PROGRAM, &prevProg);
+    g_gl.glGetIntegerv(GL_VERTEX_ARRAY_BINDING, &prevVao);
+    g_gl.glGetIntegerv(GL_ACTIVE_TEXTURE, &prevActTex);
+    g_gl.glGetIntegerv(GL_VIEWPORT, prevVp);
+    GLboolean enScissor = g_gl.glIsEnabled(GL_SCISSOR_TEST);
+    GLboolean enBlend   = g_gl.glIsEnabled(GL_BLEND);
+    GLboolean enDepth   = g_gl.glIsEnabled(GL_DEPTH_TEST);
+    GLboolean enCull    = g_gl.glIsEnabled(GL_CULL_FACE);
+    g_gl.glActiveTexture(GL_TEXTURE0);
+    g_gl.glGetIntegerv(GL_TEXTURE_BINDING_2D, &prevTex2D);
+
+    uint32_t cSlot = g_glPipe.currSlot;
+    uint32_t pSlot = cSlot ^ 1u;
+
+    // Blit default FBO 0 -> inFbo[cSlot] (flip Y so Vulkan/NPU sees top-down)
+    g_gl.glDisable(GL_SCISSOR_TEST);
+    g_gl.glBindFramebuffer(GL_READ_FRAMEBUFFER, 0);
+    g_gl.glBindFramebuffer(GL_DRAW_FRAMEBUFFER, g_glPipe.inFbo[cSlot]);
+    g_gl.glBlitFramebuffer(0, 0, w, h, 0, h, w, 0, GL_COLOR_BUFFER_BIT, GL_NEAREST);
+    g_gl.glFinish();
+
+    auto drawTexToScreen = [&](GLuint tex) {
+        g_gl.glBindFramebuffer(GL_FRAMEBUFFER, 0);
+        g_gl.glViewport(0, 0, w, h);
+        g_gl.glDisable(GL_BLEND);
+        g_gl.glDisable(GL_DEPTH_TEST);
+        g_gl.glDisable(GL_CULL_FACE);
+        g_gl.glUseProgram(g_glPipe.prog);
+        g_gl.glBindVertexArray(g_glPipe.vao);
+        g_gl.glActiveTexture(GL_TEXTURE0);
+        g_gl.glBindTexture(GL_TEXTURE_2D, tex);
+        g_gl.glUniform1i(g_glPipe.uTexLoc, 0);
+        g_gl.glDrawArrays(GL_TRIANGLES, 0, 3);
+    };
+
+    double estInFps = 1e9 / static_cast<double>(std::max<int64_t>(g_glPipe.smoothedDtNs, 1'000'000LL));
+    bool withinThresh = (g_cfg.targetInputNs > 0) || (estInFps >= g_cfg.minFps && estInFps <= g_cfg.maxFps);
+
+    bool didSynth = false;
+    float stepMs = 0.0f;
+    if (g_glPipe.hasPrev && withinThresh && g_npu.isReady()) {
+        int64_t tStart = nowNs();
+        if (g_npu.step(pSlot, cSlot, &stepMs)) {
+            drawTexToScreen(g_glPipe.outTex);
+            g_real_eglSwapBuffers(dpy, surface);
+            didSynth = true;
+
+            int64_t halfDt = g_glPipe.smoothedDtNs / 2LL;
+            int64_t spent = nowNs() - tStart;
+            if (halfDt > spent + 500'000LL) {
+                int64_t nap = std::min<int64_t>(halfDt - spent, 12'000'000LL);
+                std::this_thread::sleep_for(std::chrono::nanoseconds(nap));
+            }
+            drawTexToScreen(g_glPipe.inTex[cSlot]);
+        }
+    }
+
+    // Restore GL state
+    g_gl.glBindFramebuffer(GL_DRAW_FRAMEBUFFER, prevDrawFbo);
+    g_gl.glBindFramebuffer(GL_READ_FRAMEBUFFER, prevReadFbo);
+    g_gl.glViewport(prevVp[0], prevVp[1], prevVp[2], prevVp[3]);
+    g_gl.glUseProgram(prevProg);
+    g_gl.glBindVertexArray(prevVao);
+    g_gl.glActiveTexture(GL_TEXTURE0);
+    g_gl.glBindTexture(GL_TEXTURE_2D, prevTex2D);
+    g_gl.glActiveTexture(prevActTex);
+    if (enScissor) g_gl.glEnable(GL_SCISSOR_TEST);
+    if (enBlend)   g_gl.glEnable(GL_BLEND);
+    if (enDepth)   g_gl.glEnable(GL_DEPTH_TEST);
+    if (enCull)    g_gl.glEnable(GL_CULL_FACE);
+
+    EGLBoolean ok = g_real_eglSwapBuffers(dpy, surface);
+    g_glPipe.currSlot = pSlot;
+    g_glPipe.hasPrev = true;
+    recordTelemetry("OpenGLES", didSynth, stepMs, static_cast<uint32_t>(w), static_cast<uint32_t>(h));
+    return ok;
+}
+
+static void* hook_eglGetProcAddress(const char* name) {
+    if (!g_real_eglGetProcAddress) {
+        void* egl = dlopen("libEGL.so", RTLD_NOW | RTLD_LOCAL);
+        if (egl) g_real_eglGetProcAddress = reinterpret_cast<PfnEglGetProcAddress>(dlsym(egl, "eglGetProcAddress"));
+    }
+    void* fn = g_real_eglGetProcAddress ? g_real_eglGetProcAddress(name) : nullptr;
+    if (fn && name && std::strcmp(name, "eglSwapBuffers") == 0) {
+        g_real_eglSwapBuffers = reinterpret_cast<PfnEglSwapBuffers>(fn);
+        return reinterpret_cast<void*>(hook_eglSwapBuffers);
+    }
+    return fn;
+}
+
+// =========================================================================
+// DIRECT GOT PATCHER (libnativeloader + dlopen + dlsym + game .so libs)
+// =========================================================================
+using DlOpenFn    = void* (*)(const char*, int);
+using DlOpenExtFn = void* (*)(const char*, int, const void*);
+using DlSymFn     = void* (*)(void*, const char*);
+
+static DlOpenFn    g_orig_dlopen = nullptr;
+static DlOpenExtFn g_orig_dlopen_ext = nullptr;
+static DlSymFn     g_orig_dlsym = nullptr;
+
+static std::mutex g_patchMtx;
+static std::unordered_set<uintptr_t> g_patchedBases;
+
+static void patchAllAppModules();
+
+static void* hook_dlsym(void* handle, const char* symbol) {
+    void* real = g_orig_dlsym ? g_orig_dlsym(handle, symbol) : dlsym(handle, symbol);
+    if (!real || !symbol) return real;
+
+    if (std::strcmp(symbol, "vkGetInstanceProcAddr") == 0) { g_real_gipa = reinterpret_cast<PFN_vkGetInstanceProcAddr>(real); return reinterpret_cast<void*>(hook_vkGetInstanceProcAddr); }
+    if (std::strcmp(symbol, "vkGetDeviceProcAddr") == 0)   { g_real_gdpa = reinterpret_cast<PFN_vkGetDeviceProcAddr>(real); return reinterpret_cast<void*>(hook_vkGetDeviceProcAddr); }
+    if (std::strcmp(symbol, "vkCreateInstance") == 0)      { g_real_createInstance = reinterpret_cast<PFN_vkCreateInstance>(real); return reinterpret_cast<void*>(hook_vkCreateInstance); }
+    if (std::strcmp(symbol, "vkCreateDevice") == 0)        { g_real_createDevice = reinterpret_cast<PFN_vkCreateDevice>(real); return reinterpret_cast<void*>(hook_vkCreateDevice); }
+    if (std::strcmp(symbol, "vkDestroyDevice") == 0)       { g_real_destroyDevice = reinterpret_cast<PFN_vkDestroyDevice>(real); return reinterpret_cast<void*>(hook_vkDestroyDevice); }
+    if (std::strcmp(symbol, "vkGetDeviceQueue") == 0)      { g_real_getDeviceQueue = reinterpret_cast<PFN_vkGetDeviceQueue>(real); return reinterpret_cast<void*>(hook_vkGetDeviceQueue); }
+    if (std::strcmp(symbol, "vkGetDeviceQueue2") == 0)     { g_real_getDeviceQueue2 = reinterpret_cast<PFN_vkGetDeviceQueue2>(real); return reinterpret_cast<void*>(hook_vkGetDeviceQueue2); }
+    if (std::strcmp(symbol, "vkCreateSwapchainKHR") == 0)  { g_real_createSwapchain = reinterpret_cast<PFN_vkCreateSwapchainKHR>(real); return reinterpret_cast<void*>(hook_vkCreateSwapchainKHR); }
+    if (std::strcmp(symbol, "vkDestroySwapchainKHR") == 0) { g_real_destroySwapchain = reinterpret_cast<PFN_vkDestroySwapchainKHR>(real); return reinterpret_cast<void*>(hook_vkDestroySwapchainKHR); }
+    if (std::strcmp(symbol, "vkQueuePresentKHR") == 0)     { g_real_queuePresent = reinterpret_cast<PFN_vkQueuePresentKHR>(real); return reinterpret_cast<void*>(hook_vkQueuePresentKHR); }
+    if (std::strcmp(symbol, "eglSwapBuffers") == 0)        { g_real_eglSwapBuffers = reinterpret_cast<PfnEglSwapBuffers>(real); return reinterpret_cast<void*>(hook_eglSwapBuffers); }
+    if (std::strcmp(symbol, "eglGetProcAddress") == 0)     { g_real_eglGetProcAddress = reinterpret_cast<PfnEglGetProcAddress>(real); return reinterpret_cast<void*>(hook_eglGetProcAddress); }
+    return real;
+}
+
+static bool isTargetAppLib(const char* path) {
+    if (!path || !*path) return false;
+    if (std::strstr(path, "arm64-v8a.so") && std::strstr(path, "fgmtk")) return false;
+    if (std::strstr(path, "/data/app/") || std::strstr(path, "/data/user/") || std::strstr(path, "/data/data/")) return true;
+    static const char* const kHints[] = {
+        "libunity", "libUnreal", "libUE4", "libminecraft", "libgallium",
+        "libzink", "libgl4es", "liblwjgl", "libpojav", "libmojo", "libyuanshen"
+    };
+    for (const char* h : kHints) {
+        if (std::strstr(path, h)) return true;
+    }
+    return false;
+}
+
+static void* hook_dlopen(const char* filename, int flag) {
+    void* res = g_orig_dlopen ? g_orig_dlopen(filename, flag) : dlopen(filename, flag);
+    if (res && isTargetAppLib(filename)) patchAllAppModules();
+    return res;
+}
+
+static void* hook_android_dlopen_ext(const char* filename, int flag, const void* ext) {
+    void* res = g_orig_dlopen_ext ? g_orig_dlopen_ext(filename, flag, ext) : dlopen(filename, flag);
+    if (res && isTargetAppLib(filename)) patchAllAppModules();
+    return res;
+}
+
+struct GotHook {
+    const char* sym;
+    void* replacement;
+    void** origOut;
+};
+
+static int patchElfGot(struct dl_phdr_info* info, GotHook* hooks, size_t hookCount) {
+    uintptr_t bias = static_cast<uintptr_t>(info->dlpi_addr);
     const Elf64_Dyn* dyn = nullptr;
     for (int i = 0; i < info->dlpi_phnum; ++i) {
         if (info->dlpi_phdr[i].p_type == PT_DYNAMIC) {
@@ -242,21 +1583,86 @@ static int patchLibVulkanCb(struct dl_phdr_info* info, size_t, void* data) {
             default: break;
         }
     }
-    auto fixPtr = [bias](uintptr_t p) -> uintptr_t {
-        if (!p) return 0;
-        return (p < bias) ? (bias + p) : p;
-    };
+    auto fixPtr = [bias](uintptr_t p) -> uintptr_t { return (!p) ? 0 : ((p < bias) ? (bias + p) : p); };
     const char* strtab      = reinterpret_cast<const char*>(fixPtr(strtabPtr));
     const Elf64_Sym* symtab = reinterpret_cast<const Elf64_Sym*>(fixPtr(symtabPtr));
     const Elf64_Rela* jrela = reinterpret_cast<const Elf64_Rela*>(fixPtr(jmprelPtr));
     const Elf64_Rela* drela = reinterpret_cast<const Elf64_Rela*>(fixPtr(relaPtr));
+    if (!strtab || !symtab) return 0;
 
-    size_t pageSize = static_cast<size_t>(sysconf(_SC_PAGESIZE));
-    scanRelaTable(bias, jrela, pltrelSz, symtab, strtab, pageSize, ctx);
-    scanRelaTable(bias, drela, relaSz,   symtab, strtab, pageSize, ctx);
+    size_t pageSz = static_cast<size_t>(sysconf(_SC_PAGESIZE));
+    int patched = 0;
+    auto scan = [&](const Elf64_Rela* rela, size_t bytes) {
+        if (!rela || !bytes) return;
+        size_t n = bytes / sizeof(Elf64_Rela);
+        for (size_t i = 0; i < n; ++i) {
+            uint32_t type = ELF64_R_TYPE(rela[i].r_info);
+            if (type != R_AARCH64_JUMP_SLOT && type != R_AARCH64_GLOB_DAT) continue;
+            uint32_t symIdx = ELF64_R_SYM(rela[i].r_info);
+            const char* name = strtab + symtab[symIdx].st_name;
+            if (!name || !*name) continue;
+            for (size_t j = 0; j < hookCount; ++j) {
+                if (std::strcmp(name, hooks[j].sym) != 0) continue;
+                void** slot = reinterpret_cast<void**>(bias + rela[i].r_offset);
+                uintptr_t page = reinterpret_cast<uintptr_t>(slot) & ~(pageSz - 1);
+                if (mprotect(reinterpret_cast<void*>(page), pageSz, PROT_READ | PROT_WRITE) == 0) {
+                    if (hooks[j].origOut && !*hooks[j].origOut) *hooks[j].origOut = *slot;
+                    *slot = hooks[j].replacement;
+                    patched++;
+                }
+            }
+        }
+    };
+    scan(jrela, pltrelSz);
+    scan(drela, relaSz);
+    return patched;
+}
+
+static int patchNativeLoaderCb(struct dl_phdr_info* info, size_t, void* data) {
+    if (!info || !info->dlpi_name || !std::strstr(info->dlpi_name, "libnativeloader.so")) return 0;
+    GotHook h[] = {
+        {"android_dlopen_ext", reinterpret_cast<void*>(hook_android_dlopen_ext), reinterpret_cast<void**>(&g_orig_dlopen_ext)},
+    };
+    *static_cast<int*>(data) += patchElfGot(info, h, 1);
     return 1;
 }
 
+static int patchAppModulesCb(struct dl_phdr_info* info, size_t, void*) {
+    if (!info || !info->dlpi_name || !isTargetAppLib(info->dlpi_name)) return 0;
+    uintptr_t base = static_cast<uintptr_t>(info->dlpi_addr);
+    if (g_patchedBases.count(base)) return 0;
+    g_patchedBases.insert(base);
+
+    GotHook hooks[] = {
+        {"dlopen",                reinterpret_cast<void*>(hook_dlopen),               reinterpret_cast<void**>(&g_orig_dlopen)},
+        {"android_dlopen_ext",    reinterpret_cast<void*>(hook_android_dlopen_ext),   reinterpret_cast<void**>(&g_orig_dlopen_ext)},
+        {"dlsym",                 reinterpret_cast<void*>(hook_dlsym),                reinterpret_cast<void**>(&g_orig_dlsym)},
+        {"vkGetInstanceProcAddr", reinterpret_cast<void*>(hook_vkGetInstanceProcAddr),reinterpret_cast<void**>(&g_real_gipa)},
+        {"vkGetDeviceProcAddr",   reinterpret_cast<void*>(hook_vkGetDeviceProcAddr),  reinterpret_cast<void**>(&g_real_gdpa)},
+        {"vkCreateInstance",      reinterpret_cast<void*>(hook_vkCreateInstance),     reinterpret_cast<void**>(&g_real_createInstance)},
+        {"vkCreateDevice",        reinterpret_cast<void*>(hook_vkCreateDevice),       reinterpret_cast<void**>(&g_real_createDevice)},
+        {"vkDestroyDevice",       reinterpret_cast<void*>(hook_vkDestroyDevice),      reinterpret_cast<void**>(&g_real_destroyDevice)},
+        {"vkGetDeviceQueue",      reinterpret_cast<void*>(hook_vkGetDeviceQueue),     reinterpret_cast<void**>(&g_real_getDeviceQueue)},
+        {"vkGetDeviceQueue2",     reinterpret_cast<void*>(hook_vkGetDeviceQueue2),    reinterpret_cast<void**>(&g_real_getDeviceQueue2)},
+        {"vkCreateSwapchainKHR",  reinterpret_cast<void*>(hook_vkCreateSwapchainKHR), reinterpret_cast<void**>(&g_real_createSwapchain)},
+        {"vkDestroySwapchainKHR", reinterpret_cast<void*>(hook_vkDestroySwapchainKHR),reinterpret_cast<void**>(&g_real_destroySwapchain)},
+        {"vkQueuePresentKHR",     reinterpret_cast<void*>(hook_vkQueuePresentKHR),    reinterpret_cast<void**>(&g_real_queuePresent)},
+        {"eglSwapBuffers",        reinterpret_cast<void*>(hook_eglSwapBuffers),       reinterpret_cast<void**>(&g_real_eglSwapBuffers)},
+        {"eglGetProcAddress",     reinterpret_cast<void*>(hook_eglGetProcAddress),    reinterpret_cast<void**>(&g_real_eglGetProcAddress)},
+    };
+    int n = patchElfGot(info, hooks, sizeof(hooks) / sizeof(hooks[0]));
+    if (n > 0) LOGI("Patched %d GOT slots in %s", n, info->dlpi_name);
+    return 0;
+}
+
+static void patchAllAppModules() {
+    std::lock_guard<std::mutex> lk(g_patchMtx);
+    dl_iterate_phdr(patchAppModulesCb, nullptr);
+}
+
+// =========================================================================
+// ROOT COMPANION (Config lookup + On-Demand fgmtkd MDLA 5.0 NPU Spawner)
+// =========================================================================
 static bool writeFull(int fd, const void* buf, size_t len) {
     const auto* p = static_cast<const uint8_t*>(buf);
     while (len > 0) {
@@ -280,71 +1686,101 @@ static bool readFull(int fd, void* buf, size_t len) {
 }
 
 static bool isGlobalDeniedPackage(const std::string& pkg) {
-    static const char* const kDeniedPrefixes[] = {
+    static const char* const kDenied[] = {
         "android", "com.android.", "com.google.android.", "com.miui.",
         "com.xiaomi.", "com.mediatek.", "com.qualcomm.", "com.fgmtk.",
         "com.termux", "me.weishu.", "com.rifsxd.", "org.lineageos.",
         "com.topjohnwu.", "io.github.vvb2060."
     };
-    for (const char* pfx : kDeniedPrefixes) {
-        size_t len = std::strlen(pfx);
-        if (pkg.compare(0, len, pfx) == 0) return true;
+    for (const char* p : kDenied) {
+        if (pkg.compare(0, std::strlen(p), p) == 0) return true;
     }
     return false;
 }
 
-// Root companion: reads /data/adb/fgmtk/targets.conf (supports per-app rules + global '*' fallback)
-static void companionHandler(int fd) {
-    uint32_t pkgLen = 0;
-    if (!readFull(fd, &pkgLen, sizeof(pkgLen)) || pkgLen == 0 || pkgLen > 256) return;
-    std::string pkg(pkgLen, '\0');
-    if (!readFull(fd, pkg.data(), pkgLen)) return;
-
-    bool foundExact = false;
-    uint8_t exactEnabled = 0;
-    std::string exactCfg;
-
-    bool foundGlobal = false;
-    uint8_t globalEnabled = 0;
-    std::string globalCfg;
-
-    std::ifstream in(kConfigPath);
-    std::string line;
-    while (std::getline(in, line)) {
-        auto pos = line.find_first_not_of(" \t\r\n");
-        if (pos == std::string::npos || line[pos] == '#') continue;
-        std::istringstream iss(line.substr(pos));
-        std::string firstTok;
-        iss >> firstTok;
-        std::string rest;
-        std::getline(iss, rest);
-        bool en = (rest.find("enabled=0") == std::string::npos);
-
-        if (firstTok == pkg) {
-            foundExact = true;
-            exactEnabled = en ? 1 : 0;
-            exactCfg = rest;
-        } else if (firstTok == "*") {
-            foundGlobal = true;
-            globalEnabled = en ? 1 : 0;
-            globalCfg = rest;
+static void spawnFgmtkdDetached(const std::string& sockName) {
+    pid_t pid = fork();
+    if (pid == 0) {
+        setsid();
+        pid_t pid2 = fork();
+        if (pid2 == 0) {
+            int dn = open("/dev/null", O_RDWR);
+            if (dn >= 0) {
+                dup2(dn, 0);
+                dup2(dn, 1);
+                dup2(dn, 2);
+                if (dn > 2) close(dn);
+            }
+            execl(kDaemonBin, "fgmtkd", "--connect", sockName.c_str(), kModelPath, nullptr);
+            _exit(127);
         }
+        _exit(0);
+    } else if (pid > 0) {
+        waitpid(pid, nullptr, 0);
     }
+}
 
-    uint8_t enabled = 0;
-    std::string cfgLine;
-    if (foundExact) {
-        enabled = exactEnabled;
-        cfgLine = exactCfg;
-    } else if (foundGlobal && globalEnabled && !isGlobalDeniedPackage(pkg)) {
-        enabled = 1;
-        cfgLine = globalCfg;
+static void companionHandler(int fd) {
+    uint8_t op = 0;
+    if (!readFull(fd, &op, sizeof(op))) return;
+
+    if (op == 1) {
+        uint32_t pkgLen = 0;
+        if (!readFull(fd, &pkgLen, sizeof(pkgLen)) || pkgLen == 0 || pkgLen > 256) return;
+        std::string pkg(pkgLen, '\0');
+        if (!readFull(fd, pkg.data(), pkgLen)) return;
+
+        bool foundExact = false, foundGlobal = false;
+        uint8_t exactEn = 0, globalEn = 0;
+        std::string exactCfg, globalCfg;
+
+        std::ifstream in(kConfigPath);
+        std::string line;
+        while (std::getline(in, line)) {
+            auto pos = line.find_first_not_of(" \t\r\n");
+            if (pos == std::string::npos || line[pos] == '#') continue;
+            std::istringstream iss(line.substr(pos));
+            std::string tok;
+            iss >> tok;
+            std::string rest;
+            std::getline(iss, rest);
+            bool en = (rest.find("enabled=0") == std::string::npos);
+            if (tok == pkg) { foundExact = true; exactEn = en ? 1 : 0; exactCfg = rest; }
+            else if (tok == "*") { foundGlobal = true; globalEn = en ? 1 : 0; globalCfg = rest; }
+        }
+
+        uint8_t enabled = 0;
+        std::string cfgLine;
+        if (foundExact) { enabled = exactEn; cfgLine = exactCfg; }
+        else if (foundGlobal && globalEn && !isGlobalDeniedPackage(pkg)) { enabled = 1; cfgLine = globalCfg; }
+
+        writeFull(fd, &enabled, sizeof(enabled));
+        uint32_t cfgLen = static_cast<uint32_t>(cfgLine.size());
+        writeFull(fd, &cfgLen, sizeof(cfgLen));
+        if (cfgLen > 0) writeFull(fd, cfgLine.data(), cfgLen);
+    } else if (op == 2) {
+        uint32_t sLen = 0;
+        if (!readFull(fd, &sLen, sizeof(sLen)) || sLen == 0 || sLen > 96) return;
+        std::string sockName(sLen, '\0');
+        if (!readFull(fd, sockName.data(), sLen)) return;
+        spawnFgmtkdDetached(sockName);
+        uint8_t ok = 1;
+        writeFull(fd, &ok, sizeof(ok));
     }
+}
 
-    writeFull(fd, &enabled, sizeof(enabled));
-    uint32_t cfgLen = static_cast<uint32_t>(cfgLine.size());
-    writeFull(fd, &cfgLen, sizeof(cfgLen));
-    if (cfgLen > 0) writeFull(fd, cfgLine.data(), cfgLen);
+static int bindAbstractListener(const std::string& name) {
+    int fd = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
+    if (fd < 0) return -1;
+    sockaddr_un addr{};
+    addr.sun_family = AF_UNIX;
+    std::strncpy(addr.sun_path + 1, name.c_str(), sizeof(addr.sun_path) - 2);
+    socklen_t len = offsetof(sockaddr_un, sun_path) + 1 + name.size();
+    if (bind(fd, reinterpret_cast<sockaddr*>(&addr), len) < 0 || listen(fd, 2) < 0) {
+        close(fd);
+        return -1;
+    }
+    return fd;
 }
 
 class FgmtkZygiskModule : public zygisk::ModuleBase {
@@ -373,15 +1809,16 @@ public:
 
         int cfd = api_->connectCompanion();
         if (cfd >= 0) {
+            uint8_t op = 1;
             uint32_t len = static_cast<uint32_t>(pkg_.size());
-            if (writeFull(cfd, &len, sizeof(len)) && writeFull(cfd, pkg_.data(), len)) {
+            if (writeFull(cfd, &op, sizeof(op)) && writeFull(cfd, &len, sizeof(len)) && writeFull(cfd, pkg_.data(), len)) {
                 uint8_t en = 0;
                 uint32_t cfgLen = 0;
                 if (readFull(cfd, &en, sizeof(en)) && readFull(cfd, &cfgLen, sizeof(cfgLen))) {
                     enabled_ = (en != 0);
                     if (cfgLen > 0 && cfgLen <= 1024) {
-                        cfg_.resize(cfgLen);
-                        readFull(cfd, cfg_.data(), cfgLen);
+                        cfgStr_.resize(cfgLen);
+                        readFull(cfd, cfgStr_.data(), cfgLen);
                     }
                 }
             }
@@ -396,26 +1833,32 @@ public:
     void postAppSpecialize(const zygisk::AppSpecializeArgs*) override {
         if (!enabled_) return;
 
-        setenv("FGMTK_CFG", cfg_.empty() ? "enabled=1 preset=60to120 present=fifo backend=gpu" : cfg_.c_str(), 1);
-        setenv("FGMTK_PKG", pkg_.c_str(), 1);
-        probeSystemLibcxxLayout();
+        g_pkg = pkg_;
+        parseConfigString(cfgStr_, g_cfg);
 
-        if (!dlopen("libvulkan.so", RTLD_NOW | RTLD_NOLOAD)) {
-            dlopen("libvulkan.so", RTLD_NOW);
+        // Start abstract listener & ask root companion to connect fgmtkd (MDLA 5.0 NPU)
+        std::string sockName = "fgmtk_z_" + std::to_string(getpid());
+        g_listenFd = bindAbstractListener(sockName);
+        if (g_listenFd >= 0) {
+            int cfd = api_->connectCompanion();
+            if (cfd >= 0) {
+                uint8_t op = 2;
+                uint32_t sLen = static_cast<uint32_t>(sockName.size());
+                uint8_t ack = 0;
+                writeFull(cfd, &op, sizeof(op));
+                writeFull(cfd, &sLen, sizeof(sLen));
+                writeFull(cfd, sockName.data(), sLen);
+                readFull(cfd, &ack, sizeof(ack));
+                close(cfd);
+            }
         }
 
-        GotHookEntry hooks[] = {
-            {"_ZN7android11GraphicsEnv12isDebuggableEv",    reinterpret_cast<void*>(hook_isDebuggable),    reinterpret_cast<void**>(&orig_isDebuggable),    false},
-            {"_ZN7android11GraphicsEnv13getLayerPathsEv",   reinterpret_cast<void*>(hook_getLayerPaths),   reinterpret_cast<void**>(&orig_getLayerPaths),   false},
-            {"_ZN7android11GraphicsEnv14getDebugLayersEv",  reinterpret_cast<void*>(hook_getDebugLayers),  reinterpret_cast<void**>(&orig_getDebugLayers),  false},
-            {"_ZN7android11GraphicsEnv15getAppNamespaceEv", reinterpret_cast<void*>(hook_getAppNamespace), reinterpret_cast<void**>(&orig_getAppNamespace), false},
-            {"android_dlopen_ext",                          reinterpret_cast<void*>(hook_android_dlopen_ext), reinterpret_cast<void**>(&orig_android_dlopen), false},
-        };
-        GotPatchCtx ctx{hooks, sizeof(hooks) / sizeof(hooks[0]), 0};
-        dl_iterate_phdr(patchLibVulkanCb, &ctx);
+        int nlPatched = 0;
+        dl_iterate_phdr(patchNativeLoaderCb, &nlPatched);
+        patchAllAppModules();
 
-        LOGI("Armed VK_LAYER_FGMTK_fsr3 for %s (patched=%d/5 cfg:%s)",
-             pkg_.c_str(), ctx.patchedCount, cfg_.c_str());
+        LOGI("Armed direct %s hook (%s) for %s (nativeloader=%d sock=@%s cfg:%s)",
+             g_cfg.api.c_str(), g_cfg.backend.c_str(), pkg_.c_str(), nlPatched, sockName.c_str(), cfgStr_.c_str());
     }
 
     void preServerSpecialize(zygisk::ServerSpecializeArgs*) override {
@@ -424,10 +1867,10 @@ public:
 
 private:
     zygisk::Api* api_ = nullptr;
-    JNIEnv*      env_ = nullptr;
-    std::string  pkg_;
-    std::string  cfg_;
-    bool         enabled_ = false;
+    JNIEnv* env_ = nullptr;
+    std::string pkg_;
+    std::string cfgStr_;
+    bool enabled_ = false;
 };
 
 } // namespace

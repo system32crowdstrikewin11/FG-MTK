@@ -125,9 +125,11 @@ jobs:
           mkdir -p app/src/main/jniLibs/arm64-v8a
           cp build_ci/libVkLayer_FGMTK_fsr3.so app/src/main/jniLibs/arm64-v8a/libVkLayer_FGMTK_fsr3.so
           cp layer/VkLayer_FGMTK_fsr3.json app/src/main/assets/VkLayer_FGMTK_fsr3.json
-          mkdir -p build_ci/zygisk_mod/zygisk build_ci/zygisk_mod/system/lib64/fgmtk
+          mkdir -p build_ci/zygisk_mod/zygisk build_ci/zygisk_mod/bin build_ci/zygisk_mod/system/lib64/fgmtk
           "$CXX" -shared -fPIC -O3 -std=c++17 -static-libstdc++ -fvisibility=hidden -Wl,-z,max-page-size=16384 -Wl,--exclude-libs,ALL \
-            -Izygisk zygisk/fgmtk_zygisk.cpp -o build_ci/zygisk_mod/zygisk/arm64-v8a.so -llog -ldl
+            -Izygisk -Icore/include zygisk/fgmtk_zygisk.cpp -o build_ci/zygisk_mod/zygisk/arm64-v8a.so -llog -ldl
+          cp build_ci/fgmtkd build_ci/zygisk_mod/bin/fgmtkd
+          cp models/ifnet_lite_480x270.fgbin build_ci/zygisk_mod/bin/ifnet_lite_480x270.fgbin
           cp build_ci/libVkLayer_FGMTK_fsr3.so build_ci/zygisk_mod/system/lib64/fgmtk/libVkLayer_FGMTK_fsr3.so
           cp zygisk/module.prop zygisk/customize.sh build_ci/zygisk_mod/
           cp -r zygisk/META-INF build_ci/zygisk_mod/

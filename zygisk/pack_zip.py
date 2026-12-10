@@ -9,7 +9,7 @@ with zipfile.ZipFile(out, "w", zipfile.ZIP_DEFLATED) as zf:
             full = os.path.join(dp, fn)
             rel = os.path.relpath(full, root)
             zi = zipfile.ZipInfo(rel)
-            mode = 0o755 if (fn.endswith(".sh") or fn == "update-binary") else 0o644
+            mode = 0o755 if (fn.endswith(".sh") or fn in ("update-binary", "fgmtkd")) else 0o644
             zi.external_attr = mode << 16
             with open(full, "rb") as f:
                 zf.writestr(zi, f.read())

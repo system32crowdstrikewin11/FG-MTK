@@ -595,17 +595,17 @@ class MainActivity : ComponentActivity() {
 
                         val apiValues = remember(selApp) {
                             val vals = ArrayList<String>()
-                            vals.add("vulkan")
                             vals.add("auto")
+                            vals.add("vulkan")
                             vals.add("opengl")
                             selApp?.detectedLibs?.take(4)?.forEach { lib -> vals.add(lib) }
                             vals
                         }
                         val apiOptions = remember(selApp) {
                             val opts = ArrayList<DropdownOption>()
-                            opts.add(DropdownOption("Vulkan (Recommended)", "VK_LAYER_FGMTK_fsr3 · AMD FidelityFX OpticalFlow"))
-                            opts.add(DropdownOption("Auto", "Attach Vulkan swapchain automatically"))
-                            opts.add(DropdownOption("OpenGL ES (Next Update)", "Queued for eglSwapBuffers hook"))
+                            opts.add(DropdownOption("Auto (Vulkan + OpenGL ES)", "Direct swapchain hook · zero API fallback"))
+                            opts.add(DropdownOption("Vulkan Only", "Direct vkCreateSwapchainKHR / vkQueuePresentKHR hook"))
+                            opts.add(DropdownOption("OpenGL ES Only", "Direct eglSwapBuffers hook"))
                             selApp?.detectedLibs?.take(4)?.forEach { lib ->
                                 opts.add(DropdownOption("(Lib) $lib", "Detected native library in ${selApp.appLabel}"))
                             }
@@ -613,11 +613,11 @@ class MainActivity : ComponentActivity() {
                         }
                         val curApiIdx = apiValues.indexOf(editorCfg.api).coerceAtLeast(0)
 
-                        val backendValues = listOf("gpu", "npu")
+                        val backendValues = listOf("npu", "gpu")
                         val backendOptions = remember {
                             listOf(
-                                DropdownOption("GPU (Recommended)", "Mali-G615 in-process AMD OpticalFlow + warp"),
-                                DropdownOption("MDLA 5.0 NPU (WIP)", "Falls back to Mali-G615 GPU when unavailable")
+                                DropdownOption("MDLA 5.0 NPU (Recommended)", "Zero-copy AHardwareBuffer IPC to fgmtkd (IFNet)"),
+                                DropdownOption("Mali-G615 GPU Flow", "2-level pyramid optical flow + AFBC warp")
                             )
                         }
                         val curBackendIdx = backendValues.indexOf(editorCfg.backend).coerceAtLeast(0)
@@ -899,7 +899,7 @@ class MainActivity : ComponentActivity() {
                                                     runOnUiThread {
                                                         if (ok) {
                                                             targetConfigs = updated
-                                                            editorCfg = AppTargetConfig(packageName = pkgDel, enabled = false)
+                                                            editorCfg = AppTargetConfig(packageName = pkgDel, enabled = true)
                                                             appendLog("Deleted config for $pkgDel")
                                                         }
                                                     }

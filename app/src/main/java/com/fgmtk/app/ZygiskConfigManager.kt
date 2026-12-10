@@ -11,8 +11,8 @@ import java.util.zip.ZipFile
 data class AppTargetConfig(
     val packageName: String,
     val enabled: Boolean = true,
-    val api: String = "vulkan",      // vulkan | opengl | auto | custom .so
-    val backend: String = "gpu",     // gpu | npu
+    val api: String = "auto",      // vulkan | opengl | auto | custom .so
+    val backend: String = "npu",     // gpu | npu
     val preset: String = "60to120",  // 60to120 | 45to90 | 40to120 | 30to60 | auto
     val present: String = "fifo",    // fifo | mailbox | app
     val sharpen: Float = 0.25f,
@@ -45,7 +45,7 @@ data class ModuleStatus(
 object ZygiskConfigManager {
     private const val CONF_PATH = "/data/adb/fgmtk/targets.conf"
     private const val MOD_DIR = "/data/adb/modules/fgmtk_zygisk"
-    private const val LAYER_SO = "/system/lib64/fgmtk/libVkLayer_FGMTK_fsr3.so"
+    private const val LAYER_SO = "/data/adb/modules/fgmtk_zygisk/bin/fgmtkd"
 
     private val priorityLibPatterns = listOf(
         "yuanshen", "unity", "unreal", "ue4", "minecraft", "il2cpp",
@@ -88,8 +88,8 @@ object ZygiskConfigManager {
             if (parts.isEmpty()) continue
             val pkg = parts[0]
             var enabled = true
-            var api = "vulkan"
-            var backend = "gpu"
+            var api = "auto"
+            var backend = "npu"
             var preset = "60to120"
             var present = "fifo"
             var sharpen = 0.25f
