@@ -37,8 +37,8 @@ struct BionicDlExtInfo {
 
 static void* const kFakeNs = reinterpret_cast<void*>(static_cast<uintptr_t>(1));
 
-static alignas(16) uint8_t g_layerPathsBuf[64]{};
-static alignas(16) uint8_t g_debugLayersBuf[64]{};
+alignas(16) static uint8_t g_layerPathsBuf[64]{};
+alignas(16) static uint8_t g_debugLayersBuf[64]{};
 static bool g_stringsReady = false;
 
 using StrAssignFn   = void* (*)(void*, const char*);
