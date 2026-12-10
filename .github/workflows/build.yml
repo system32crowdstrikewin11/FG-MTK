@@ -132,20 +132,7 @@ jobs:
           cp build_ci/libVkLayer_FGMTK_fsr3.so build_ci/zygisk_mod/system/lib64/fgmtk/libVkLayer_FGMTK_fsr3.so
           cp zygisk/module.prop zygisk/customize.sh build_ci/zygisk_mod/
           cp -r zygisk/META-INF build_ci/zygisk_mod/
-          python3 - <<'ZPY'
-import os, zipfile
-root = "build_ci/zygisk_mod"
-with zipfile.ZipFile("build_ci/fgmtk-zygisk-arm64.zip", "w", zipfile.ZIP_DEFLATED) as zf:
-    for dp, _, files in os.walk(root):
-        for fn in sorted(files):
-            full = os.path.join(dp, fn)
-            rel = os.path.relpath(full, root)
-            zi = zipfile.ZipInfo(rel)
-            zi.external_attr = (0o755 if (fn.endswith(".sh") or fn == "update-binary") else 0o644) << 16
-            with open(full, "rb") as f:
-                zf.writestr(zi, f.read())
-print("Packaged build_ci/fgmtk-zygisk-arm64.zip")
-ZPY
+          python3 zygisk/pack_zip.py
 
       - name: Set up Gradle 8.11.1
         uses: gradle/actions/setup-gradle@v4
