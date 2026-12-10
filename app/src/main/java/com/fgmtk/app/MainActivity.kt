@@ -122,7 +122,7 @@ class MainActivity : ComponentActivity() {
     private var overlayRunning by mutableStateOf(FgOverlayService.isRunning)
     private var moduleStatus by mutableStateOf(ModuleStatus(false, false, false))
     private var scannedApps by mutableStateOf<List<ScannedAppInfo>>(emptyList())
-    private var targetConfigs by mutableStateOf>(emptyMap())
+    private var targetConfigs: Map<String, AppTargetConfig> by mutableStateOf(emptyMap())
     private var selectedTargetPkg by mutableStateOf("*")
     private var editorCfg by mutableStateOf(AppTargetConfig("*"))
     private var scanningApps by mutableStateOf(false)
@@ -364,7 +364,7 @@ class MainActivity : ComponentActivity() {
                             },
                             subtitle = when {
                                 overlayRunning -> FgOverlayService.lastTelemetry
-                                fsr3AttachedPkg.isNotEmpty() -> "FSR 3 Hook Armed: $fsr3AttachedPkg (${if (fsr3BackendIdx == 1) "NPU" else "GPU"})"
+                                targetConfigs.values.any { it.enabled } -> "ReZygisk Armed (${targetConfigs.values.count { it.enabled }} active)"
                                 else -> "${modeLabel(runMode)} | ${pipelineTag()}"
                             },
                             onAction = {
@@ -523,17 +523,6 @@ class MainActivity : ComponentActivity() {
                                                     onCheckedChange = { checked ->
                                                         splitFsr = checked
                                                         presetIdx = 4
-                                                        if (fsr3AttachedPkg.isNotEmpty()) {
-                                                            thread {
-                                                                Fsr3HookManager.writeConfig(
-                                                                    enabled = true,
-                                                                    backend = if (fsr3BackendIdx == 1) "npu" else "gpu",
-                                                                    sharpen = sharpness > 0.01f,
-                                                                    sharpness = sharpness,
-                                                                    splitWipe = checked
-                                                                )
-                                                            }
-                                                        }
                                                     }
                                                 )
                                             }
