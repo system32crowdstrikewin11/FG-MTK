@@ -523,11 +523,16 @@ class FgOverlayService : Service() {
                 outHwBufs = null
             }
 
+            virtualDisplay?.setSurface(null)
             prevImage?.release()
             prevImage = null
             imageReader?.close()
             imageReader = null
             outRingIdx = 0
+            synchronized(presentLock) {
+                lastMidPresentedNs = 0L
+                lastRealPresentedNs = 0L
+            }
 
             val initRes = FgNative.nativeInitSession(daemonHandle, capW, capH, outW, outH)
             if (initRes[0] != 0f) {
@@ -729,6 +734,15 @@ class FgOverlayService : Service() {
                         val hz = (1_000_000_000.0 / vsyncIntervalNs.coerceAtLeast(1L)).roundToInt()
                         val uTag = if (superRes && upscaleMode != 0) "SR-${upTag()}" else upTag()
                         maybeUpdateHud("$engTag+$uTag@${hz}Hz")
+                    } else {
+                        synchronized(presentLock) {
+                            clearPresentQueueLocked()
+                            presentQueue.addLast(QueuedFrame(null, currRef.retain(), false, 0L))
+                        }
+                        if (nowNs - fpsWindowStartNs >= 500_000_000L) {
+                            fpsWindowStartNs = nowNs
+                            updateHud("FG-MTK ERR | step=${resMid[0].toInt()}", Color.parseColor("#CC7A1C1C"))
+                        }
                     }
                 }
             } finally {
