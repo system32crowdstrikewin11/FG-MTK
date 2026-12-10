@@ -327,6 +327,13 @@ VKAPI_ATTR VkResult VKAPI_CALL hook_vkCreateDevice(
     LOAD_DEV_FN(getSwapchainImagesKHR, vkGetSwapchainImagesKHR);
     LOAD_DEV_FN(acquireNextImageKHR, vkAcquireNextImageKHR);
     LOAD_DEV_FN(queuePresentKHR, vkQueuePresentKHR);
+    LOAD_DEV_FN(createBuffer, vkCreateBuffer);
+    LOAD_DEV_FN(destroyBuffer, vkDestroyBuffer);
+    LOAD_DEV_FN(getBufferMemoryRequirements, vkGetBufferMemoryRequirements);
+    LOAD_DEV_FN(bindBufferMemory, vkBindBufferMemory);
+    LOAD_DEV_FN(mapMemory, vkMapMemory);
+    LOAD_DEV_FN(unmapMemory, vkUnmapMemory);
+    LOAD_DEV_FN(cmdClearColorImage, vkCmdClearColorImage);
     LOAD_DEV_FN(createImage, vkCreateImage);
     LOAD_DEV_FN(destroyImage, vkDestroyImage);
     LOAD_DEV_FN(getImageMemoryRequirements, vkGetImageMemoryRequirements);
@@ -515,7 +522,7 @@ VKAPI_ATTR VkResult VKAPI_CALL hook_vkQueuePresentKHR(VkQueue queue, const VkPre
             std::lock_guard<std::mutex> lk(qs->mtx);
             return d->fn.queuePresentKHR(queue, pPresentInfo);
         }
-        LOGI("FSR3 GPU pipeline ready (%ux%u, Mali-G615 compute)", sw->extent.width, sw->extent.height);
+        LOGI("FSR3 GPU pipeline ready (%ux%u, AMD FidelityFX OpticalFlow v1.1.4 + Mali-G615 wave16)", sw->extent.width, sw->extent.height);
     }
 
     // Update smoothed input frame interval

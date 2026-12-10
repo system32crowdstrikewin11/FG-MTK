@@ -106,8 +106,15 @@ jobs:
           mkdir -p app/src/main/assets
           cp build_ci/fgmtkd app/src/main/assets/fgmtkd
           cp models/ifnet_lite_480x270.fgbin app/src/main/assets/ifnet_lite_480x270.fgbin
-          glslangValidator -V --vn fsr3_flow_spv   layer/shaders/fsr3_flow.comp   -o layer/fsr3_flow.spv.h
-          glslangValidator -V --vn fsr3_interp_spv layer/shaders/fsr3_interp.comp -o layer/fsr3_interp.spv.h
+          FFX_FLAGS=(-V --target-env vulkan1.2 -S comp -DFFX_GPU=1 -DFFX_GLSL=1 -DFFX_OPTICALFLOW_OPTION_HDR_COLOR_INPUT=0 -Ithird_party/amd_ffx/gpu -Ithird_party/amd_ffx/gpu/opticalflow)
+          glslangValidator "${FFX_FLAGS[@]}" --vn ffx_of_prepare_luma_spv third_party/amd_ffx/shaders/opticalflow/ffx_opticalflow_prepare_luma_pass.glsl -o layer/ffx_of_prepare_luma.spv.h
+          glslangValidator "${FFX_FLAGS[@]}" --vn ffx_of_luma_pyramid_spv third_party/amd_ffx/shaders/opticalflow/ffx_opticalflow_compute_luminance_pyramid_pass.glsl -o layer/ffx_of_luma_pyramid.spv.h
+          glslangValidator "${FFX_FLAGS[@]}" --vn ffx_of_scd_hist_spv     third_party/amd_ffx/shaders/opticalflow/ffx_opticalflow_generate_scd_histogram_pass.glsl -o layer/ffx_of_scd_hist.spv.h
+          glslangValidator "${FFX_FLAGS[@]}" --vn ffx_of_scd_div_spv      third_party/amd_ffx/shaders/opticalflow/ffx_opticalflow_compute_scd_divergence_pass.glsl -o layer/ffx_of_scd_div.spv.h
+          glslangValidator "${FFX_FLAGS[@]}" --vn ffx_of_compute_v5_spv   third_party/amd_ffx/shaders/opticalflow/ffx_opticalflow_compute_optical_flow_advanced_pass_v5.glsl -o layer/ffx_of_compute_v5.spv.h
+          glslangValidator "${FFX_FLAGS[@]}" --vn ffx_of_filter_v5_spv    third_party/amd_ffx/shaders/opticalflow/ffx_opticalflow_filter_optical_flow_pass_v5.glsl -o layer/ffx_of_filter_v5.spv.h
+          glslangValidator "${FFX_FLAGS[@]}" --vn ffx_of_scale_v5_spv     third_party/amd_ffx/shaders/opticalflow/ffx_opticalflow_scale_optical_flow_advanced_pass_v5.glsl -o layer/ffx_of_scale_v5.spv.h
+          glslangValidator -V --target-env vulkan1.2 --vn fsr3_interp_spv layer/shaders/fsr3_interp.comp -o layer/fsr3_interp.spv.h
           "$CXX" -shared -fPIC -O3 -std=c++17 -static-libstdc++ -Wl,-z,max-page-size=16384 -Wl,--exclude-libs,ALL \
             -Ilayer layer/vk_layer_fgmtk_fsr3.cpp -o build_ci/libVkLayer_FGMTK_fsr3.so -llog
           readelf -d build_ci/libVkLayer_FGMTK_fsr3.so | grep NEEDED
