@@ -11,8 +11,19 @@ import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.animateColorAsState
+import androidx.compose.animation.core.FastOutSlowInEasing
+import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.tween
+import androidx.compose.animation.expandVertically
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.shrinkVertically
+import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -20,14 +31,15 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
-import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
@@ -40,12 +52,20 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.Path
+import androidx.compose.ui.graphics.StrokeCap
+import androidx.compose.ui.graphics.StrokeJoin
+import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.compose.ui.window.Dialog
+import androidx.compose.ui.window.DialogProperties
 import kotlin.concurrent.thread
 import kotlin.math.roundToInt
 import top.yukonga.miuix.kmp.basic.BasicComponent
@@ -60,14 +80,21 @@ import top.yukonga.miuix.kmp.theme.MiuixTheme
 import top.yukonga.miuix.kmp.theme.darkColorScheme
 import top.yukonga.miuix.kmp.theme.lightColorScheme
 
+private data class DropdownOption(
+    val title: String,
+    val subtitle: String,
+    val enabled: Boolean = true
+)
+
 class MainActivity : ComponentActivity() {
 
-    // 0 = FG + Upscaling (Official), 1 = FG Only, 2 = Upscale Only
+    // 0 = FG + Upscale, 1 = FG Only, 2 = Upscale Only
     private var runMode by mutableIntStateOf(0)
-    private var presetIdx by mutableIntStateOf(0) // 0 = Official, 1 = Perf, 2 = Quality, 3 = Custom
+    // 0 = Official, 1 = FG Only, 2 = Quality, 3 = Custom
+    private var presetIdx by mutableIntStateOf(0)
     private var useNpuFlow by mutableStateOf(true)
     private var upscaleAlgo by mutableIntStateOf(1) // 1 = SGSR v1, 2 = FSR 1
-    private var outCapDim by mutableIntStateOf(-1) // -1 = Auto Game Res, 0 = Native, 1920 = 1080p, 1600 = 900p
+    private var outCapDim by mutableIntStateOf(-1)  // -1 = Auto Game Res, 0 = Native, 1920 = 1080p, 1600 = 900p
     private var captureScale by mutableFloatStateOf(0.75f)
     private var sharpness by mutableFloatStateOf(0.55f)
     private var splitFsr by mutableStateOf(false)
@@ -76,7 +103,7 @@ class MainActivity : ComponentActivity() {
     private var overlayRunning by mutableStateOf(FgOverlayService.isRunning)
 
     private val logs = mutableStateListOf(
-        "Official: FG + Upscaling (MDLA 5.0 RIFE v4.17L + SGSR v1 · Auto Game Res)."
+        "Official: FG + Upscale (MDLA 5.0 RIFE v4.17L + SGSR v1 · Auto Game Res)."
     )
 
     private val projectionLauncher = registerForActivityResult(
@@ -84,10 +111,7 @@ class MainActivity : ComponentActivity() {
     ) { res ->
         if (res.resultCode == RESULT_OK && res.data != null) {
             val svcTargetMode = if (runMode == 2) 1 else 0
-            val svcUpscaleMode = when (runMode) {
-                1 -> 0
-                else -> upscaleAlgo
-            }
+            val svcUpscaleMode = if (runMode == 1) 0 else upscaleAlgo
             val svcScale = if (runMode == 1) 1.0f else captureScale
             val svcSharp = if (runMode == 1) 0f else sharpness
             val svcSplit = if (runMode == 1) false else splitFsr
@@ -105,7 +129,7 @@ class MainActivity : ComponentActivity() {
             }
             startForegroundService(svc)
             overlayRunning = true
-            appendLog("Started ${modeLabel(runMode)} · ${if (runMode == 2) "" else if (useNpuFlow) "NPU " else "GPU "}${if (runMode == 1) "" else if (upscaleAlgo == 1) "SGSR v1" else "FSR 1"}")
+            appendLog("Started ${modeLabel(runMode)} · ${pipelineTag()}")
         } else {
             appendLog("Screen capture cancelled")
         }
@@ -133,23 +157,40 @@ class MainActivity : ComponentActivity() {
     private fun modeLabel(mode: Int): String = when (mode) {
         1 -> "FG Only"
         2 -> "Upscale Only"
-        else -> "FG + Upscaling"
+        else -> "FG + Upscale"
+    }
+
+    private fun capLabel(cap: Int): String = when (cap) {
+        -1 -> "Auto (Game Res)"
+        0 -> "Native"
+        1920 -> "1080p Cap"
+        else -> "900p Cap"
+    }
+
+    private fun pipelineTag(): String {
+        val fg = if (useNpuFlow) "MDLA 5.0" else "GPU Flow"
+        val up = if (upscaleAlgo == 1) "SGSR v1" else "FSR 1"
+        return when (runMode) {
+            1 -> "$fg · 100% Native"
+            2 -> "$up · ${(captureScale * 100f).roundToInt()}% scale"
+            else -> "$fg + $up · ${(captureScale * 100f).roundToInt()}%"
+        }
     }
 
     private fun applyPreset(idx: Int) {
         presetIdx = idx
         when (idx) {
-            0 -> { // Official Recommended
+            0 -> {
                 runMode = 0; useNpuFlow = true; upscaleAlgo = 1
                 outCapDim = -1; captureScale = 0.75f; sharpness = 0.55f; splitFsr = false
                 appendLog("Profile: Official (FG + SGSR v1 · MDLA 5.0)")
             }
-            1 -> { // Performance (FG Only, zero upscaling)
+            1 -> {
                 runMode = 1; useNpuFlow = true; upscaleAlgo = 1
                 outCapDim = -1; captureScale = 1.0f; sharpness = 0f; splitFsr = false
                 appendLog("Profile: FG Only (MDLA 5.0 · 100% Native)")
             }
-            2 -> { // Quality (FG + FSR 1 at Native output)
+            2 -> {
                 runMode = 0; useNpuFlow = true; upscaleAlgo = 2
                 outCapDim = 0; captureScale = 0.80f; sharpness = 0.65f; splitFsr = false
                 appendLog("Profile: Quality (FG + FSR 1 · 80% -> Native)")
@@ -167,10 +208,52 @@ class MainActivity : ComponentActivity() {
     @Composable
     private fun FgMtkScreen(isDark: Boolean) {
         val context = LocalContext.current
-        val successColor = if (isDark) Color(0xFF30D158) else Color(0xFF28CD41)
-        val dangerColor = if (isDark) Color(0xFFFF453A) else Color(0xFFFF3B30)
-        val hasUpscale = runMode != 1
         val hasFg = runMode != 2
+        val hasUpscale = runMode != 1
+
+        val modeOptions = remember {
+            listOf(
+                DropdownOption("FG + Upscale", "2x frame gen with spatial upscaling"),
+                DropdownOption("FG Only", "Pure 2x frame gen · 100% native scale"),
+                DropdownOption("Upscale Only", "Spatial upscaling · 0 ms FG latency")
+            )
+        }
+        val presetOptions = remember {
+            listOf(
+                DropdownOption("Official", "MDLA 5.0 + SGSR v1 · Auto Game Res"),
+                DropdownOption("FG Only", "MDLA 5.0 · 100% native, zero upscaler"),
+                DropdownOption("Quality", "MDLA 5.0 + FSR 1 · 80% to Native"),
+                DropdownOption("Custom", "Manual engine configuration")
+            )
+        }
+        val flowOptions = remember {
+            listOf(
+                DropdownOption("MDLA 5.0 (NPU)", "RIFE v4.17L · clean motion, zero GPU load"),
+                DropdownOption("GPU Flow", "Mali-G615 block flow · low latency")
+            )
+        }
+        val capOptions = remember {
+            listOf(
+                DropdownOption("Auto (Game Res)", "Matches active game buffer resolution"),
+                DropdownOption("Native", "Full display panel resolution"),
+                DropdownOption("1080p Cap", "1920px long edge cap"),
+                DropdownOption("900p Cap", "1600px long edge cap")
+            )
+        }
+        val algoOptions = remember {
+            listOf(
+                DropdownOption("SGSR v1", "Fast 5-tap edge upscaler (~1.0-1.6 ms)"),
+                DropdownOption("FSR 1", "12-tap EASU + RCAS (sharper, heavier)"),
+                DropdownOption("FSR 3 (Soon)", "Offline VK_LAYER_FGMTK_fsr3 hook", enabled = false)
+            )
+        }
+
+        val capIdx = when (outCapDim) {
+            -1 -> 0
+            0 -> 1
+            1920 -> 2
+            else -> 3
+        }
 
         Scaffold(
             topBar = { TopAppBar(title = "FG-MTK") }
@@ -182,291 +265,153 @@ class MainActivity : ComponentActivity() {
                 contentPadding = PaddingValues(bottom = 28.dp)
             ) {
                 item(key = "hero") {
+                    HyperHeroBanner(
+                        runMode = runMode,
+                        overlayRunning = overlayRunning,
+                        headlineValue = if (runMode == 2) "60" else "120",
+                        headlineUnit = if (runMode == 2) "Hz  Upscale" else "Hz  2x FG",
+                        subtitle = if (overlayRunning) FgOverlayService.lastTelemetry else "${modeLabel(runMode)} | ${pipelineTag()}",
+                        onAction = {
+                            if (overlayRunning) {
+                                context.stopService(Intent(context, FgOverlayService::class.java))
+                                overlayRunning = false
+                                appendLog("Stopped. Last: ${FgOverlayService.lastTelemetry}")
+                            } else {
+                                startLiveOverlay(context)
+                            }
+                        }
+                    )
+                }
+
+                item(key = "mode_card") {
                     Card(
                         modifier = Modifier
                             .fillMaxWidth()
                             .padding(horizontal = 12.dp, vertical = 6.dp)
                     ) {
-                        Column(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .padding(16.dp)
+                        HyperDropdownRow(
+                            title = "Current mode",
+                            options = modeOptions,
+                            selectedIndex = runMode,
+                            isDark = isDark,
+                            onSelect = { idx ->
+                                runMode = idx
+                                presetIdx = 3
+                            }
+                        )
+                        HyperDropdownRow(
+                            title = "Profile",
+                            options = presetOptions,
+                            selectedIndex = presetIdx,
+                            isDark = isDark,
+                            onSelect = { idx ->
+                                if (idx < 3) applyPreset(idx) else presetIdx = 3
+                            }
+                        )
+                        AnimatedVisibility(
+                            visible = hasFg,
+                            enter = expandVertically(tween(220)) + fadeIn(tween(180)),
+                            exit = shrinkVertically(tween(200)) + fadeOut(tween(150))
                         ) {
-                            Row(
-                                verticalAlignment = Alignment.CenterVertically,
-                                modifier = Modifier.fillMaxWidth()
-                            ) {
-                                Box(
-                                    modifier = Modifier
-                                        .size(10.dp)
-                                        .clip(CircleShape)
-                                        .background(if (overlayRunning) successColor else MiuixTheme.colorScheme.primary)
-                                )
-                                Spacer(modifier = Modifier.width(12.dp))
-                                Column(modifier = Modifier.weight(1f)) {
-                                    Text(
-                                        text = if (overlayRunning) "Overlay Active" else "Ready",
-                                        fontSize = 17.sp,
-                                        fontWeight = FontWeight.Medium,
-                                        color = MiuixTheme.colorScheme.onSurface
-                                    )
-                                    Spacer(modifier = Modifier.height(2.dp))
-                                    Text(
-                                        text = if (overlayRunning) FgOverlayService.lastTelemetry else "${modeLabel(runMode)} · Dimensity 8300",
-                                        fontSize = 13.sp,
-                                        color = MiuixTheme.colorScheme.onSurfaceVariantSummary
-                                    )
-                                }
-                            }
-
-                            Spacer(modifier = Modifier.height(14.dp))
-
-                            Box(
-                                contentAlignment = Alignment.Center,
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .clip(RoundedCornerShape(14.dp))
-                                    .background(if (overlayRunning) dangerColor else MiuixTheme.colorScheme.primary)
-                                    .clickable {
-                                        if (overlayRunning) {
-                                            context.stopService(Intent(context, FgOverlayService::class.java))
-                                            overlayRunning = false
-                                            appendLog("Stopped. Last: ${FgOverlayService.lastTelemetry}")
-                                        } else {
-                                            startLiveOverlay(context)
-                                        }
-                                    }
-                                    .padding(vertical = 13.dp)
-                            ) {
-                                Text(
-                                    text = if (overlayRunning) "Stop 120Hz Overlay" else "Start 120Hz Overlay",
-                                    fontSize = 15.sp,
-                                    fontWeight = FontWeight.Medium,
-                                    color = Color.White
-                                )
-                            }
-                        }
-                    }
-                }
-
-                item(key = "mode") {
-                    SmallTitle(text = "Mode & Profile")
-                    Card(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .padding(horizontal = 12.dp)
-                    ) {
-                        val modeNames = listOf("FG + Upscale", "FG Only", "Upscale Only")
-                        modeNames.forEachIndexed { idx, label ->
-                            BasicComponent(
-                                title = label,
-                                summary = when (idx) {
-                                    0 -> "2x frame interpolation with spatial upscaling"
-                                    1 -> "Pure 2x frame interpolation at 100% native scale"
-                                    else -> "Spatial upscaling only (0 ms frame-gen latency)"
-                                },
-                                rightActions = {
-                                    Text(
-                                        text = if (runMode == idx) "Active" else "",
-                                        fontSize = 13.sp,
-                                        fontWeight = FontWeight.Medium,
-                                        color = MiuixTheme.colorScheme.primary
-                                    )
-                                },
-                                modifier = Modifier.clickable {
-                                    runMode = idx
+                            HyperDropdownRow(
+                                title = "Flow engine",
+                                options = flowOptions,
+                                selectedIndex = if (useNpuFlow) 0 else 1,
+                                isDark = isDark,
+                                onSelect = { idx ->
+                                    useNpuFlow = (idx == 0)
                                     presetIdx = 3
                                 }
                             )
                         }
-                        val presetNames = listOf("Official", "Perf", "Quality", "Custom")
-                        BasicComponent(
-                            title = "Preset",
-                            summary = presetNames[presetIdx],
-                            rightActions = {
-                                Text(
-                                    text = "Cycle ›",
-                                    fontSize = 13.5.sp,
-                                    fontWeight = FontWeight.Medium,
-                                    color = MiuixTheme.colorScheme.primary
-                                )
-                            },
-                            modifier = Modifier.clickable {
-                                val next = (presetIdx + 1) % 4
-                                if (next < 3) applyPreset(next) else presetIdx = 3
+                        HyperDropdownRow(
+                            title = "Output resolution",
+                            options = capOptions,
+                            selectedIndex = capIdx,
+                            isDark = isDark,
+                            onSelect = { idx ->
+                                outCapDim = when (idx) {
+                                    0 -> -1
+                                    1 -> 0
+                                    2 -> 1920
+                                    else -> 1600
+                                }
+                                presetIdx = 3
                             }
                         )
                     }
                 }
 
-                if (hasFg) {
-                    item(key = "fg_engine") {
-                        SmallTitle(text = "Frame Generation")
-                        Card(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .padding(horizontal = 12.dp)
-                        ) {
-                            BasicComponent(
-                                title = "Flow Engine",
-                                summary = if (useNpuFlow) "MDLA 5.0 NPU (RIFE v4.17L · clean, no artifacts)" else "GPU Flow (smooth, slight edge artifacts)",
-                                rightActions = {
-                                    Text(
-                                        text = if (useNpuFlow) "MDLA 5.0" else "GPU",
-                                        fontSize = 13.5.sp,
-                                        fontWeight = FontWeight.Medium,
-                                        color = MiuixTheme.colorScheme.primary
-                                    )
-                                },
-                                modifier = Modifier.clickable {
-                                    useNpuFlow = !useNpuFlow
-                                    presetIdx = 3
-                                }
-                            )
-                            val capLabel = when (outCapDim) {
-                                -1 -> "Auto (Game Res)"
-                                0 -> "Native"
-                                1920 -> "1080p Cap"
-                                else -> "900p Cap"
-                            }
-                            BasicComponent(
-                                title = "Output Resolution",
-                                summary = "Target output cap for frame synthesis",
-                                rightActions = {
-                                    Text(
-                                        text = capLabel,
-                                        fontSize = 13.5.sp,
-                                        fontWeight = FontWeight.Medium,
-                                        color = MiuixTheme.colorScheme.primary
-                                    )
-                                },
-                                modifier = Modifier.clickable {
-                                    outCapDim = when (outCapDim) { -1 -> 0; 0 -> 1920; 1920 -> 1600; else -> -1 }
-                                    presetIdx = 3
-                                }
-                            )
-                        }
-                    }
-                }
-
-                if (hasUpscale) {
-                    item(key = "upscale") {
-                        SmallTitle(text = "Upscaling")
-                        Card(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .padding(horizontal = 12.dp)
-                        ) {
-                            val algoLabel = if (upscaleAlgo == 1) "SGSR v1" else "FSR 1"
-                            BasicComponent(
-                                title = "Algorithm",
-                                summary = if (upscaleAlgo == 1) "Fast 5-tap edge-directed upscaler + RCAS" else "12-tap EASU edge reconstruction + RCAS",
-                                rightActions = {
-                                    Text(
-                                        text = algoLabel,
-                                        fontSize = 13.5.sp,
-                                        fontWeight = FontWeight.Medium,
-                                        color = MiuixTheme.colorScheme.primary
-                                    )
-                                },
-                                modifier = Modifier.clickable {
-                                    upscaleAlgo = if (upscaleAlgo == 1) 2 else 1
-                                    presetIdx = 3
-                                }
-                            )
-                            BasicComponent(
-                                title = "FSR 3 (Offline Vulkan Hook)",
-                                summary = "Planned next via VK_LAYER_FGMTK_fsr3 for offline Vulkan games",
-                                rightActions = {
-                                    Text(
-                                        text = "Next",
-                                        fontSize = 13.sp,
-                                        color = MiuixTheme.colorScheme.onSurfaceVariantSummary
-                                    )
-                                }
-                            )
-
-                            Column(
+                item(key = "upscaling_section") {
+                    AnimatedVisibility(
+                        visible = hasUpscale,
+                        enter = expandVertically(tween(240)) + fadeIn(tween(200)),
+                        exit = shrinkVertically(tween(200)) + fadeOut(tween(160))
+                    ) {
+                        Column {
+                            SmallTitle(text = "Upscaling")
+                            Card(
                                 modifier = Modifier
                                     .fillMaxWidth()
-                                    .padding(horizontal = 16.dp, vertical = 12.dp)
+                                    .padding(horizontal = 12.dp)
                             ) {
-                                Row(
-                                    verticalAlignment = Alignment.CenterVertically,
-                                    modifier = Modifier.fillMaxWidth()
-                                ) {
-                                    Text(
-                                        text = "Render Scale",
-                                        fontSize = 15.sp,
-                                        fontWeight = FontWeight.Medium,
-                                        color = MiuixTheme.colorScheme.onSurface,
-                                        modifier = Modifier.weight(1f)
-                                    )
-                                    Text(
-                                        text = "${(captureScale * 100f).roundToInt()}%",
-                                        fontSize = 13.5.sp,
-                                        fontWeight = FontWeight.Medium,
-                                        color = MiuixTheme.colorScheme.primary
-                                    )
-                                }
-                                Slider(
+                                HyperDropdownRow(
+                                    title = "Upscaler",
+                                    options = algoOptions,
+                                    selectedIndex = if (upscaleAlgo == 1) 0 else 1,
+                                    isDark = isDark,
+                                    onSelect = { idx ->
+                                        if (idx == 0 || idx == 1) {
+                                            upscaleAlgo = idx + 1
+                                            presetIdx = 3
+                                        }
+                                    }
+                                )
+
+                                HyperSliderRow(
+                                    title = "Render scale",
+                                    summary = "Input capture scale before spatial upscaling",
+                                    valueText = "${(captureScale * 100f).roundToInt()}%",
                                     progress = ((captureScale - 0.50f) / 0.50f).coerceIn(0f, 1f),
                                     onProgressChange = { p ->
                                         captureScale = (0.50f + p * 0.50f).coerceIn(0.50f, 1.0f)
                                         presetIdx = 3
-                                    },
-                                    modifier = Modifier.padding(top = 8.dp)
+                                    }
                                 )
-                            }
 
-                            Column(
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .padding(horizontal = 16.dp, vertical = 12.dp)
-                            ) {
-                                Row(
-                                    verticalAlignment = Alignment.CenterVertically,
-                                    modifier = Modifier.fillMaxWidth()
-                                ) {
-                                    Text(
-                                        text = "RCAS Sharpness",
-                                        fontSize = 15.sp,
-                                        fontWeight = FontWeight.Medium,
-                                        color = MiuixTheme.colorScheme.onSurface,
-                                        modifier = Modifier.weight(1f)
-                                    )
-                                    Text(
-                                        text = if (sharpness <= 0.005f) "OFF" else "${(sharpness * 100f).roundToInt()}%",
-                                        fontSize = 13.5.sp,
-                                        fontWeight = FontWeight.Medium,
-                                        color = MiuixTheme.colorScheme.primary
-                                    )
-                                }
-                                Slider(
+                                HyperSliderRow(
+                                    title = "RCAS sharpness",
+                                    summary = "Contrast-adaptive edge sharpening pass",
+                                    valueText = if (sharpness <= 0.005f) "Off" else "${(sharpness * 100f).roundToInt()}%",
                                     progress = sharpness,
-                                    onProgressChange = { p -> sharpness = p.coerceIn(0f, 1f); presetIdx = 3 },
-                                    modifier = Modifier.padding(top = 8.dp)
-                                )
-                            }
-
-                            Box(
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .clickable {
-                                        splitFsr = !splitFsr
+                                    onProgressChange = { p ->
+                                        sharpness = p.coerceIn(0f, 1f)
                                         presetIdx = 3
                                     }
-                            ) {
-                                BasicComponent(
-                                    title = "Split A/B Wipe",
-                                    summary = "Left = Raw · Right = Upscaled",
-                                    rightActions = {
-                                        Switch(
-                                            checked = splitFsr,
-                                            onCheckedChange = { splitFsr = it; presetIdx = 3 }
-                                        )
-                                    }
                                 )
+
+                                Box(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .clickable {
+                                            splitFsr = !splitFsr
+                                            presetIdx = 3
+                                        }
+                                ) {
+                                    BasicComponent(
+                                        title = "Split A/B wipe",
+                                        summary = "Left = Raw capture · Right = Upscaled",
+                                        rightActions = {
+                                            Switch(
+                                                checked = splitFsr,
+                                                onCheckedChange = { checked ->
+                                                    splitFsr = checked
+                                                    presetIdx = 3
+                                                }
+                                            )
+                                        }
+                                    )
+                                }
                             }
                         }
                     }
@@ -486,14 +431,24 @@ class MainActivity : ComponentActivity() {
                         ) {
                             BasicComponent(
                                 title = "Zero-Copy Benchmark",
-                                summary = "1440x810 -> 1080p loop test",
+                                summary = "1440x810 -> 1080p MDLA / GPU loop",
                                 rightActions = {
-                                    Text(
-                                        text = if (selfTesting) "Running" else "Run ›",
-                                        fontSize = 13.5.sp,
-                                        fontWeight = FontWeight.Medium,
-                                        color = MiuixTheme.colorScheme.primary
-                                    )
+                                    Row(
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.spacedBy(4.dp)
+                                    ) {
+                                        Text(
+                                            text = if (selfTesting) "Running" else "Run",
+                                            fontSize = 13.5.sp,
+                                            fontWeight = FontWeight.Medium,
+                                            color = MiuixTheme.colorScheme.primary
+                                        )
+                                        Text(
+                                            text = "›",
+                                            fontSize = 20.sp,
+                                            color = MiuixTheme.colorScheme.onSurfaceVariantSummary
+                                        )
+                                    }
                                 }
                             )
                         }
@@ -514,7 +469,9 @@ class MainActivity : ComponentActivity() {
     private fun startLiveOverlay(context: Context) {
         if (!Settings.canDrawOverlays(context)) {
             appendLog("Grant 'Display over other apps' permission first.")
-            context.startActivity(Intent(Settings.ACTION_MANAGE_OVERLAY_PERMISSION, Uri.parse("package:${context.packageName}")))
+            context.startActivity(
+                Intent(Settings.ACTION_MANAGE_OVERLAY_PERMISSION, Uri.parse("package:${context.packageName}"))
+            )
             return
         }
         val mpm = context.getSystemService(Context.MEDIA_PROJECTION_SERVICE) as MediaProjectionManager
@@ -543,7 +500,7 @@ class MainActivity : ComponentActivity() {
                 val b1 = HardwareBuffer.create(inW, inH, HardwareBuffer.RGBA_8888, 1, usage)
                 val bO = HardwareBuffer.create(outW, outH, HardwareBuffer.RGBA_8888, 1, usage)
 
-                val stepMode = when (runMode) { 1 -> 0; else -> upscaleAlgo }
+                val stepMode = if (runMode == 1) 0 else upscaleAlgo
                 val stepFlags = (if (useNpuFlow && runMode != 2) FgOverlayService.FLAG_USE_NPU_FLOW else 0) or
                     FgOverlayService.packUpscaleBits(stepMode)
                 repeat(15) { FgNative.nativeStepBuffers(handle, b0, b1, bO, sharpness, stepFlags) }
@@ -567,5 +524,324 @@ class MainActivity : ComponentActivity() {
                 runOnUiThread { selfTesting = false }
             }
         }
+    }
+}
+
+@Composable
+private fun HyperHeroBanner(
+    runMode: Int,
+    overlayRunning: Boolean,
+    headlineValue: String,
+    headlineUnit: String,
+    subtitle: String,
+    onAction: () -> Unit
+) {
+    // HyperOS Battery card color-morphing: Green (Balanced/FG+Up), Blue (Performance/FG Only), Amber (Upscale Only)
+    val targetFill = when (runMode) {
+        1 -> Color(0xFF2574F5)
+        2 -> Color(0xFFE59B1A)
+        else -> Color(0xFF1DB954)
+    }
+    val targetTrack = when (runMode) {
+        1 -> Color(0xFF0E2954)
+        2 -> Color(0xFF472D06)
+        else -> Color(0xFF0A3B1B)
+    }
+    val targetFraction = when {
+        overlayRunning -> 1.0f
+        runMode == 1 -> 0.72f
+        runMode == 2 -> 0.56f
+        else -> 0.82f
+    }
+
+    val fillColor by animateColorAsState(
+        targetValue = targetFill,
+        animationSpec = tween(durationMillis = 360, easing = FastOutSlowInEasing),
+        label = "heroFill"
+    )
+    val trackColor by animateColorAsState(
+        targetValue = targetTrack,
+        animationSpec = tween(durationMillis = 360, easing = FastOutSlowInEasing),
+        label = "heroTrack"
+    )
+    val fillFraction by animateFloatAsState(
+        targetValue = targetFraction,
+        animationSpec = tween(durationMillis = 420, easing = FastOutSlowInEasing),
+        label = "heroFraction"
+    )
+
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(horizontal = 12.dp, vertical = 6.dp),
+        verticalArrangement = Arrangement.spacedBy(10.dp)
+    ) {
+        Box(
+            modifier = Modifier
+                .fillMaxWidth()
+                .height(108.dp)
+                .clip(RoundedCornerShape(18.dp))
+                .background(trackColor)
+        ) {
+            Box(
+                modifier = Modifier
+                    .fillMaxHeight()
+                    .fillMaxWidth(fillFraction)
+                    .background(fillColor)
+            )
+            Column(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .padding(horizontal = 20.dp, vertical = 16.dp),
+                verticalArrangement = Arrangement.SpaceBetween
+            ) {
+                Row(
+                    verticalAlignment = Alignment.Bottom,
+                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    Text(
+                        text = headlineValue,
+                        fontSize = 36.sp,
+                        fontWeight = FontWeight.Medium,
+                        color = Color.White,
+                        lineHeight = 38.sp
+                    )
+                    Text(
+                        text = headlineUnit,
+                        fontSize = 14.sp,
+                        fontWeight = FontWeight.Normal,
+                        color = Color.White.copy(alpha = 0.92f),
+                        modifier = Modifier.padding(bottom = 5.dp)
+                    )
+                }
+                Text(
+                    text = subtitle,
+                    fontSize = 12.5.sp,
+                    color = Color.White.copy(alpha = 0.86f),
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
+            }
+        }
+
+        val btnBg by animateColorAsState(
+            targetValue = if (overlayRunning) Color(0xFFFF453A) else fillColor,
+            animationSpec = tween(300),
+            label = "btnColor"
+        )
+        Box(
+            contentAlignment = Alignment.Center,
+            modifier = Modifier
+                .fillMaxWidth()
+                .clip(RoundedCornerShape(14.dp))
+                .background(btnBg)
+                .clickable(onClick = onAction)
+                .padding(vertical = 13.dp)
+        ) {
+            Text(
+                text = if (overlayRunning) "Stop 120Hz Overlay" else "Start 120Hz Overlay",
+                fontSize = 15.sp,
+                fontWeight = FontWeight.Medium,
+                color = Color.White
+            )
+        }
+    }
+}
+
+@Composable
+private fun HyperDropdownRow(
+    title: String,
+    options: List<DropdownOption>,
+    selectedIndex: Int,
+    isDark: Boolean,
+    onSelect: (Int) -> Unit
+) {
+    var expanded by remember { mutableStateOf(false) }
+    val current = options.getOrNull(selectedIndex)?.title ?: ""
+
+    Box(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clickable { expanded = true }
+    ) {
+        BasicComponent(
+            title = title,
+            rightActions = {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    Text(
+                        text = current,
+                        fontSize = 13.5.sp,
+                        color = MiuixTheme.colorScheme.onSurfaceVariantSummary
+                    )
+                    DoubleChevronIcon(color = MiuixTheme.colorScheme.onSurfaceVariantSummary)
+                }
+            }
+        )
+    }
+
+    if (expanded) {
+        Dialog(
+            onDismissRequest = { expanded = false },
+            properties = DialogProperties(usePlatformDefaultWidth = false)
+        ) {
+            Box(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .background(Color.Black.copy(alpha = 0.42f))
+                    .clickable(
+                        interactionSource = remember { MutableInteractionSource() },
+                        indication = null
+                    ) { expanded = false }
+                    .padding(horizontal = 18.dp),
+                contentAlignment = Alignment.CenterEnd
+            ) {
+                val menuBg = if (isDark) Color(0xFF222429) else Color(0xFFFFFFFF)
+                val primary = MiuixTheme.colorScheme.primary
+                Column(
+                    modifier = Modifier
+                        .widthIn(min = 228.dp, max = 280.dp)
+                        .clip(RoundedCornerShape(18.dp))
+                        .background(menuBg)
+                        .clickable(
+                            interactionSource = remember { MutableInteractionSource() },
+                            indication = null
+                        ) {}
+                        .padding(vertical = 6.dp)
+                ) {
+                    options.forEachIndexed { idx, opt ->
+                        val selected = idx == selectedIndex
+                        val rowBg = if (selected) primary.copy(alpha = 0.14f) else Color.Transparent
+                        val titleColor = when {
+                            !opt.enabled -> MiuixTheme.colorScheme.onSurfaceVariantSummary.copy(alpha = 0.45f)
+                            selected -> primary
+                            else -> MiuixTheme.colorScheme.onSurface
+                        }
+                        val subColor = when {
+                            !opt.enabled -> MiuixTheme.colorScheme.onSurfaceVariantSummary.copy(alpha = 0.38f)
+                            selected -> primary.copy(alpha = 0.85f)
+                            else -> MiuixTheme.colorScheme.onSurfaceVariantSummary
+                        }
+
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .background(rowBg)
+                                .clickable(enabled = opt.enabled) {
+                                    expanded = false
+                                    onSelect(idx)
+                                }
+                                .padding(horizontal = 18.dp, vertical = 12.dp)
+                        ) {
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text(
+                                    text = opt.title,
+                                    fontSize = 15.sp,
+                                    fontWeight = if (selected) FontWeight.Medium else FontWeight.Normal,
+                                    color = titleColor
+                                )
+                                Spacer(modifier = Modifier.height(2.dp))
+                                Text(
+                                    text = opt.subtitle,
+                                    fontSize = 12.sp,
+                                    color = subColor
+                                )
+                            }
+                            if (selected) {
+                                Spacer(modifier = Modifier.width(10.dp))
+                                CheckmarkIcon(color = primary)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun HyperSliderRow(
+    title: String,
+    summary: String,
+    valueText: String,
+    progress: Float,
+    onProgressChange: (Float) -> Unit
+) {
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(horizontal = 16.dp, vertical = 12.dp)
+    ) {
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            modifier = Modifier.fillMaxWidth()
+        ) {
+            Text(
+                text = title,
+                fontSize = 15.sp,
+                fontWeight = FontWeight.Medium,
+                color = MiuixTheme.colorScheme.onSurface,
+                modifier = Modifier.weight(1f)
+            )
+            Text(
+                text = valueText,
+                fontSize = 13.5.sp,
+                fontWeight = FontWeight.Medium,
+                color = MiuixTheme.colorScheme.primary
+            )
+        }
+        Spacer(modifier = Modifier.height(2.dp))
+        Text(
+            text = summary,
+            fontSize = 12.5.sp,
+            color = MiuixTheme.colorScheme.onSurfaceVariantSummary
+        )
+        Slider(
+            progress = progress,
+            onProgressChange = onProgressChange,
+            modifier = Modifier.padding(top = 8.dp)
+        )
+    }
+}
+
+@Composable
+private fun DoubleChevronIcon(color: Color) {
+    Canvas(modifier = Modifier.size(12.dp)) {
+        val w = size.width
+        val h = size.height
+        val stroke = Stroke(width = 1.6.dp.toPx(), cap = StrokeCap.Round, join = StrokeJoin.Round)
+        val up = Path().apply {
+            moveTo(w * 0.22f, h * 0.40f)
+            lineTo(w * 0.50f, h * 0.14f)
+            lineTo(w * 0.78f, h * 0.40f)
+        }
+        val down = Path().apply {
+            moveTo(w * 0.22f, h * 0.60f)
+            lineTo(w * 0.50f, h * 0.86f)
+            lineTo(w * 0.78f, h * 0.60f)
+        }
+        drawPath(up, color, style = stroke)
+        drawPath(down, color, style = stroke)
+    }
+}
+
+@Composable
+private fun CheckmarkIcon(color: Color) {
+    Canvas(modifier = Modifier.size(16.dp)) {
+        val w = size.width
+        val h = size.height
+        val path = Path().apply {
+            moveTo(w * 0.16f, h * 0.54f)
+            lineTo(w * 0.40f, h * 0.78f)
+            lineTo(w * 0.86f, h * 0.24f)
+        }
+        drawPath(
+            path = path,
+            color = color,
+            style = Stroke(width = 2.dp.toPx(), cap = StrokeCap.Round, join = StrokeJoin.Round)
+        )
     }
 }
