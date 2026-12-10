@@ -1,4 +1,7 @@
 package com.fgmtk.app
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.layout.heightIn
 
 import android.content.Context
 import android.content.Intent
@@ -117,9 +120,12 @@ class MainActivity : ComponentActivity() {
 
     private var selfTesting by mutableStateOf(false)
     private var overlayRunning by mutableStateOf(FgOverlayService.isRunning)
-    private var fsr3TargetIdx by mutableIntStateOf(0)
-    private var fsr3BackendIdx by mutableIntStateOf(0) // 0 = Mali-G615 GPU, 1 = MDLA 5.0 NPU
-    private var fsr3AttachedPkg by mutableStateOf("")
+    private var moduleStatus by mutableStateOf(ModuleStatus(false, false, false))
+    private var scannedApps by mutableStateOf<List<ScannedAppInfo>>(emptyList())
+    private var targetConfigs by mutableStateOf>(emptyMap())
+    private var selectedTargetPkg by mutableStateOf("*")
+    private var editorCfg by mutableStateOf(AppTargetConfig("*"))
+    private var scanningApps by mutableStateOf(false)
 
     private val logs = mutableStateListOf(
         "Official: FG + Upscale (MDLA 5.0 RIFE v4.17L + SGSR v1 · Auto Game Res)."
@@ -173,7 +179,31 @@ class MainActivity : ComponentActivity() {
     override fun onResume() {
         super.onResume()
         overlayRunning = FgOverlayService.isRunning
-        thread { val cur = Fsr3HookManager.currentTarget(); runOnUiThread { fsr3AttachedPkg = cur } }
+        refreshZygiskManager(rescanApps = scannedApps.isEmpty())
+    }
+
+    private fun refreshZygiskManager(rescanApps: Boolean) {
+        if (rescanApps) scanningApps = true
+        thread {
+            val st = ZygiskConfigManager.checkStatus()
+            val cfgs = ZygiskConfigManager.readTargets()
+            val apps = if (rescanApps) ZygiskConfigManager.scanInstalledApps(this) else scannedApps
+            runOnUiThread {
+                moduleStatus = st
+                targetConfigs = cfgs
+                if (rescanApps) {
+                    scannedApps = apps
+                    scanningApps = false
+                }
+                val activePkg = if (selectedTargetPkg == "*" && cfgs.keys.any { it != "*" }) {
+                    cfgs.keys.first { it != "*" }
+                } else {
+                    selectedTargetPkg
+                }
+                selectedTargetPkg = activePkg
+                editorCfg = cfgs[activePkg] ?: AppTargetConfig(packageName = activePkg, enabled = activePkg != "*")
+            }
+        }
     }
 
     private fun modeLabel(mode: Int): String = when (mode) {
@@ -515,89 +545,368 @@ class MainActivity : ComponentActivity() {
                     }
 
                     
-                    item(key = "fsr3_offline") {
-                        val fsr3Targets = remember {
+                    item(key = "zygisk_mgr") {
+                        val globalCfg = targetConfigs["*"]
+                        val globalOn = globalCfg?.enabled == true
+                        val configuredCount = targetConfigs.values.count { it.packageName != "*" && it.enabled }
+                        val selApp = scannedApps.firstOrNull { it.packageName == selectedTargetPkg }
+                        val isSaved = targetConfigs.containsKey(selectedTargetPkg)
+
+                        val statusText = when {
+                            moduleStatus.layerMounted -> "Active"
+                            moduleStatus.moduleInstalled -> "Reboot"
+                            else -> "Not Flashed"
+                        }
+                        val statusColor = when {
+                            moduleStatus.layerMounted -> Color(0xFF30D158)
+                            moduleStatus.moduleInstalled -> Color(0xFFFF9F0A)
+                            else -> Color(0xFFFF453A)
+                        }
+
+                        val appPickerOptions = remember(scannedApps, targetConfigs) {
+                            val list = ArrayList<DropdownOption>()
+                            list.add(
+                                DropdownOption(
+                                    title = "Global Default (*)",
+                                    subtitle = if (targetConfigs["*"]?.enabled == true) "ON · Applies to all non-system apps" else "OFF · Fallback profile for Global Mode"
+                                )
+                            )
+                            val sortedApps = scannedApps.sortedWith(
+                                compareByDescending<ScannedAppInfo> { targetConfigs[it.packageName]?.enabled == true }
+                                    .thenByDescending { targetConfigs.containsKey(it.packageName) }
+                                    .thenByDescending { it.isGame }
+                                    .thenBy { it.appLabel.lowercase() }
+                            )
+                            for (a in sortedApps) {
+                                val cfg = targetConfigs[a.packageName]
+                                val tag = when {
+                                    cfg == null -> ""
+                                    cfg.enabled -> "[ON] "
+                                    else -> "[OFF] "
+                                }
+                                val libHint = a.detectedLibs.firstOrNull() ?: if (a.isGame) "Game" else "App"
+                                list.add(DropdownOption("$tag${a.appLabel}", "${a.packageName} · $libHint"))
+                            }
+                            list
+                        }
+                        val appPickerPkgs = remember(scannedApps, targetConfigs) {
+                            val pkgs = ArrayList<String>()
+                            pkgs.add("*")
+                            scannedApps.sortedWith(
+                                compareByDescending<ScannedAppInfo> { targetConfigs[it.packageName]?.enabled == true }
+                                    .thenByDescending { targetConfigs.containsKey(it.packageName) }
+                                    .thenByDescending { it.isGame }
+                                    .thenBy { it.appLabel.lowercase() }
+                            ).forEach { pkgs.add(it.packageName) }
+                            pkgs
+                        }
+                        val curAppIdx = appPickerPkgs.indexOf(selectedTargetPkg).coerceAtLeast(0)
+
+                        val apiValues = remember(selApp) {
+                            val vals = ArrayList<String>()
+                            vals.add("vulkan")
+                            vals.add("auto")
+                            vals.add("opengl")
+                            selApp?.detectedLibs?.take(4)?.forEach { lib -> vals.add(lib) }
+                            vals
+                        }
+                        val apiOptions = remember(selApp) {
+                            val opts = ArrayList<DropdownOption>()
+                            opts.add(DropdownOption("Vulkan (Recommended)", "VK_LAYER_FGMTK_fsr3 · AMD FidelityFX OpticalFlow"))
+                            opts.add(DropdownOption("Auto", "Attach Vulkan swapchain automatically"))
+                            opts.add(DropdownOption("OpenGL ES (Next Update)", "Queued for eglSwapBuffers hook"))
+                            selApp?.detectedLibs?.take(4)?.forEach { lib ->
+                                opts.add(DropdownOption("(Lib) $lib", "Detected native library in ${selApp.appLabel}"))
+                            }
+                            opts
+                        }
+                        val curApiIdx = apiValues.indexOf(editorCfg.api).coerceAtLeast(0)
+
+                        val backendValues = listOf("gpu", "npu")
+                        val backendOptions = remember {
                             listOf(
-                                DropdownOption("Minecraft Bedrock", "com.mojang.minecraftpe (Vulkan)"),
-                                DropdownOption("MojoLauncher (Java)", "git.artdeell.mojo (Zink / Vulkan)"),
-                                DropdownOption("PojavLauncher (Java)", "net.kdt.pojavlaunch (Zink / Vulkan)")
+                                DropdownOption("GPU (Recommended)", "Mali-G615 in-process AMD OpticalFlow + warp"),
+                                DropdownOption("MDLA 5.0 NPU (WIP)", "Falls back to Mali-G615 GPU when unavailable")
                             )
                         }
-                        val fsr3Pkgs = remember {
-                            listOf("com.mojang.minecraftpe", "git.artdeell.mojo", "net.kdt.pojavlaunch")
-                        }
-                        val fsr3Backends = remember {
+                        val curBackendIdx = backendValues.indexOf(editorCfg.backend).coerceAtLeast(0)
+
+                        val presetValues = listOf("60to120", "45to90", "40to120", "30to60", "auto")
+                        val presetOptions = remember {
                             listOf(
-                                DropdownOption("Mali-G615 GPU", "Native FSR 3 compute optical flow + warp"),
-                                DropdownOption("MDLA 5.0 NPU (WIP)", "Hybrid NPU flow bridge (falls back to GPU)")
+                                DropdownOption("60fps -> 120fps", "Half-RR 16.67 ms input cap (Recommended)"),
+                                DropdownOption("45fps -> 90fps", "22.22 ms input cap"),
+                                DropdownOption("40fps -> 120fps", "25.00 ms input cap"),
+                                DropdownOption("30fps -> 60fps", "33.33 ms input cap"),
+                                DropdownOption("Auto Uncapped", "Dynamic pacing within FPS threshold")
                             )
                         }
-                        val attached = fsr3AttachedPkg.isNotEmpty()
-                        SmallTitle(text = "Offline FSR 3 Vulkan Hook")
+                        val curPresetIdx = presetValues.indexOf(editorCfg.preset).coerceAtLeast(0)
+
+                        val presentValues = listOf("fifo", "mailbox", "app")
+                        val presentOptions = remember {
+                            listOf(
+                                DropdownOption("FIFO (Hard Vsync)", "Prevents frame skipping (Recommended)"),
+                                DropdownOption("Mailbox", "Lowest latency, may drop synth frames"),
+                                DropdownOption("Application Controlled", "Keep game default VkPresentModeKHR")
+                            )
+                        }
+                        val curPresentIdx = presentValues.indexOf(editorCfg.present).coerceAtLeast(0)
+
+                        val threshPairs = listOf(22 to 105, 30 to 110, 15 to 115, 10 to 240)
+                        val threshOptions = remember {
+                            listOf(
+                                DropdownOption("22 - 105 FPS (Default)", "Bypass when FPS is too low or already ~120"),
+                                DropdownOption("30 - 110 FPS (Strict)", "Avoids artifacts during heavy drops"),
+                                DropdownOption("15 - 115 FPS (Wide)", "Keep frame gen active across wider FPS"),
+                                DropdownOption("Disabled (Always On)", "10 - 240 FPS range")
+                            )
+                        }
+                        val curThreshIdx = threshPairs.indexOfFirst { it.first == editorCfg.minFps && it.second == editorCfg.maxFps }.coerceAtLeast(0)
+
+                        val sharpVals = listOf(0.0f, 0.25f, 0.50f, 0.75f, 1.0f)
+                        val sharpOptions = remember {
+                            listOf(
+                                DropdownOption("Off (0%)", "Pure optical-flow interpolation"),
+                                DropdownOption("Low (25%)", "Subtle RCAS edge crispness (Default)"),
+                                DropdownOption("Medium (50%)", "Balanced sharpening"),
+                                DropdownOption("High (75%)", "Strong edge enhancement"),
+                                DropdownOption("Max (100%)", "Maximum RCAS sharpening")
+                            )
+                        }
+                        val curSharpIdx = sharpVals.indices.minByOrNull { kotlin.math.abs(sharpVals[it] - editorCfg.sharpen) } ?: 1
+
+                        SmallTitle(text = "In-Process Frame Gen (ReZygisk)")
                         Card(
                             modifier = Modifier
                                 .fillMaxWidth()
                                 .padding(horizontal = 12.dp)
                         ) {
-                            HyperDropdownRow(
-                                title = "Target offline app",
-                                value = fsr3Targets[fsr3TargetIdx].title,
-                                summary = if (attached) "Attached: $fsr3AttachedPkg" else "Offline single-player Vulkan apps only",
-                                onClick = {
-                                    openMenu(fsr3Targets, fsr3TargetIdx) { idx -> fsr3TargetIdx = idx }
-                                }
-                            )
-                            HyperDropdownRow(
-                                title = "FSR 3 backend",
-                                value = fsr3Backends[fsr3BackendIdx].title,
-                                onClick = {
-                                    openMenu(fsr3Backends, fsr3BackendIdx) { idx ->
-                                        fsr3BackendIdx = idx
-                                        if (attached) {
-                                            thread {
-                                                Fsr3HookManager.writeConfig(
-                                                    enabled = true,
-                                                    backend = if (idx == 1) "npu" else "gpu",
-                                                    sharpen = sharpness > 0.01f,
-                                                    sharpness = sharpness,
-                                                    splitWipe = splitFsr
-                                                )
+                            Box(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .clickable { refreshZygiskManager(rescanApps = true) }
+                            ) {
+                                BasicComponent(
+                                    title = "ReZygisk Module",
+                                    summary = if (scanningApps) "Scanning installed apps & .so libs..." else "$configuredCount app(s) enabled · Global: ${if (globalOn) "ON" else "OFF"} · Tap to refresh",
+                                    rightActions = {
+                                        Text(
+                                            text = statusText,
+                                            fontSize = 13.5.sp,
+                                            fontWeight = FontWeight.Medium,
+                                            color = statusColor
+                                        )
+                                    }
+                                )
+                            }
+                            Box(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .clickable {
+                                        val next = (globalCfg ?: AppTargetConfig("*")).copy(enabled = !globalOn)
+                                        thread {
+                                            val ok = ZygiskConfigManager.upsertTarget(next)
+                                            val updated = ZygiskConfigManager.readTargets()
+                                            runOnUiThread {
+                                                if (ok) {
+                                                    targetConfigs = updated
+                                                    if (selectedTargetPkg == "*") editorCfg = next
+                                                    appendLog("Global Mode (*): ${if (next.enabled) "ENABLED" else "DISABLED"}")
+                                                } else {
+                                                    appendLog("Failed to write /data/adb/fgmtk/targets.conf (check root)")
+                                                }
                                             }
                                         }
+                                    }
+                            ) {
+                                BasicComponent(
+                                    title = "Global Mode (All User Apps)",
+                                    summary = "System UI, launchers, and GMS are safely denylisted",
+                                    rightActions = {
+                                        Text(
+                                            text = if (globalOn) "ON" else "OFF",
+                                            fontSize = 13.5.sp,
+                                            fontWeight = FontWeight.SemiBold,
+                                            color = if (globalOn) MiuixTheme.colorScheme.primary else MiuixTheme.colorScheme.onSurfaceVariantSummary
+                                        )
+                                    }
+                                )
+                            }
+                            HyperDropdownRow(
+                                title = "Target App",
+                                value = selApp?.appLabel ?: if (selectedTargetPkg == "*") "Global Default (*)" else selectedTargetPkg,
+                                summary = if (selectedTargetPkg == "*") "Editing global '*' profile" else "$selectedTargetPkg${selApp?.detectedLibs?.firstOrNull()?.let { " · $it" } ?: ""}",
+                                onClick = {
+                                    openMenu(appPickerOptions, curAppIdx) { idx ->
+                                        val pkg = appPickerPkgs[idx]
+                                        selectedTargetPkg = pkg
+                                        editorCfg = targetConfigs[pkg] ?: AppTargetConfig(packageName = pkg, enabled = true)
                                     }
                                 }
                             )
                             Box(
                                 modifier = Modifier
                                     .fillMaxWidth()
-                                    .clickable {
-                                        val pkg = fsr3Pkgs[fsr3TargetIdx]
-                                        val backend = if (fsr3BackendIdx == 1) "npu" else "gpu"
-                                        thread {
-                                            val (ok, msg) = if (attached) {
-                                                Fsr3HookManager.detachAll()
-                                            } else {
-                                                Fsr3HookManager.attachToPackage(context, pkg, backend, sharpness, splitFsr)
-                                            }
-                                            appendLog(msg)
-                                            if (ok) {
-                                                runOnUiThread { fsr3AttachedPkg = if (attached) "" else pkg }
-                                            }
-                                        }
-                                    }
+                                    .clickable { editorCfg = editorCfg.copy(enabled = !editorCfg.enabled) }
                             ) {
                                 BasicComponent(
-                                    title = if (attached) "Detach Vulkan layer" else "Attach VK_LAYER_FGMTK_fsr3",
-                                    summary = if (attached) "Clears gpu_debug_layers cleanly" else "Injects into ${fsr3Pkgs[fsr3TargetIdx]} on next launch",
+                                    title = "Enable Frame Gen",
+                                    summary = if (selectedTargetPkg == "*") "Applies to '*' global entry" else "Per-app override for $selectedTargetPkg",
                                     rightActions = {
                                         Text(
-                                            text = if (attached) "Detach" else "Attach",
+                                            text = if (editorCfg.enabled) "ON" else "OFF",
                                             fontSize = 13.5.sp,
-                                            fontWeight = FontWeight.Medium,
-                                            color = if (attached) Color(0xFFFF453A) else MiuixTheme.colorScheme.primary
+                                            fontWeight = FontWeight.SemiBold,
+                                            color = if (editorCfg.enabled) MiuixTheme.colorScheme.primary else MiuixTheme.colorScheme.onSurfaceVariantSummary
                                         )
                                     }
                                 )
+                            }
+                            HyperDropdownRow(
+                                title = "Game Lib / API",
+                                value = apiOptions[curApiIdx].title,
+                                onClick = {
+                                    openMenu(apiOptions, curApiIdx) { idx ->
+                                        editorCfg = editorCfg.copy(api = apiValues[idx])
+                                    }
+                                }
+                            )
+                            HyperDropdownRow(
+                                title = "Method",
+                                value = backendOptions[curBackendIdx].title,
+                                onClick = {
+                                    openMenu(backendOptions, curBackendIdx) { idx ->
+                                        editorCfg = editorCfg.copy(backend = backendValues[idx])
+                                    }
+                                }
+                            )
+                            HyperDropdownRow(
+                                title = "Preset",
+                                value = presetOptions[curPresetIdx].title,
+                                onClick = {
+                                    openMenu(presetOptions, curPresetIdx) { idx ->
+                                        editorCfg = editorCfg.copy(preset = presetValues[idx])
+                                    }
+                                }
+                            )
+                            HyperDropdownRow(
+                                title = "Present Mode",
+                                value = presentOptions[curPresentIdx].title,
+                                onClick = {
+                                    openMenu(presentOptions, curPresentIdx) { idx ->
+                                        editorCfg = editorCfg.copy(present = presentValues[idx])
+                                    }
+                                }
+                            )
+                            HyperDropdownRow(
+                                title = "FPS Threshold",
+                                value = threshOptions[curThreshIdx].title,
+                                onClick = {
+                                    openMenu(threshOptions, curThreshIdx) { idx ->
+                                        val pair = threshPairs[idx]
+                                        editorCfg = editorCfg.copy(minFps = pair.first, maxFps = pair.second)
+                                    }
+                                }
+                            )
+                            HyperDropdownRow(
+                                title = "Sharpening (RCAS)",
+                                value = sharpOptions[curSharpIdx].title,
+                                onClick = {
+                                    openMenu(sharpOptions, curSharpIdx) { idx ->
+                                        editorCfg = editorCfg.copy(sharpen = sharpVals[idx])
+                                    }
+                                }
+                            )
+                            Box(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .clickable { editorCfg = editorCfg.copy(split = !editorCfg.split) }
+                            ) {
+                                BasicComponent(
+                                    title = "Split-Screen Wipe (Debug)",
+                                    summary = "Shows live before/after optical-flow split bar",
+                                    rightActions = {
+                                        Text(
+                                            text = if (editorCfg.split) "ON" else "OFF",
+                                            fontSize = 13.5.sp,
+                                            fontWeight = FontWeight.SemiBold,
+                                            color = if (editorCfg.split) MiuixTheme.colorScheme.primary else MiuixTheme.colorScheme.onSurfaceVariantSummary
+                                        )
+                                    }
+                                )
+                            }
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(horizontal = 14.dp, vertical = 12.dp),
+                                horizontalArrangement = Arrangement.spacedBy(10.dp)
+                            ) {
+                                Box(
+                                    modifier = Modifier
+                                        .weight(1f)
+                                        .clip(RoundedCornerShape(12.dp))
+                                        .background(MiuixTheme.colorScheme.primary)
+                                        .clickable {
+                                            val cfgToSave = editorCfg
+                                            thread {
+                                                val ok = ZygiskConfigManager.upsertTarget(cfgToSave)
+                                                if (ok && cfgToSave.packageName != "*") {
+                                                    ZygiskConfigManager.forceStop(cfgToSave.packageName)
+                                                }
+                                                val updated = ZygiskConfigManager.readTargets()
+                                                runOnUiThread {
+                                                    if (ok) {
+                                                        targetConfigs = updated
+                                                        appendLog("Saved ${cfgToSave.packageName} (${cfgToSave.preset}/${cfgToSave.present}) & restarted target")
+                                                    } else {
+                                                        appendLog("Save failed: root access required for /data/adb/fgmtk/targets.conf")
+                                                    }
+                                                }
+                                            }
+                                        }
+                                        .padding(vertical = 11.dp),
+                                    contentAlignment = Alignment.Center
+                                ) {
+                                    Text(
+                                        text = "Save & Apply",
+                                        fontSize = 14.sp,
+                                        fontWeight = FontWeight.SemiBold,
+                                        color = Color.White
+                                    )
+                                }
+                                if (isSaved) {
+                                    Box(
+                                        modifier = Modifier
+                                            .weight(0.75f)
+                                            .clip(RoundedCornerShape(12.dp))
+                                            .background(Color(0xFFFF453A).copy(alpha = 0.16f))
+                                            .clickable {
+                                                val pkgDel = selectedTargetPkg
+                                                thread {
+                                                    val ok = ZygiskConfigManager.deleteTarget(pkgDel)
+                                                    if (ok && pkgDel != "*") ZygiskConfigManager.forceStop(pkgDel)
+                                                    val updated = ZygiskConfigManager.readTargets()
+                                                    runOnUiThread {
+                                                        if (ok) {
+                                                            targetConfigs = updated
+                                                            editorCfg = AppTargetConfig(packageName = pkgDel, enabled = false)
+                                                            appendLog("Deleted config for $pkgDel")
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                            .padding(vertical = 11.dp),
+                                        contentAlignment = Alignment.Center
+                                    ) {
+                                        Text(
+                                            text = "Delete",
+                                            fontSize = 14.sp,
+                                            fontWeight = FontWeight.Medium,
+                                            color = Color(0xFFFF453A)
+                                        )
+                                    }
+                                }
                             }
                         }
                     }
@@ -692,13 +1001,15 @@ class MainActivity : ComponentActivity() {
                         val primary = MiuixTheme.colorScheme.primary
                         Column(
                             modifier = Modifier
-                                .widthIn(min = 236.dp, max = 290.dp)
+                                .widthIn(min = 236.dp, max = 310.dp)
+                                .heightIn(max = 480.dp)
                                 .clip(RoundedCornerShape(18.dp))
                                 .background(menuBg)
                                 .clickable(
                                     interactionSource = remember { MutableInteractionSource() },
                                     indication = null
                                 ) {}
+                                .verticalScroll(rememberScrollState())
                                 .padding(vertical = 6.dp)
                         ) {
                             menu.options.forEachIndexed { idx, opt ->

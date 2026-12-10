@@ -1,6 +1,8 @@
 #include <android/log.h>
 #include <dlfcn.h>
-#include <sys/sysmacros.h>
+#include <elf.h>
+#include <link.h>
+#include <sys/mman.h>
 #include <unistd.h>
 
 #include <cstdint>
@@ -39,48 +41,115 @@ static void* const kFakeNs = reinterpret_cast<void*>(static_cast<uintptr_t>(1));
 
 alignas(16) static uint8_t g_layerPathsBuf[64]{};
 alignas(16) static uint8_t g_debugLayersBuf[64]{};
-static bool g_stringsReady = false;
 
-using StrAssignFn   = void* (*)(void*, const char*);
-using IsDbgFn       = bool (*)(void*);
-using GetStrFn      = const void* (*)(void*);
-using GetNsFn       = void* (*)(void*);
-using DlOpenExtFn   = void* (*)(const char*, int, const BionicDlExtInfo*);
+using StrAssignFn = void* (*)(void*, const char*);
+using IsDbgFn     = bool (*)(void*);
+using GetStrFn    = const void* (*)(void*);
+using GetNsFn     = void* (*)(void*);
+using DlOpenExtFn = void* (*)(const char*, int, const BionicDlExtInfo*);
 
-static IsDbgFn     orig_isDebuggable     = nullptr;
-static GetStrFn    orig_getLayerPaths    = nullptr;
-static GetStrFn    orig_getDebugLayers   = nullptr;
-static GetNsFn     orig_getAppNamespace  = nullptr;
-static DlOpenExtFn orig_android_dlopen   = nullptr;
+static StrAssignFn g_strAssign         = nullptr;
+static bool        g_strLayoutProbed   = false;
+static bool        g_strAltLayout      = false;
+static int         g_strLongPtrWordIdx = 2;
 
-static void initSystemStrings() {
-    if (g_stringsReady) return;
-    auto assignFn = reinterpret_cast<StrAssignFn>(
+static IsDbgFn     orig_isDebuggable    = nullptr;
+static GetStrFn    orig_getLayerPaths   = nullptr;
+static GetStrFn    orig_getDebugLayers  = nullptr;
+static GetNsFn     orig_getAppNamespace = nullptr;
+static DlOpenExtFn orig_android_dlopen  = nullptr;
+
+static bool g_loggedLayerPaths  = false;
+static bool g_loggedDebugLayers = false;
+
+static void probeSystemLibcxxLayout() {
+    if (g_strLayoutProbed) return;
+    g_strLayoutProbed = true;
+    g_strAssign = reinterpret_cast<StrAssignFn>(
         dlsym(RTLD_DEFAULT, "_ZNSt3__112basic_stringIcNS_11char_traitsIcEENS_9allocatorIcEEE6assignEPKc"));
-    if (assignFn) {
-        assignFn(g_layerPathsBuf, kLayerDir);
-        assignFn(g_debugLayersBuf, kLayerName);
+    if (!g_strAssign) return;
+
+    alignas(16) uint8_t shortProbe[64]{};
+    g_strAssign(shortProbe, "fgmtk");
+    if (std::memcmp(shortProbe, "fgmtk", 5) == 0) {
+        g_strAltLayout = true;
     } else {
-        // Fallback: libc++ ABI v1 little-endian SSO layout (both strings are 19 chars <= 22)
-        g_layerPathsBuf[0] = static_cast<uint8_t>(std::strlen(kLayerDir) << 1);
-        std::memcpy(g_layerPathsBuf + 1, kLayerDir, std::strlen(kLayerDir) + 1);
-        g_debugLayersBuf[0] = static_cast<uint8_t>(std::strlen(kLayerName) << 1);
-        std::memcpy(g_debugLayersBuf + 1, kLayerName, std::strlen(kLayerName) + 1);
+        g_strAltLayout = false;
     }
-    g_stringsReady = true;
+
+    alignas(16) uint8_t longProbe[64]{};
+    const char* longLit = "0123456789012345678901234567890123456789";
+    g_strAssign(longProbe, longLit);
+    const auto* words = reinterpret_cast<const uintptr_t*>(longProbe);
+    for (int i = 0; i < 3; ++i) {
+        if (words[i] > 0x10000ULL) {
+            const char* p = reinterpret_cast<const char*>(words[i]);
+            if (p[0] == '0' && p[1] == '1' && p[2] == '2' && p[3] == '3') {
+                g_strLongPtrWordIdx = i;
+                break;
+            }
+        }
+    }
+    LOGI("Probed libc++ std::string layout: alt=%d longPtrWord=%d", g_strAltLayout ? 1 : 0, g_strLongPtrWordIdx);
+}
+
+static std::string readSystemString(const void* strObj) {
+    if (!strObj) return {};
+    probeSystemLibcxxLayout();
+    const auto* b = static_cast<const uint8_t*>(strObj);
+    const auto* words = static_cast<const uintptr_t*>(strObj);
+    bool isLong = g_strAltLayout ? ((b[23] & 0x80u) != 0u) : ((b[0] & 0x01u) != 0u);
+    if (!isLong) {
+        const char* p = reinterpret_cast<const char*>(g_strAltLayout ? b : (b + 1));
+        return std::string(p, strnlen(p, 22));
+    }
+    const char* p = reinterpret_cast<const char*>(words[g_strLongPtrWordIdx]);
+    return p ? std::string(p) : std::string();
+}
+
+static void writeSystemString(uint8_t* dstBuf, const std::string& val) {
+    probeSystemLibcxxLayout();
+    if (g_strAssign) {
+        g_strAssign(dstBuf, val.c_str());
+    } else {
+        size_t n = val.size() > 22 ? 22 : val.size();
+        dstBuf[0] = static_cast<uint8_t>(n << 1);
+        std::memcpy(dstBuf + 1, val.data(), n);
+        dstBuf[1 + n] = '\0';
+    }
 }
 
 static bool hook_isDebuggable(void*) {
     return true;
 }
 
-static const void* hook_getLayerPaths(void*) {
-    initSystemStrings();
+static const void* hook_getLayerPaths(void* self) {
+    std::string orig = orig_getLayerPaths ? readSystemString(orig_getLayerPaths(self)) : std::string();
+    std::string merged = orig;
+    if (merged.find(kLayerDir) == std::string::npos) {
+        if (!merged.empty() && merged.back() != ':') merged.push_back(':');
+        merged += kLayerDir;
+    }
+    writeSystemString(g_layerPathsBuf, merged);
+    if (!g_loggedLayerPaths) {
+        g_loggedLayerPaths = true;
+        LOGI("hook_getLayerPaths -> %s", merged.c_str());
+    }
     return g_layerPathsBuf;
 }
 
-static const void* hook_getDebugLayers(void*) {
-    initSystemStrings();
+static const void* hook_getDebugLayers(void* self) {
+    std::string orig = orig_getDebugLayers ? readSystemString(orig_getDebugLayers(self)) : std::string();
+    std::string merged = orig;
+    if (merged.find(kLayerName) == std::string::npos) {
+        if (!merged.empty() && merged.back() != ':') merged.push_back(':');
+        merged += kLayerName;
+    }
+    writeSystemString(g_debugLayersBuf, merged);
+    if (!g_loggedDebugLayers) {
+        g_loggedDebugLayers = true;
+        LOGI("hook_getDebugLayers -> %s", merged.c_str());
+    }
     return g_debugLayersBuf;
 }
 
@@ -98,6 +167,90 @@ static void* hook_android_dlopen_ext(const char* filename, int flag, const Bioni
         return handle;
     }
     return orig_android_dlopen ? orig_android_dlopen(filename, flag, ext) : dlopen(filename, flag);
+}
+
+struct GotHookEntry {
+    const char* sym;
+    void*       replacement;
+    void**      origOut;
+    bool        patched;
+};
+
+struct GotPatchCtx {
+    GotHookEntry* hooks;
+    size_t        count;
+    int           patchedCount;
+};
+
+static void scanRelaTable(uintptr_t bias, const Elf64_Rela* rela, size_t relaBytes,
+                          const Elf64_Sym* symtab, const char* strtab,
+                          size_t pageSize, GotPatchCtx* ctx) {
+    if (!rela || !relaBytes || !symtab || !strtab) return;
+    size_t n = relaBytes / sizeof(Elf64_Rela);
+    for (size_t i = 0; i < n; ++i) {
+        uint32_t type = ELF64_R_TYPE(rela[i].r_info);
+        if (type != R_AARCH64_JUMP_SLOT && type != R_AARCH64_GLOB_DAT) continue;
+        uint32_t symIdx = ELF64_R_SYM(rela[i].r_info);
+        const char* name = strtab + symtab[symIdx].st_name;
+        if (!name || !*name) continue;
+        for (size_t j = 0; j < ctx->count; ++j) {
+            auto& h = ctx->hooks[j];
+            if (std::strcmp(name, h.sym) != 0) continue;
+            void** slot = reinterpret_cast<void**>(bias + rela[i].r_offset);
+            uintptr_t page = reinterpret_cast<uintptr_t>(slot) & ~(pageSize - 1);
+            if (mprotect(reinterpret_cast<void*>(page), pageSize, PROT_READ | PROT_WRITE) == 0) {
+                if (h.origOut && !*h.origOut) *h.origOut = *slot;
+                *slot = h.replacement;
+                h.patched = true;
+                ctx->patchedCount++;
+                LOGI("GOT patched %s @ %p (orig=%p)", h.sym, slot, h.origOut ? *h.origOut : nullptr);
+            } else {
+                LOGW("mprotect failed for %s @ %p", h.sym, slot);
+            }
+        }
+    }
+}
+
+static int patchLibVulkanCb(struct dl_phdr_info* info, size_t, void* data) {
+    if (!info || !info->dlpi_name || !std::strstr(info->dlpi_name, "/libvulkan.so")) return 0;
+    auto* ctx = static_cast<GotPatchCtx*>(data);
+    uintptr_t bias = static_cast<uintptr_t>(info->dlpi_addr);
+
+    const Elf64_Dyn* dyn = nullptr;
+    for (int i = 0; i < info->dlpi_phnum; ++i) {
+        if (info->dlpi_phdr[i].p_type == PT_DYNAMIC) {
+            dyn = reinterpret_cast<const Elf64_Dyn*>(bias + info->dlpi_phdr[i].p_vaddr);
+            break;
+        }
+    }
+    if (!dyn) return 0;
+
+    uintptr_t strtabPtr = 0, symtabPtr = 0, jmprelPtr = 0, relaPtr = 0;
+    size_t pltrelSz = 0, relaSz = 0;
+    for (const Elf64_Dyn* d = dyn; d->d_tag != DT_NULL; ++d) {
+        switch (d->d_tag) {
+            case DT_STRTAB:   strtabPtr = d->d_un.d_ptr; break;
+            case DT_SYMTAB:   symtabPtr = d->d_un.d_ptr; break;
+            case DT_JMPREL:   jmprelPtr = d->d_un.d_ptr; break;
+            case DT_PLTRELSZ: pltrelSz  = d->d_un.d_val; break;
+            case DT_RELA:     relaPtr   = d->d_un.d_ptr; break;
+            case DT_RELASZ:   relaSz    = d->d_un.d_val; break;
+            default: break;
+        }
+    }
+    auto fixPtr = [bias](uintptr_t p) -> uintptr_t {
+        if (!p) return 0;
+        return (p < bias) ? (bias + p) : p;
+    };
+    const char* strtab      = reinterpret_cast<const char*>(fixPtr(strtabPtr));
+    const Elf64_Sym* symtab = reinterpret_cast<const Elf64_Sym*>(fixPtr(symtabPtr));
+    const Elf64_Rela* jrela = reinterpret_cast<const Elf64_Rela*>(fixPtr(jmprelPtr));
+    const Elf64_Rela* drela = reinterpret_cast<const Elf64_Rela*>(fixPtr(relaPtr));
+
+    size_t pageSize = static_cast<size_t>(sysconf(_SC_PAGESIZE));
+    scanRelaTable(bias, jrela, pltrelSz, symtab, strtab, pageSize, ctx);
+    scanRelaTable(bias, drela, relaSz,   symtab, strtab, pageSize, ctx);
+    return 1;
 }
 
 static bool writeFull(int fd, const void* buf, size_t len) {
@@ -122,33 +275,35 @@ static bool readFull(int fd, void* buf, size_t len) {
     return true;
 }
 
-static bool findLibMap(const char* suffix, dev_t& outDev, ino_t& outIno) {
-    std::ifstream f("/proc/self/maps");
-    std::string line;
-    while (std::getline(f, line)) {
-        if (line.find(suffix) == std::string::npos) continue;
-        unsigned long long start = 0, end = 0, offset = 0, ino = 0;
-        unsigned int maj = 0, min = 0;
-        char perms[8]{};
-        if (std::sscanf(line.c_str(), "%llx-%llx %7s %llx %x:%x %llu",
-                        &start, &end, perms, &offset, &maj, &min, &ino) == 7 && ino != 0) {
-            outDev = makedev(maj, min);
-            outIno = static_cast<ino_t>(ino);
-            return true;
-        }
+static bool isGlobalDeniedPackage(const std::string& pkg) {
+    static const char* const kDeniedPrefixes[] = {
+        "android", "com.android.", "com.google.android.", "com.miui.",
+        "com.xiaomi.", "com.mediatek.", "com.qualcomm.", "com.fgmtk.",
+        "com.termux", "me.weishu.", "com.rifsxd.", "org.lineageos.",
+        "com.topjohnwu.", "io.github.vvb2060."
+    };
+    for (const char* pfx : kDeniedPrefixes) {
+        size_t len = std::strlen(pfx);
+        if (pkg.compare(0, len, pfx) == 0) return true;
     }
     return false;
 }
 
-// Root companion: reads /data/adb/fgmtk/targets.conf without untrusted_app SELinux issues
+// Root companion: reads /data/adb/fgmtk/targets.conf (supports per-app rules + global '*' fallback)
 static void companionHandler(int fd) {
     uint32_t pkgLen = 0;
     if (!readFull(fd, &pkgLen, sizeof(pkgLen)) || pkgLen == 0 || pkgLen > 256) return;
     std::string pkg(pkgLen, '\0');
     if (!readFull(fd, pkg.data(), pkgLen)) return;
 
-    uint8_t enabled = 0;
-    std::string cfgLine;
+    bool foundExact = false;
+    uint8_t exactEnabled = 0;
+    std::string exactCfg;
+
+    bool foundGlobal = false;
+    uint8_t globalEnabled = 0;
+    std::string globalCfg;
+
     std::ifstream in(kConfigPath);
     std::string line;
     while (std::getline(in, line)) {
@@ -157,15 +312,29 @@ static void companionHandler(int fd) {
         std::istringstream iss(line.substr(pos));
         std::string firstTok;
         iss >> firstTok;
+        std::string rest;
+        std::getline(iss, rest);
+        bool en = (rest.find("enabled=0") == std::string::npos);
+
         if (firstTok == pkg) {
-            std::string rest;
-            std::getline(iss, rest);
-            if (rest.find("enabled=0") == std::string::npos) {
-                enabled = 1;
-                cfgLine = rest;
-            }
-            break;
+            foundExact = true;
+            exactEnabled = en ? 1 : 0;
+            exactCfg = rest;
+        } else if (firstTok == "*") {
+            foundGlobal = true;
+            globalEnabled = en ? 1 : 0;
+            globalCfg = rest;
         }
+    }
+
+    uint8_t enabled = 0;
+    std::string cfgLine;
+    if (foundExact) {
+        enabled = exactEnabled;
+        cfgLine = exactCfg;
+    } else if (foundGlobal && globalEnabled && !isGlobalDeniedPackage(pkg)) {
+        enabled = 1;
+        cfgLine = globalCfg;
     }
 
     writeFull(fd, &enabled, sizeof(enabled));
@@ -182,7 +351,7 @@ public:
     }
 
     void preAppSpecialize(zygisk::AppSpecializeArgs* args) override {
-        if (!args || !args->nice_name) {
+        if (!args || !args->nice_name || args->uid < 10000) {
             api_->setOption(zygisk::Option::DLCLOSE_MODULE_LIBRARY);
             return;
         }
@@ -224,35 +393,24 @@ public:
         if (!enabled_) return;
 
         setenv("FGMTK_CFG", cfg_.empty() ? "enabled=1 preset=60to120 present=fifo backend=gpu" : cfg_.c_str(), 1);
-        initSystemStrings();
+        probeSystemLibcxxLayout();
 
         if (!dlopen("libvulkan.so", RTLD_NOW | RTLD_NOLOAD)) {
             dlopen("libvulkan.so", RTLD_NOW);
         }
 
-        dev_t vkDev = 0;
-        ino_t vkIno = 0;
-        if (!findLibMap("/libvulkan.so", vkDev, vkIno)) {
-            LOGW("libvulkan.so not mapped for %s", pkg_.c_str());
-            return;
-        }
+        GotHookEntry hooks[] = {
+            {"_ZN7android11GraphicsEnv12isDebuggableEv",    reinterpret_cast<void*>(hook_isDebuggable),    reinterpret_cast<void**>(&orig_isDebuggable),    false},
+            {"_ZN7android11GraphicsEnv13getLayerPathsEv",   reinterpret_cast<void*>(hook_getLayerPaths),   reinterpret_cast<void**>(&orig_getLayerPaths),   false},
+            {"_ZN7android11GraphicsEnv14getDebugLayersEv",  reinterpret_cast<void*>(hook_getDebugLayers),  reinterpret_cast<void**>(&orig_getDebugLayers),  false},
+            {"_ZN7android11GraphicsEnv15getAppNamespaceEv", reinterpret_cast<void*>(hook_getAppNamespace), reinterpret_cast<void**>(&orig_getAppNamespace), false},
+            {"android_dlopen_ext",                          reinterpret_cast<void*>(hook_android_dlopen_ext), reinterpret_cast<void**>(&orig_android_dlopen), false},
+        };
+        GotPatchCtx ctx{hooks, sizeof(hooks) / sizeof(hooks[0]), 0};
+        dl_iterate_phdr(patchLibVulkanCb, &ctx);
 
-        api_->pltHookRegister(vkDev, vkIno, "_ZN7android11GraphicsEnv12isDebuggableEv",
-                              reinterpret_cast<void*>(hook_isDebuggable), reinterpret_cast<void**>(&orig_isDebuggable));
-        api_->pltHookRegister(vkDev, vkIno, "_ZN7android11GraphicsEnv13getLayerPathsEv",
-                              reinterpret_cast<void*>(hook_getLayerPaths), reinterpret_cast<void**>(&orig_getLayerPaths));
-        api_->pltHookRegister(vkDev, vkIno, "_ZN7android11GraphicsEnv14getDebugLayersEv",
-                              reinterpret_cast<void*>(hook_getDebugLayers), reinterpret_cast<void**>(&orig_getDebugLayers));
-        api_->pltHookRegister(vkDev, vkIno, "_ZN7android11GraphicsEnv15getAppNamespaceEv",
-                              reinterpret_cast<void*>(hook_getAppNamespace), reinterpret_cast<void**>(&orig_getAppNamespace));
-        api_->pltHookRegister(vkDev, vkIno, "android_dlopen_ext",
-                              reinterpret_cast<void*>(hook_android_dlopen_ext), reinterpret_cast<void**>(&orig_android_dlopen));
-
-        if (api_->pltHookCommit()) {
-            LOGI("Armed VK_LAYER_FGMTK_fsr3 for %s (cfg:%s)", pkg_.c_str(), cfg_.c_str());
-        } else {
-            LOGW("pltHookCommit failed for %s", pkg_.c_str());
-        }
+        LOGI("Armed VK_LAYER_FGMTK_fsr3 for %s (patched=%d/5 cfg:%s)",
+             pkg_.c_str(), ctx.patchedCount, cfg_.c_str());
     }
 
     void preServerSpecialize(zygisk::ServerSpecializeArgs*) override {
