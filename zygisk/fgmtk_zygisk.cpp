@@ -125,10 +125,14 @@ static bool hook_isDebuggable(void*) {
 
 static const void* hook_getLayerPaths(void* self) {
     std::string orig = orig_getLayerPaths ? readSystemString(orig_getLayerPaths(self)) : std::string();
-    std::string merged = orig;
-    if (merged.find(kLayerDir) == std::string::npos) {
-        if (!merged.empty() && merged.back() != ':') merged.push_back(':');
-        merged += kLayerDir;
+    std::string merged;
+    if (orig.find(kLayerDir) == std::string::npos) {
+        merged = std::string(kLayerDir) + ":" + orig;
+    } else {
+        merged = orig;
+    }
+    if (!merged.empty() && merged.back() != ':') {
+        merged.push_back(':');
     }
     writeSystemString(g_layerPathsBuf, merged);
     if (!g_loggedLayerPaths) {
@@ -393,6 +397,7 @@ public:
         if (!enabled_) return;
 
         setenv("FGMTK_CFG", cfg_.empty() ? "enabled=1 preset=60to120 present=fifo backend=gpu" : cfg_.c_str(), 1);
+        setenv("FGMTK_PKG", pkg_.c_str(), 1);
         probeSystemLibcxxLayout();
 
         if (!dlopen("libvulkan.so", RTLD_NOW | RTLD_NOLOAD)) {

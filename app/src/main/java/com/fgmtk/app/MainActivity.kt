@@ -120,6 +120,7 @@ class MainActivity : ComponentActivity() {
 
     private var selfTesting by mutableStateOf(false)
     private var overlayRunning by mutableStateOf(FgOverlayService.isRunning)
+    private var zygiskHudRunning by mutableStateOf(ZygiskFpsOverlayService.isRunning)
     private var moduleStatus by mutableStateOf(ModuleStatus(false, false, false))
     private var scannedApps by mutableStateOf<List<ScannedAppInfo>>(emptyList())
     private var targetConfigs: Map<String, AppTargetConfig> by mutableStateOf(emptyMap())
@@ -179,6 +180,7 @@ class MainActivity : ComponentActivity() {
     override fun onResume() {
         super.onResume()
         overlayRunning = FgOverlayService.isRunning
+        zygiskHudRunning = ZygiskFpsOverlayService.isRunning
         refreshZygiskManager(rescanApps = scannedApps.isEmpty())
     }
 
@@ -722,6 +724,24 @@ class MainActivity : ComponentActivity() {
                                     }
                                 )
                             }
+                            Box(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .clickable { toggleZygiskHud(context) }
+                            ) {
+                                BasicComponent(
+                                    title = "Live FPS Monitor Overlay",
+                                    summary = "Shows Base -> Out FPS, +Gen FPS, Target & Renderer API",
+                                    rightActions = {
+                                        Text(
+                                            text = if (zygiskHudRunning) "ON" else "OFF",
+                                            fontSize = 13.5.sp,
+                                            fontWeight = FontWeight.SemiBold,
+                                            color = if (zygiskHudRunning) MiuixTheme.colorScheme.primary else MiuixTheme.colorScheme.onSurfaceVariantSummary
+                                        )
+                                    }
+                                )
+                            }
                             HyperDropdownRow(
                                 title = "Target App",
                                 value = selApp?.appLabel ?: if (selectedTargetPkg == "*") "Global Default (*)" else selectedTargetPkg,
@@ -1055,6 +1075,25 @@ class MainActivity : ComponentActivity() {
                 }
             }
         }
+    }
+
+    private fun toggleZygiskHud(context: Context) {
+        if (zygiskHudRunning) {
+            context.stopService(Intent(context, ZygiskFpsOverlayService::class.java))
+            zygiskHudRunning = false
+            appendLog("Stopped ReZygisk FPS monitor overlay")
+            return
+        }
+        if (!Settings.canDrawOverlays(context)) {
+            appendLog("Grant 'Display over other apps' permission first.")
+            context.startActivity(
+                Intent(Settings.ACTION_MANAGE_OVERLAY_PERMISSION, Uri.parse("package:${context.packageName}"))
+            )
+            return
+        }
+        startForegroundService(Intent(context, ZygiskFpsOverlayService::class.java))
+        zygiskHudRunning = true
+        appendLog("Started ReZygisk FPS monitor overlay")
     }
 
     private fun startLiveOverlay(context: Context) {

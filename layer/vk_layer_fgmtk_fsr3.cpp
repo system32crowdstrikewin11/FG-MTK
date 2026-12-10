@@ -566,6 +566,47 @@ VKAPI_ATTR void VKAPI_CALL hook_vkDestroySwapchainKHR(
     d->fn.destroySwapchainKHR(device, swapchain, pAllocator);
 }
 
+struct FgmtkStatGuard {
+    const bool& didSynth;
+    int64_t targetInputNs;
+    uint32_t w;
+    uint32_t h;
+    ~FgmtkStatGuard() {
+        static std::mutex s_mtx;
+        static int64_t s_lastEmitNs = 0;
+        static uint32_t s_baseFrames = 0;
+        static uint32_t s_genFrames = 0;
+        static const char* s_pkg = nullptr;
+        std::lock_guard<std::mutex> lk(s_mtx);
+        if (!s_pkg) {
+            const char* e = std::getenv("FGMTK_PKG");
+            s_pkg = (e && *e) ? e : "unknown";
+        }
+        int64_t now = nowNs();
+        if (s_lastEmitNs == 0) s_lastEmitNs = now;
+        s_baseFrames++;
+        if (didSynth) s_genFrames++;
+        int64_t elapsed = now - s_lastEmitNs;
+        if (elapsed >= 500'000'000LL) {
+            double sec = static_cast<double>(elapsed) / 1e9;
+            double baseFps = static_cast<double>(s_baseFrames) / sec;
+            double genFps  = static_cast<double>(s_genFrames) / sec;
+            double outFps  = baseFps + genFps;
+            double targetFps = (targetInputNs > 0)
+                ? (2e9 / static_cast<double>(targetInputNs))
+                : std::min(baseFps * 2.0, 120.0);
+            __android_log_print(
+                ANDROID_LOG_INFO, "FGMTK_STAT",
+                "api=Vulkan base=%.1f gen=%.1f out=%.1f target=%.0f res=%ux%u active=%d pkg=%s",
+                baseFps, genFps, outFps, targetFps, w, h, s_genFrames > 0 ? 1 : 0, s_pkg
+            );
+            s_baseFrames = 0;
+            s_genFrames = 0;
+            s_lastEmitNs = now;
+        }
+    }
+};
+
 VKAPI_ATTR VkResult VKAPI_CALL hook_vkQueuePresentKHR(VkQueue queue, const VkPresentInfoKHR* pPresentInfo) {
     auto* d = getDev(queue);
     auto* qs = d->getQueueState(queue);
@@ -630,6 +671,7 @@ VKAPI_ATTR VkResult VKAPI_CALL hook_vkQueuePresentKHR(VkQueue queue, const VkPre
     // Non-blocking acquire for T0.5 swapchain image only when history is ready
     uint32_t synthIdx = UINT32_MAX;
     bool doSynth = false;
+    FgmtkStatGuard fgmtkStatGuard{doSynth, d->cfg.targetInputNs, sw->extent.width, sw->extent.height};
     if (wantSynth) {
         VkResult acqRes = d->fn.acquireNextImageKHR(d->device, sw->handle, 2'000'000ULL, slot.semSynthAcq, VK_NULL_HANDLE, &synthIdx);
         doSynth = (acqRes == VK_SUCCESS || acqRes == VK_SUBOPTIMAL_KHR) &&
