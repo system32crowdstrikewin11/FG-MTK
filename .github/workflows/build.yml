@@ -127,6 +127,7 @@ jobs:
           glslangValidator -V --vn flow_refine_spv     core/shaders/flow_refine.comp -o core/include/flow_refine.spv.h
           glslangValidator -V --vn flow_smooth_spv     core/shaders/flow_smooth.comp -o core/include/flow_smooth.spv.h
           glslangValidator -V --vn flow_unpack_spv     core/shaders/flow_unpack.comp -o core/include/flow_unpack.spv.h
+          glslangValidator -V --vn sgsr1_spv           core/shaders/sgsr1.comp       -o core/include/sgsr1.spv.h
 
           NDK="${ANDROID_NDK_LATEST_HOME:-$ANDROID_NDK_HOME}"
           BIN_DIR="$NDK/toolchains/llvm/prebuilt/linux-x86_64/bin"

@@ -1,0 +1,149 @@
+#version 450
+// Qualcomm Snapdragon Game Super Resolution (SGSR v1, UseEdgeDirection)
+// 12-tap edge-directed Lanczos2 spatial upscaler + native 1.0x RCAS fallback
+
+layout(local_size_x = 16, local_size_y = 16) in;
+
+layout(push_constant) uniform SgsrParams {
+    uint  inW;
+    uint  inH;
+    uint  outW;
+    uint  outH;
+    float edgeSharpness; // 0.5..2.5 (default ~2.0)
+    float edgeThreshold; // default 8.0 / 255.0
+    uint  flags;         // bit 0: split-screen wipe (left=bilinear, right=SGSR v1)
+    uint  pad;
+} pc;
+
+layout(binding = 0) uniform sampler2D srcTex;
+layout(binding = 1, rgba8) uniform writeonly image2D dstImg;
+
+float fastLanczos2(float x) {
+    float wA = x - 4.0;
+    float wB = x * wA - wA;
+    wA *= wA;
+    return wB * wA;
+}
+
+vec2 weightY(float dx, float dy, float c, vec3 data) {
+    float std = data.x;
+    vec2 dir  = data.yz;
+    float x   = (dx * dir.x) + (dy * dir.y);
+    float y   = (dx * (-dir.y)) + (dy * dir.x);
+    float x2  = x * x;
+    float y2  = y * y;
+    float w   = fastLanczos2(clamp(x2 * std + y2, 0.0, 4.0));
+    return vec2(w * c, w);
+}
+
+vec2 edgeDirection(vec4 left, vec4 right) {
+    float RxLz = right.x - left.z;
+    float RwLy = right.w - left.y;
+    vec2 delta = vec2(RxLz + RwLy, RxLz - RwLy);
+    float lenInv = inversesqrt((delta.x * delta.x + 3.075740e-05) + (delta.y * delta.y));
+    return delta * lenInv;
+}
+
+vec3 rcasNative(vec2 uv, vec2 invIn, float sharp) {
+    vec3 c = texture(srcTex, uv).rgb;
+    vec3 n = texture(srcTex, uv + vec2(0.0, -invIn.y)).rgb;
+    vec3 s = texture(srcTex, uv + vec2(0.0,  invIn.y)).rgb;
+    vec3 e = texture(srcTex, uv + vec2( invIn.x, 0.0)).rgb;
+    vec3 w = texture(srcTex, uv + vec2(-invIn.x, 0.0)).rgb;
+
+    vec3 mn = min(c, min(min(n, s), min(e, w)));
+    vec3 mx = max(c, max(max(n, s), max(e, w)));
+    vec3 amp = clamp(min(mn, 1.0 - mx) / max(mx, vec3(1e-4)), 0.0, 1.0);
+    float k = -clamp(sharp * 0.125, 0.0, 0.22) * dot(sqrt(amp), vec3(0.299, 0.587, 0.114));
+    return clamp((c + (n + s + e + w) * k) / max(1.0 + 4.0 * k, 0.25), 0.0, 1.0);
+}
+
+void main() {
+    uvec2 gid = gl_GlobalInvocationID.xy;
+    if (gid.x >= pc.outW || gid.y >= pc.outH) return;
+
+    vec2 outSize = vec2(max(pc.outW, 1u), max(pc.outH, 1u));
+    vec2 inSize  = vec2(max(pc.inW, 1u),  max(pc.inH, 1u));
+    vec2 invIn   = 1.0 / inSize;
+    vec2 uv      = (vec2(gid) + 0.5) / outSize;
+
+    // Split-screen wipe: left = raw bilinear, right = SGSR v1, 2px divider
+    if ((pc.flags & 1u) != 0u) {
+        uint mid = pc.outW >> 1u;
+        if (gid.x + 1u >= mid && gid.x <= mid + 1u) {
+            imageStore(dstImg, ivec2(gid), vec4(0.15, 0.95, 0.45, 1.0));
+            return;
+        }
+        if (gid.x < mid) {
+            imageStore(dstImg, ivec2(gid), vec4(texture(srcTex, uv).rgb, 1.0));
+            return;
+        }
+    }
+
+    // Native 1.0x resolution: SGSR v1 spatial kernel is identity, so run RCAS sharpening
+    if (pc.inW == pc.outW && pc.inH == pc.outH) {
+        vec3 res = (pc.edgeSharpness > 0.01) ? rcasNative(uv, invIn, pc.edgeSharpness)
+                                             : texture(srcTex, uv).rgb;
+        imageStore(dstImg, ivec2(gid), vec4(res, 1.0));
+        return;
+    }
+
+    // Real Qualcomm SGSR v1 (UseEdgeDirection) 12-tap reconstruction on green/luma channel
+    vec4 color;
+    color.xyz = texture(srcTex, uv).rgb;
+
+    vec2 imgCoord = uv * inSize + vec2(-0.5, 0.5);
+    vec2 imgCoordPixel = floor(imgCoord);
+    vec2 coord = imgCoordPixel * invIn;
+    vec2 pl = imgCoord - imgCoordPixel;
+
+    vec4 left = textureGather(srcTex, coord, 1);
+
+    float edgeVote = abs(left.z - left.y) + abs(color.y - left.y) + abs(color.y - left.z);
+    if (edgeVote > pc.edgeThreshold) {
+        coord.x += invIn.x;
+        vec4 right = textureGather(srcTex, coord + vec2(invIn.x, 0.0), 1);
+        vec4 upDown;
+        upDown.xy = textureGather(srcTex, coord + vec2(0.0, -invIn.y), 1).wz;
+        upDown.zw = textureGather(srcTex, coord + vec2(0.0,  invIn.y), 1).yx;
+
+        float mean = (left.y + left.z + right.x + right.w) * 0.25;
+        left   -= vec4(mean);
+        right  -= vec4(mean);
+        upDown -= vec4(mean);
+
+        color.w = color.y - mean;
+
+        float sum = (((abs(left.x) + abs(left.y)) + (abs(left.z) + abs(left.w))) +
+                     ((abs(right.x) + abs(right.y)) + (abs(right.z) + abs(right.w)))) +
+                    (((abs(upDown.x) + abs(upDown.y)) + (abs(upDown.z) + abs(upDown.w))));
+        float sumMean = 1.014185e+01 / max(sum, 1e-5);
+        float std = (sumMean * sumMean);
+
+        vec3 data = vec3(std, edgeDirection(left, right));
+
+        vec2 aWY = weightY(pl.x,       pl.y + 1.0, upDown.x, data);
+        aWY     += weightY(pl.x - 1.0, pl.y + 1.0, upDown.y, data);
+        aWY     += weightY(pl.x - 1.0, pl.y - 2.0, upDown.z, data);
+        aWY     += weightY(pl.x,       pl.y - 2.0, upDown.w, data);
+        aWY     += weightY(pl.x + 1.0, pl.y - 1.0, left.x,   data);
+        aWY     += weightY(pl.x,       pl.y - 1.0, left.y,   data);
+        aWY     += weightY(pl.x,       pl.y,       left.z,   data);
+        aWY     += weightY(pl.x + 1.0, pl.y,       left.w,   data);
+        aWY     += weightY(pl.x - 1.0, pl.y - 1.0, right.x,  data);
+        aWY     += weightY(pl.x - 2.0, pl.y - 1.0, right.y,  data);
+        aWY     += weightY(pl.x - 2.0, pl.y,       right.z,  data);
+        aWY     += weightY(pl.x - 1.0, pl.y,       right.w,  data);
+
+        float finalY = aWY.x / max(aWY.y, 1e-5);
+
+        float max4 = max(max(left.y, left.z), max(right.x, right.w));
+        float min4 = min(min(left.y, left.z), min(right.x, right.w));
+        finalY = clamp(pc.edgeSharpness * finalY, min4, max4);
+
+        float deltaY = finalY - color.w;
+        color.xyz = clamp(color.xyz + vec3(deltaY), 0.0, 1.0);
+    }
+
+    imageStore(dstImg, ivec2(gid), vec4(color.xyz, 1.0));
+}

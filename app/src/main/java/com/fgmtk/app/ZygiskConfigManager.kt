@@ -18,13 +18,14 @@ data class AppTargetConfig(
     val sharpen: Float = 0.25f,
     val split: Boolean = false,
     val minFps: Int = 22,
-    val maxFps: Int = 105
+    val maxFps: Int = 105,
+    val upscale: String = "off"      // off | sgsr1
 ) {
     fun toConfigLine(): String {
         val sh = String.format(Locale.US, "%.2f", sharpen.coerceIn(0f, 1f))
         return "$packageName enabled=${if (enabled) 1 else 0} api=$api preset=$preset " +
             "present=$present backend=$backend sharpen=$sh split=${if (split) 1 else 0} " +
-            "minfps=$minFps maxfps=$maxFps"
+            "minfps=$minFps maxfps=$maxFps upscale=$upscale"
     }
 }
 
@@ -96,6 +97,7 @@ object ZygiskConfigManager {
             var split = false
             var minFps = 22
             var maxFps = 105
+            var upscale = "off"
 
             for (i in 1 until parts.size) {
                 val kv = parts[i].split("=", limit = 2)
@@ -112,6 +114,7 @@ object ZygiskConfigManager {
                     "split" -> split = (v == "1")
                     "minfps" -> minFps = v.toIntOrNull()?.coerceIn(10, 60) ?: 22
                     "maxfps" -> maxFps = v.toIntOrNull()?.coerceIn(45, 240) ?: 105
+                    "upscale" -> upscale = if (v == "sgsr1") "sgsr1" else "off"
                 }
             }
             map[pkg] = AppTargetConfig(
@@ -124,7 +127,8 @@ object ZygiskConfigManager {
                 sharpen = sharpen,
                 split = split,
                 minFps = minFps,
-                maxFps = maxFps
+                maxFps = maxFps,
+                upscale = upscale
             )
         }
         return map

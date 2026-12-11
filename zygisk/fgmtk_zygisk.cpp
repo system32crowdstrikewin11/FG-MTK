@@ -39,6 +39,7 @@
 #include <vector>
 
 #include "fgmtk_flags.h"
+#include "sgsr1.spv.h"
 #include "fgmtk_ipc.hpp"
 #include "zygisk.hpp"
 
@@ -80,6 +81,7 @@ struct FgConfig {
     VkPresentModeKHR forcedPresentMode = VK_PRESENT_MODE_FIFO_KHR;
     float sharpness = 0.25f;
     bool splitWipe = false;
+    std::string upscale = "off"; // off | sgsr1
     float minFps = 22.0f;
     float maxFps = 105.0f;
 };
@@ -120,6 +122,8 @@ static void parseConfigString(const std::string& raw, FgConfig& c) {
             c.sharpness = std::clamp(std::strtof(v.c_str(), nullptr), 0.0f, 1.0f);
         } else if (k == "split") {
             c.splitWipe = (v == "1");
+        } else if (k == "upscale") {
+            c.upscale = v;
         } else if (k == "minfps") {
             c.minFps = std::clamp(std::strtof(v.c_str(), nullptr), 10.0f, 60.0f);
         } else if (k == "maxfps") {
@@ -259,10 +263,11 @@ public:
         if (cfd_ < 0 || !ready_) return false;
         uint32_t flags = 0u;
         if (g_cfg.backend != "gpu") flags |= FG_FLAG_USE_NPU_FLOW;
-        if (g_cfg.splitWipe)        flags |= FG_FLAG_SPLIT_WIPE;
+        bool inProcSgsr = (g_cfg.upscale == "sgsr1");
+        if (g_cfg.splitWipe && !inProcSgsr) flags |= FG_FLAG_SPLIT_WIPE;
 
         FgIpcHdr hdr{FGMTK_IPC_MAGIC, FG_OP_STEP, sizeof(FgStepReq)};
-        FgStepReq req{t0Slot, t1Slot, 0u, g_cfg.sharpness, flags};
+        FgStepReq req{t0Slot, t1Slot, 0u, inProcSgsr ? 0.0f : g_cfg.sharpness, flags};
         FgStepResp resp{};
         if (!fgSendAll(cfd_, &hdr, sizeof(hdr)) || !fgSendAll(cfd_, &req, sizeof(req)) ||
             !fgRecvAll(cfd_, &resp, sizeof(resp))) {
@@ -376,6 +381,27 @@ struct VkDevState {
     PFN_vkBindImageMemory bindImageMemory = nullptr;
     PFN_vkGetAndroidHardwareBufferPropertiesANDROID getAhbProps = nullptr;
     PFN_vkGetRefreshCycleDurationGOOGLE getRefreshCycleDuration = nullptr;
+    PFN_vkGetImageMemoryRequirements getImageMemoryRequirements = nullptr;
+    PFN_vkCreateImageView createImageView = nullptr;
+    PFN_vkDestroyImageView destroyImageView = nullptr;
+    PFN_vkCreateSampler createSampler = nullptr;
+    PFN_vkDestroySampler destroySampler = nullptr;
+    PFN_vkCreateShaderModule createShaderModule = nullptr;
+    PFN_vkDestroyShaderModule destroyShaderModule = nullptr;
+    PFN_vkCreateDescriptorSetLayout createDescriptorSetLayout = nullptr;
+    PFN_vkDestroyDescriptorSetLayout destroyDescriptorSetLayout = nullptr;
+    PFN_vkCreatePipelineLayout createPipelineLayout = nullptr;
+    PFN_vkDestroyPipelineLayout destroyPipelineLayout = nullptr;
+    PFN_vkCreateComputePipelines createComputePipelines = nullptr;
+    PFN_vkDestroyPipeline destroyPipeline = nullptr;
+    PFN_vkCreateDescriptorPool createDescriptorPool = nullptr;
+    PFN_vkDestroyDescriptorPool destroyDescriptorPool = nullptr;
+    PFN_vkAllocateDescriptorSets allocateDescriptorSets = nullptr;
+    PFN_vkUpdateDescriptorSets updateDescriptorSets = nullptr;
+    PFN_vkCmdBindPipeline cmdBindPipeline = nullptr;
+    PFN_vkCmdBindDescriptorSets cmdBindDescriptorSets = nullptr;
+    PFN_vkCmdPushConstants cmdPushConstants = nullptr;
+    PFN_vkCmdDispatch cmdDispatch = nullptr;
 
     std::unordered_map<VkQueue, uint32_t> queueFamilies;
     std::unordered_map<VkQueue, std::unique_ptr<std::mutex>> queueMtxs;
@@ -558,6 +584,7 @@ struct VkSwapState {
     VkSwapchainKHR handle = VK_NULL_HANDLE;
     VkSurfaceKHR surface = VK_NULL_HANDLE;
     VkExtent2D extent{0, 0};
+    VkExtent2D inExtent{0, 0};
     VkFormat format = VK_FORMAT_R8G8B8A8_UNORM;
     VkPresentModeKHR presentMode = VK_PRESENT_MODE_FIFO_KHR;
     std::vector<VkImage> images;
@@ -577,6 +604,25 @@ struct VkSwapState {
 
     VkAhbImage inImg[2]{};
     VkAhbImage outImg{};
+
+    // In-process Qualcomm SGSR v1 compute pipeline
+    bool sgsrReady = false;
+    VkImage sgsrOutImg = VK_NULL_HANDLE;
+    VkDeviceMemory sgsrOutMem = VK_NULL_HANDLE;
+    VkImageView sgsrOutView = VK_NULL_HANDLE;
+    VkImageView inView[2]{VK_NULL_HANDLE, VK_NULL_HANDLE};
+    VkImageView outView = VK_NULL_HANDLE;
+    VkSampler sgsrSampler = VK_NULL_HANDLE;
+    VkDescriptorSetLayout sgsrDsl = VK_NULL_HANDLE;
+    VkPipelineLayout sgsrPipeLayout = VK_NULL_HANDLE;
+    VkPipeline sgsrPipe = VK_NULL_HANDLE;
+    VkDescriptorPool sgsrDescPool = VK_NULL_HANDLE;
+    VkDescriptorSet sgsrDsIn[2]{VK_NULL_HANDLE, VK_NULL_HANDLE};
+    VkDescriptorSet sgsrDsOut = VK_NULL_HANDLE;
+    VkCommandBuffer cmdRealOut[2]{VK_NULL_HANDLE, VK_NULL_HANDLE};
+    VkFence fenceReal[2]{VK_NULL_HANDLE, VK_NULL_HANDLE};
+    bool fenceRealSubmitted[2]{false, false};
+    VkSemaphore semRealDone[2]{VK_NULL_HANDLE, VK_NULL_HANDLE};
 
     uint32_t currSlot = 0;
     bool hasPrev = false;
@@ -620,24 +666,91 @@ static void recordBarrier(VkDevState* d, VkCommandBuffer cmd, VkImage img,
     d->cmdPipelineBarrier(cmd, srcS, dstS, 0, 0, nullptr, 0, nullptr, 1, &b);
 }
 
-static void recordTransfer(VkDevState* d, VkSwapState* sw, VkCommandBuffer cmd,
-                           VkImage srcImg, VkImage dstImg) {
+static void recordTransferExt(VkDevState* d, VkSwapState* sw, VkCommandBuffer cmd,
+                              VkImage srcImg, VkImage dstImg, VkExtent2D ext) {
     if (sw->useCopy && d->cmdCopyImage) {
         VkImageCopy cp{};
         cp.srcSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
         cp.dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
-        cp.extent = {sw->extent.width, sw->extent.height, 1};
+        cp.extent = {ext.width, ext.height, 1};
         d->cmdCopyImage(cmd, srcImg, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
                         dstImg, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &cp);
     } else {
         VkImageBlit blit{};
         blit.srcSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
-        blit.srcOffsets[1] = {static_cast<int32_t>(sw->extent.width), static_cast<int32_t>(sw->extent.height), 1};
+        blit.srcOffsets[1] = {static_cast<int32_t>(ext.width), static_cast<int32_t>(ext.height), 1};
         blit.dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
-        blit.dstOffsets[1] = {static_cast<int32_t>(sw->extent.width), static_cast<int32_t>(sw->extent.height), 1};
+        blit.dstOffsets[1] = {static_cast<int32_t>(ext.width), static_cast<int32_t>(ext.height), 1};
         d->cmdBlitImage(cmd, srcImg, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
                         dstImg, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &blit, VK_FILTER_NEAREST);
     }
+}
+
+static void recordTransfer(VkDevState* d, VkSwapState* sw, VkCommandBuffer cmd,
+                           VkImage srcImg, VkImage dstImg) {
+    recordTransferExt(d, sw, cmd, srcImg, dstImg, sw->extent);
+}
+
+struct SgsrPushConstants {
+    uint32_t inW;
+    uint32_t inH;
+    uint32_t outW;
+    uint32_t outH;
+    float edgeSharpness;
+    float edgeThreshold;
+    uint32_t flags;
+    uint32_t pad;
+};
+
+static void recordSgsrToSwap(VkDevState* d, VkSwapState* sw, VkCommandBuffer cmd,
+                             VkImage srcImg, VkImageLayout srcOldL, VkDescriptorSet ds,
+                             VkImage dstSwapImg, VkImageLayout dstOldL,
+                             uint32_t fSrcQ, uint32_t fDstQ) {
+    recordBarrier(d, cmd, srcImg,
+                  srcOldL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+                  VK_ACCESS_MEMORY_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT,
+                  VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                  fSrcQ, fDstQ);
+    recordBarrier(d, cmd, sw->sgsrOutImg,
+                  VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_GENERAL,
+                  0, VK_ACCESS_SHADER_WRITE_BIT,
+                  VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);
+
+    SgsrPushConstants pc{};
+    pc.inW = sw->inExtent.width;
+    pc.inH = sw->inExtent.height;
+    pc.outW = sw->extent.width;
+    pc.outH = sw->extent.height;
+    pc.edgeSharpness = (g_cfg.sharpness <= 0.005f) ? 0.0f : (0.5f + g_cfg.sharpness * 2.0f);
+    pc.edgeThreshold = 8.0f / 255.0f;
+    pc.flags = g_cfg.splitWipe ? 1u : 0u;
+    pc.pad = 0u;
+
+    d->cmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, sw->sgsrPipe);
+    d->cmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, sw->sgsrPipeLayout, 0, 1, &ds, 0, nullptr);
+    d->cmdPushConstants(cmd, sw->sgsrPipeLayout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(pc), &pc);
+    d->cmdDispatch(cmd, (sw->extent.width + 15u) / 16u, (sw->extent.height + 15u) / 16u, 1u);
+
+    recordBarrier(d, cmd, sw->sgsrOutImg,
+                  VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                  VK_ACCESS_SHADER_WRITE_BIT, VK_ACCESS_TRANSFER_READ_BIT,
+                  VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT);
+    recordBarrier(d, cmd, dstSwapImg,
+                  dstOldL, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                  VK_ACCESS_MEMORY_WRITE_BIT, VK_ACCESS_TRANSFER_WRITE_BIT,
+                  VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT);
+
+    recordTransferExt(d, sw, cmd, sw->sgsrOutImg, dstSwapImg, sw->extent);
+
+    recordBarrier(d, cmd, dstSwapImg,
+                  VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_PRESENT_SRC_KHR,
+                  VK_ACCESS_TRANSFER_WRITE_BIT, 0,
+                  VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT);
+    recordBarrier(d, cmd, srcImg,
+                  VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, srcOldL,
+                  VK_ACCESS_SHADER_READ_BIT, VK_ACCESS_MEMORY_WRITE_BIT,
+                  VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
+                  fDstQ, fSrcQ);
 }
 
 static void vkSwapWorkerLoop(VkSwapState* sw) {
@@ -714,27 +827,33 @@ static void vkSwapWorkerLoop(VkSwapState* sw) {
             d->resetCommandBuffer(cmdOut, 0);
             d->beginCommandBuffer(cmdOut, &bi);
 
-            recordBarrier(d, cmdOut, srcImg,
-                          srcOldL, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
-                          VK_ACCESS_MEMORY_WRITE_BIT, VK_ACCESS_TRANSFER_READ_BIT,
-                          VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
-                          fSrcQ, fDstQ);
-            recordBarrier(d, cmdOut, sw->images[cur.synthIdx],
-                          VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
-                          0, VK_ACCESS_TRANSFER_WRITE_BIT,
-                          VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT);
+            if (sw->sgsrReady) {
+                VkDescriptorSet srcDs = stepOk ? sw->sgsrDsOut : sw->sgsrDsIn[cur.cSlot];
+                recordSgsrToSwap(d, sw, cmdOut, srcImg, srcOldL, srcDs,
+                                 sw->images[cur.synthIdx], VK_IMAGE_LAYOUT_UNDEFINED, fSrcQ, fDstQ);
+            } else {
+                recordBarrier(d, cmdOut, srcImg,
+                              srcOldL, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                              VK_ACCESS_MEMORY_WRITE_BIT, VK_ACCESS_TRANSFER_READ_BIT,
+                              VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
+                              fSrcQ, fDstQ);
+                recordBarrier(d, cmdOut, sw->images[cur.synthIdx],
+                              VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                              0, VK_ACCESS_TRANSFER_WRITE_BIT,
+                              VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT);
 
-            recordTransfer(d, sw, cmdOut, srcImg, sw->images[cur.synthIdx]);
+                recordTransfer(d, sw, cmdOut, srcImg, sw->images[cur.synthIdx]);
 
-            recordBarrier(d, cmdOut, sw->images[cur.synthIdx],
-                          VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_PRESENT_SRC_KHR,
-                          VK_ACCESS_TRANSFER_WRITE_BIT, 0,
-                          VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT);
-            recordBarrier(d, cmdOut, srcImg,
-                          VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, srcOldL,
-                          VK_ACCESS_TRANSFER_READ_BIT, VK_ACCESS_MEMORY_WRITE_BIT,
-                          VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
-                          fDstQ, fSrcQ);
+                recordBarrier(d, cmdOut, sw->images[cur.synthIdx],
+                              VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_PRESENT_SRC_KHR,
+                              VK_ACCESS_TRANSFER_WRITE_BIT, 0,
+                              VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT);
+                recordBarrier(d, cmdOut, srcImg,
+                              VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, srcOldL,
+                              VK_ACCESS_TRANSFER_READ_BIT, VK_ACCESS_MEMORY_WRITE_BIT,
+                              VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
+                              fDstQ, fSrcQ);
+            }
             d->endCommandBuffer(cmdOut);
 
             VkPipelineStageFlags acqStage = VK_PIPELINE_STAGE_TRANSFER_BIT;
@@ -805,12 +924,54 @@ static void vkSwapWorkerLoop(VkSwapState* sw) {
 
         // Present real frame N strictly after Synth(N-0.5), paced via VK_GOOGLE_display_timing
         if (!didSynth) sw->paceAnchorNs = 0;
+        bool realHasWait = false;
+        if (sw->sgsrReady) {
+            if (sw->fenceOutSubmitted[cur.cSlot]) {
+                d->waitForFences(d->device, 1, &sw->fenceOut[cur.cSlot], VK_TRUE, 50'000'000ULL);
+                sw->fenceOutSubmitted[cur.cSlot] = false;
+            }
+            if (sw->fenceRealSubmitted[cur.cSlot]) {
+                d->waitForFences(d->device, 1, &sw->fenceReal[cur.cSlot], VK_TRUE, 50'000'000ULL);
+                sw->fenceRealSubmitted[cur.cSlot] = false;
+            }
+            VkCommandBuffer cmdReal = sw->cmdRealOut[cur.cSlot];
+            VkFence fReal = sw->fenceReal[cur.cSlot];
+            VkSemaphore sRealDone = sw->semRealDone[cur.cSlot];
+            uint32_t fSrcQ = d->hasForeignQueue ? VK_QUEUE_FAMILY_FOREIGN_EXT : VK_QUEUE_FAMILY_IGNORED;
+            uint32_t fDstQ = d->hasForeignQueue ? cur.qFam : VK_QUEUE_FAMILY_IGNORED;
+
+            d->resetFences(d->device, 1, &fReal);
+            d->resetCommandBuffer(cmdReal, 0);
+            d->beginCommandBuffer(cmdReal, &bi);
+            recordSgsrToSwap(d, sw, cmdReal,
+                             sw->inImg[cur.cSlot].image, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+                             sw->sgsrDsIn[cur.cSlot],
+                             sw->images[cur.realIdx], VK_IMAGE_LAYOUT_PRESENT_SRC_KHR, fSrcQ, fDstQ);
+            d->endCommandBuffer(cmdReal);
+
+            VkSubmitInfo subReal{VK_STRUCTURE_TYPE_SUBMIT_INFO};
+            subReal.commandBufferCount = 1;
+            subReal.pCommandBuffers = &cmdReal;
+            subReal.signalSemaphoreCount = 1;
+            subReal.pSignalSemaphores = &sRealDone;
+            {
+                std::lock_guard<std::mutex> qlk(*cur.queueMtx);
+                if (d->queueSubmit(cur.queue, 1, &subReal, fReal) == VK_SUCCESS) {
+                    sw->fenceRealSubmitted[cur.cSlot] = true;
+                    realHasWait = true;
+                }
+            }
+        }
         VkPresentTimeGOOGLE realPt{sw->nextPresentId++, static_cast<uint64_t>(desiredRealNs)};
         VkPresentTimesInfoGOOGLE realPti{
             VK_STRUCTURE_TYPE_PRESENT_TIMES_INFO_GOOGLE, nullptr, 1, &realPt
         };
         VkPresentInfoKHR realPi{VK_STRUCTURE_TYPE_PRESENT_INFO_KHR};
         if (useTiming && didSynth && desiredRealNs > 0) realPi.pNext = &realPti;
+        if (realHasWait) {
+            realPi.waitSemaphoreCount = 1;
+            realPi.pWaitSemaphores = &sw->semRealDone[cur.cSlot];
+        }
         realPi.swapchainCount = 1;
         realPi.pSwapchains = &sw->handle;
         realPi.pImageIndices = &cur.realIdx;
@@ -931,6 +1092,33 @@ static void destroySwapPipe(VkSwapState* sw) {
         sw->fenceOut[i] = VK_NULL_HANDLE;
         sw->fenceOutSubmitted[i] = false;
     }
+    for (int i = 0; i < 2; ++i) {
+        if (sw->semRealDone[i] && d->destroySemaphore) d->destroySemaphore(d->device, sw->semRealDone[i], nullptr);
+        if (sw->fenceReal[i] && d->destroyFence) d->destroyFence(d->device, sw->fenceReal[i], nullptr);
+        if (sw->inView[i] && d->destroyImageView) d->destroyImageView(d->device, sw->inView[i], nullptr);
+        sw->semRealDone[i] = VK_NULL_HANDLE;
+        sw->fenceReal[i] = VK_NULL_HANDLE;
+        sw->fenceRealSubmitted[i] = false;
+        sw->inView[i] = VK_NULL_HANDLE;
+    }
+    if (sw->outView && d->destroyImageView) d->destroyImageView(d->device, sw->outView, nullptr);
+    if (sw->sgsrOutView && d->destroyImageView) d->destroyImageView(d->device, sw->sgsrOutView, nullptr);
+    if (sw->sgsrOutImg && d->destroyImage) d->destroyImage(d->device, sw->sgsrOutImg, nullptr);
+    if (sw->sgsrOutMem && d->freeMemory) d->freeMemory(d->device, sw->sgsrOutMem, nullptr);
+    if (sw->sgsrPipe && d->destroyPipeline) d->destroyPipeline(d->device, sw->sgsrPipe, nullptr);
+    if (sw->sgsrPipeLayout && d->destroyPipelineLayout) d->destroyPipelineLayout(d->device, sw->sgsrPipeLayout, nullptr);
+    if (sw->sgsrDsl && d->destroyDescriptorSetLayout) d->destroyDescriptorSetLayout(d->device, sw->sgsrDsl, nullptr);
+    if (sw->sgsrDescPool && d->destroyDescriptorPool) d->destroyDescriptorPool(d->device, sw->sgsrDescPool, nullptr);
+    if (sw->sgsrSampler && d->destroySampler) d->destroySampler(d->device, sw->sgsrSampler, nullptr);
+    sw->outView = sw->sgsrOutView = VK_NULL_HANDLE;
+    sw->sgsrOutImg = VK_NULL_HANDLE;
+    sw->sgsrOutMem = VK_NULL_HANDLE;
+    sw->sgsrPipe = VK_NULL_HANDLE;
+    sw->sgsrPipeLayout = VK_NULL_HANDLE;
+    sw->sgsrDsl = VK_NULL_HANDLE;
+    sw->sgsrDescPool = VK_NULL_HANDLE;
+    sw->sgsrSampler = VK_NULL_HANDLE;
+    sw->sgsrReady = false;
     if (sw->fenceIn && d->destroyFence) d->destroyFence(d->device, sw->fenceIn, nullptr);
     if (sw->cmdPool && d->destroyCommandPool) d->destroyCommandPool(d->device, sw->cmdPool, nullptr);
     destroyAhbVkImage(d, sw->inImg[0]);
@@ -950,11 +1138,11 @@ static bool initSwapPipe(VkSwapState* sw, uint32_t qFamily) {
              d ? (int)d->canImportAhb : 0, (int)sw->canTransfer, sw->extent.width, sw->extent.height, g_lastFailReason);
         return false;
     }
-    if (!createAhbVkImage(d, sw->extent.width, sw->extent.height,
+    if (!createAhbVkImage(d, sw->inExtent.width, sw->inExtent.height,
                           VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_SAMPLED_BIT, sw->inImg[0]) ||
-        !createAhbVkImage(d, sw->extent.width, sw->extent.height,
+        !createAhbVkImage(d, sw->inExtent.width, sw->inExtent.height,
                           VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_SAMPLED_BIT, sw->inImg[1]) ||
-        !createAhbVkImage(d, sw->extent.width, sw->extent.height,
+        !createAhbVkImage(d, sw->inExtent.width, sw->inExtent.height,
                           VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT, sw->outImg)) {
         g_lastFailReason = "ahb_alloc";
         LOGW("Failed to create AHardwareBuffer-backed VkImages (%ux%u)", sw->extent.width, sw->extent.height);
@@ -970,12 +1158,12 @@ static bool initSwapPipe(VkSwapState* sw, uint32_t qFamily) {
         destroySwapPipe(sw);
         return false;
     }
-    VkCommandBuffer bufs[3]{};
+    VkCommandBuffer bufs[5]{};
     VkCommandBufferAllocateInfo cai{};
     cai.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO;
     cai.commandPool = sw->cmdPool;
     cai.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
-    cai.commandBufferCount = 3;
+    cai.commandBufferCount = 5;
     if (d->allocateCommandBuffers(d->device, &cai, bufs) != VK_SUCCESS) {
         destroySwapPipe(sw);
         return false;
@@ -983,6 +1171,8 @@ static bool initSwapPipe(VkSwapState* sw, uint32_t qFamily) {
     sw->cmdCopyIn = bufs[0];
     sw->cmdCopyOut[0] = bufs[1];
     sw->cmdCopyOut[1] = bufs[2];
+    sw->cmdRealOut[0] = bufs[3];
+    sw->cmdRealOut[1] = bufs[4];
 
     VkFenceCreateInfo fci{VK_STRUCTURE_TYPE_FENCE_CREATE_INFO, nullptr, 0};
     VkSemaphoreCreateInfo sci{VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO, nullptr, 0};
@@ -997,7 +1187,146 @@ static bool initSwapPipe(VkSwapState* sw, uint32_t qFamily) {
         return false;
     }
 
-    if (!g_npu.initSession(sw->extent.width, sw->extent.height,
+    if (d->createFence(d->device, &fci, nullptr, &sw->fenceReal[0]) != VK_SUCCESS ||
+        d->createFence(d->device, &fci, nullptr, &sw->fenceReal[1]) != VK_SUCCESS ||
+        d->createSemaphore(d->device, &sci, nullptr, &sw->semRealDone[0]) != VK_SUCCESS ||
+        d->createSemaphore(d->device, &sci, nullptr, &sw->semRealDone[1]) != VK_SUCCESS) {
+        destroySwapPipe(sw);
+        return false;
+    }
+
+    if (g_cfg.upscale == "sgsr1" && d->createImageView && d->createSampler && d->createShaderModule &&
+        d->createDescriptorSetLayout && d->createPipelineLayout && d->createComputePipelines &&
+        d->createDescriptorPool && d->allocateDescriptorSets && d->updateDescriptorSets &&
+        d->getImageMemoryRequirements && d->cmdBindPipeline && d->cmdBindDescriptorSets &&
+        d->cmdPushConstants && d->cmdDispatch) {
+        auto makeView = [&](VkImage img) -> VkImageView {
+            VkImageViewCreateInfo ivci{VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO};
+            ivci.image = img;
+            ivci.viewType = VK_IMAGE_VIEW_TYPE_2D;
+            ivci.format = VK_FORMAT_R8G8B8A8_UNORM;
+            ivci.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+            VkImageView v = VK_NULL_HANDLE;
+            return (d->createImageView(d->device, &ivci, nullptr, &v) == VK_SUCCESS) ? v : VK_NULL_HANDLE;
+        };
+
+        VkImageCreateInfo ici{VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO};
+        ici.imageType = VK_IMAGE_TYPE_2D;
+        ici.format = VK_FORMAT_R8G8B8A8_UNORM;
+        ici.extent = {sw->extent.width, sw->extent.height, 1};
+        ici.mipLevels = 1;
+        ici.arrayLayers = 1;
+        ici.samples = VK_SAMPLE_COUNT_1_BIT;
+        ici.tiling = VK_IMAGE_TILING_OPTIMAL;
+        ici.usage = VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT;
+        ici.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+        ici.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+
+        bool sOk = (d->createImage(d->device, &ici, nullptr, &sw->sgsrOutImg) == VK_SUCCESS);
+        if (sOk) {
+            VkMemoryRequirements mr{};
+            d->getImageMemoryRequirements(d->device, sw->sgsrOutImg, &mr);
+            uint32_t mType = d->findMemType(mr.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
+            if (mType == UINT32_MAX) mType = d->findMemType(mr.memoryTypeBits, 0);
+            VkMemoryAllocateInfo mai{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};
+            mai.allocationSize = mr.size;
+            mai.memoryTypeIndex = mType;
+            sOk = (mType != UINT32_MAX &&
+                   d->allocateMemory(d->device, &mai, nullptr, &sw->sgsrOutMem) == VK_SUCCESS &&
+                   d->bindImageMemory(d->device, sw->sgsrOutImg, sw->sgsrOutMem, 0) == VK_SUCCESS);
+        }
+        if (sOk) {
+            sw->sgsrOutView = makeView(sw->sgsrOutImg);
+            sw->inView[0] = makeView(sw->inImg[0].image);
+            sw->inView[1] = makeView(sw->inImg[1].image);
+            sw->outView = makeView(sw->outImg.image);
+            VkSamplerCreateInfo smci{VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO};
+            smci.magFilter = VK_FILTER_LINEAR;
+            smci.minFilter = VK_FILTER_LINEAR;
+            smci.addressModeU = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
+            smci.addressModeV = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
+            smci.addressModeW = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
+            sOk = (sw->sgsrOutView && sw->inView[0] && sw->inView[1] && sw->outView &&
+                   d->createSampler(d->device, &smci, nullptr, &sw->sgsrSampler) == VK_SUCCESS);
+        }
+        if (sOk) {
+            VkDescriptorSetLayoutBinding binds[2]{};
+            binds[0] = {0, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr};
+            binds[1] = {1, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr};
+            VkDescriptorSetLayoutCreateInfo dslci{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO};
+            dslci.bindingCount = 2;
+            dslci.pBindings = binds;
+            VkPushConstantRange pcr{VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(SgsrPushConstants)};
+            VkPipelineLayoutCreateInfo plci{VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO};
+            plci.setLayoutCount = 1;
+            plci.pushConstantRangeCount = 1;
+            plci.pPushConstantRanges = &pcr;
+
+            VkShaderModuleCreateInfo smodci{VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO};
+            smodci.codeSize = sizeof(sgsr1_spv);
+            smodci.pCode = sgsr1_spv;
+            VkShaderModule smod = VK_NULL_HANDLE;
+
+            sOk = (d->createDescriptorSetLayout(d->device, &dslci, nullptr, &sw->sgsrDsl) == VK_SUCCESS);
+            if (sOk) {
+                plci.pSetLayouts = &sw->sgsrDsl;
+                sOk = (d->createPipelineLayout(d->device, &plci, nullptr, &sw->sgsrPipeLayout) == VK_SUCCESS &&
+                       d->createShaderModule(d->device, &smodci, nullptr, &smod) == VK_SUCCESS);
+            }
+            if (sOk) {
+                VkComputePipelineCreateInfo cpci{VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO};
+                cpci.stage = {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, nullptr, 0,
+                              VK_SHADER_STAGE_COMPUTE_BIT, smod, "main", nullptr};
+                cpci.layout = sw->sgsrPipeLayout;
+                sOk = (d->createComputePipelines(d->device, VK_NULL_HANDLE, 1, &cpci, nullptr, &sw->sgsrPipe) == VK_SUCCESS);
+            }
+            if (smod) d->destroyShaderModule(d->device, smod, nullptr);
+        }
+        if (sOk) {
+            VkDescriptorPoolSize psizes[2]{
+                {VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 3},
+                {VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 3}
+            };
+            VkDescriptorPoolCreateInfo dpci{VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO};
+            dpci.maxSets = 3;
+            dpci.poolSizeCount = 2;
+            dpci.pPoolSizes = psizes;
+            VkDescriptorSetLayout dsls[3]{sw->sgsrDsl, sw->sgsrDsl, sw->sgsrDsl};
+            VkDescriptorSet dsets[3]{};
+            VkDescriptorSetAllocateInfo dsai{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO};
+            dsai.descriptorSetCount = 3;
+            dsai.pSetLayouts = dsls;
+            sOk = (d->createDescriptorPool(d->device, &dpci, nullptr, &sw->sgsrDescPool) == VK_SUCCESS);
+            if (sOk) {
+                dsai.descriptorPool = sw->sgsrDescPool;
+                sOk = (d->allocateDescriptorSets(d->device, &dsai, dsets) == VK_SUCCESS);
+            }
+            if (sOk) {
+                sw->sgsrDsIn[0] = dsets[0];
+                sw->sgsrDsIn[1] = dsets[1];
+                sw->sgsrDsOut   = dsets[2];
+                VkImageView srcViews[3]{sw->inView[0], sw->inView[1], sw->outView};
+                for (int i = 0; i < 3; ++i) {
+                    VkDescriptorImageInfo diSrc{sw->sgsrSampler, srcViews[i], VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
+                    VkDescriptorImageInfo diDst{VK_NULL_HANDLE, sw->sgsrOutView, VK_IMAGE_LAYOUT_GENERAL};
+                    VkWriteDescriptorSet wds[2]{};
+                    wds[0] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, dsets[i], 0, 0, 1,
+                              VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, &diSrc, nullptr, nullptr};
+                    wds[1] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, dsets[i], 1, 0, 1,
+                              VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, &diDst, nullptr, nullptr};
+                    d->updateDescriptorSets(d->device, 2, wds, 0, nullptr);
+                }
+                sw->sgsrReady = true;
+                LOGI("Qualcomm SGSR v1 in-process compute pipeline READY (%ux%u -> %ux%u, sharp=%.2f)",
+                     sw->inExtent.width, sw->inExtent.height, sw->extent.width, sw->extent.height, g_cfg.sharpness);
+            }
+        }
+        if (!sOk) {
+            LOGW("SGSR v1 compute pipeline init failed — falling back to direct copy");
+        }
+    }
+
+    if (!g_npu.initSession(sw->inExtent.width, sw->inExtent.height,
                            sw->inImg[0].ahb, sw->inImg[1].ahb, sw->outImg.ahb)) {
         destroySwapPipe(sw);
         return false;
@@ -1148,6 +1477,27 @@ static VKAPI_ATTR VkResult VKAPI_CALL hook_vkCreateDevice(
     loadD(st->endCommandBuffer, "vkEndCommandBuffer");
     loadD(st->cmdPipelineBarrier, "vkCmdPipelineBarrier");
     loadD(st->cmdCopyImage, "vkCmdCopyImage");
+    loadD(st->getImageMemoryRequirements, "vkGetImageMemoryRequirements");
+    loadD(st->createImageView, "vkCreateImageView");
+    loadD(st->destroyImageView, "vkDestroyImageView");
+    loadD(st->createSampler, "vkCreateSampler");
+    loadD(st->destroySampler, "vkDestroySampler");
+    loadD(st->createShaderModule, "vkCreateShaderModule");
+    loadD(st->destroyShaderModule, "vkDestroyShaderModule");
+    loadD(st->createDescriptorSetLayout, "vkCreateDescriptorSetLayout");
+    loadD(st->destroyDescriptorSetLayout, "vkDestroyDescriptorSetLayout");
+    loadD(st->createPipelineLayout, "vkCreatePipelineLayout");
+    loadD(st->destroyPipelineLayout, "vkDestroyPipelineLayout");
+    loadD(st->createComputePipelines, "vkCreateComputePipelines");
+    loadD(st->destroyPipeline, "vkDestroyPipeline");
+    loadD(st->createDescriptorPool, "vkCreateDescriptorPool");
+    loadD(st->destroyDescriptorPool, "vkDestroyDescriptorPool");
+    loadD(st->allocateDescriptorSets, "vkAllocateDescriptorSets");
+    loadD(st->updateDescriptorSets, "vkUpdateDescriptorSets");
+    loadD(st->cmdBindPipeline, "vkCmdBindPipeline");
+    loadD(st->cmdBindDescriptorSets, "vkCmdBindDescriptorSets");
+    loadD(st->cmdPushConstants, "vkCmdPushConstants");
+    loadD(st->cmdDispatch, "vkCmdDispatch");
     loadD(st->cmdBlitImage, "vkCmdBlitImage");
     loadD(st->createFence, "vkCreateFence");
     loadD(st->destroyFence, "vkDestroyFence");
@@ -1347,6 +1697,12 @@ static VKAPI_ATTR VkResult VKAPI_CALL hook_vkCreateSwapchainKHR(
         if (haveCaps && caps.maxImageCount > 0) wantCnt = std::min(wantCnt, caps.maxImageCount);
         modCi.minImageCount = wantCnt;
         if (g_cfg.forcePresentMode) modCi.presentMode = g_cfg.forcedPresentMode;
+        if (g_cfg.upscale == "sgsr1" && haveCaps &&
+            caps.currentExtent.width != 0xFFFFFFFFu && caps.currentExtent.height != 0xFFFFFFFFu &&
+            caps.currentExtent.width > modCi.imageExtent.width &&
+            caps.currentExtent.height > modCi.imageExtent.height) {
+            modCi.imageExtent = caps.currentExtent;
+        }
     }
 
     VkResult res = realFn(device, &modCi, pAllocator, pSwapchain);
@@ -1361,7 +1717,8 @@ static VKAPI_ATTR VkResult VKAPI_CALL hook_vkCreateSwapchainKHR(
     auto sw = std::make_unique<VkSwapState>();
     sw->dev = d;
     sw->handle = *pSwapchain;
-    sw->extent = pCreateInfo->imageExtent;
+    sw->inExtent = pCreateInfo->imageExtent;
+    sw->extent = modCi.imageExtent;
     sw->format = pCreateInfo->imageFormat;
     sw->presentMode = modCi.presentMode;
     sw->canTransfer = canXfer;
@@ -1513,7 +1870,7 @@ static VKAPI_ATTR VkResult VKAPI_CALL hook_vkQueuePresentKHR(VkQueue queue, cons
                   0, VK_ACCESS_TRANSFER_WRITE_BIT,
                   VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT);
 
-    recordTransfer(d, sw, sw->cmdCopyIn, sw->images[realIdx], dstIn.image);
+    recordTransferExt(d, sw, sw->cmdCopyIn, sw->images[realIdx], dstIn.image, sw->inExtent);
 
     recordBarrier(d, sw->cmdCopyIn, sw->images[realIdx],
                   VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_IMAGE_LAYOUT_PRESENT_SRC_KHR,
