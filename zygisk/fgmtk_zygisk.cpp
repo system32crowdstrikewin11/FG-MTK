@@ -22,6 +22,7 @@
 #include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <condition_variable>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -49,9 +50,6 @@
 #ifndef EGL_IMAGE_PRESERVED_KHR
 #define EGL_IMAGE_PRESERVED_KHR 0x30D2
 #endif
-#ifndef GL_TEXTURE_EXTERNAL_OES
-#define GL_TEXTURE_EXTERNAL_OES 0x8D65
-#endif
 
 namespace {
 
@@ -68,9 +66,9 @@ static int64_t nowNs() {
 // ---------- Runtime Config ----------
 struct FgConfig {
     bool enabled = true;
-    std::string api = "auto";      // auto | vulkan | opengl | lib*.so
-    std::string backend = "npu";   // npu | gpu
-    int64_t targetInputNs = 16'666'667LL; // 60 -> 120 default
+    std::string api = "auto";
+    std::string backend = "npu";
+    int64_t targetInputNs = 16'666'667LL;
     bool forcePresentMode = true;
     VkPresentModeKHR forcedPresentMode = VK_PRESENT_MODE_FIFO_KHR;
     float sharpness = 0.25f;
@@ -82,6 +80,7 @@ struct FgConfig {
 static FgConfig g_cfg;
 static std::string g_pkg;
 static int g_listenFd = -1;
+static const char* g_lastFailReason = "init";
 
 static void parseConfigString(const std::string& raw, FgConfig& c) {
     std::istringstream iss(raw);
@@ -146,8 +145,6 @@ struct AhbApi {
 static AhbApi g_ahb;
 
 // ---------- Telemetry Emitter (500ms -> FGMTK_STAT) ----------
-static const char* g_lastFailReason = "init";
-
 static void recordTelemetry(const char* apiName, bool didSynth, float stepMs, uint32_t w, uint32_t h, const char* why = "ok") {
     static std::mutex s_mtx;
     static int64_t s_lastEmitNs = 0;
@@ -212,6 +209,7 @@ public:
         cfd_ = accept(g_listenFd, nullptr, nullptr);
         if (cfd_ < 0) {
             LOGW("accept() from fgmtkd failed");
+            g_lastFailReason = "no_daemon";
             failedConnect_ = true;
             return false;
         }
@@ -297,7 +295,7 @@ private:
 static FgmtkNpuClient g_npu;
 
 // =========================================================================
-// DIRECT VULKAN SWAPCHAIN HOOK (Zero GraphicsEnv / Zero vkCreateInstance mod)
+// DIRECT VULKAN SWAPCHAIN HOOK (Async Worker Thread -> Zero Render Stall)
 // =========================================================================
 static std::mutex g_vkMtx;
 static VkInstance g_vkInstance = VK_NULL_HANDLE;
@@ -309,6 +307,11 @@ static PFN_vkCreateDevice        g_real_createDevice = nullptr;
 static PFN_vkDestroyDevice       g_real_destroyDevice = nullptr;
 static PFN_vkGetDeviceQueue      g_real_getDeviceQueue = nullptr;
 static PFN_vkGetDeviceQueue2     g_real_getDeviceQueue2 = nullptr;
+static PFN_vkQueueSubmit         g_real_queueSubmit = nullptr;
+#ifdef VK_VERSION_1_3
+static PFN_vkQueueSubmit2        g_real_queueSubmit2 = nullptr;
+#endif
+static PFN_vkQueueWaitIdle       g_real_queueWaitIdle = nullptr;
 static PFN_vkCreateSwapchainKHR  g_real_createSwapchain = nullptr;
 static PFN_vkDestroySwapchainKHR g_real_destroySwapchain = nullptr;
 static PFN_vkQueuePresentKHR     g_real_queuePresent = nullptr;
@@ -337,6 +340,10 @@ struct VkDevState {
     PFN_vkAcquireNextImageKHR acquireNextImage = nullptr;
     PFN_vkQueuePresentKHR queuePresent = nullptr;
     PFN_vkQueueSubmit queueSubmit = nullptr;
+#ifdef VK_VERSION_1_3
+    PFN_vkQueueSubmit2 queueSubmit2 = nullptr;
+#endif
+    PFN_vkQueueWaitIdle queueWaitIdle = nullptr;
     PFN_vkDeviceWaitIdle deviceWaitIdle = nullptr;
     PFN_vkCreateCommandPool createCommandPool = nullptr;
     PFN_vkDestroyCommandPool destroyCommandPool = nullptr;
@@ -345,6 +352,7 @@ struct VkDevState {
     PFN_vkBeginCommandBuffer beginCommandBuffer = nullptr;
     PFN_vkEndCommandBuffer endCommandBuffer = nullptr;
     PFN_vkCmdPipelineBarrier cmdPipelineBarrier = nullptr;
+    PFN_vkCmdCopyImage cmdCopyImage = nullptr;
     PFN_vkCmdBlitImage cmdBlitImage = nullptr;
     PFN_vkCreateFence createFence = nullptr;
     PFN_vkDestroyFence destroyFence = nullptr;
@@ -360,6 +368,13 @@ struct VkDevState {
     PFN_vkGetAndroidHardwareBufferPropertiesANDROID getAhbProps = nullptr;
 
     std::unordered_map<VkQueue, uint32_t> queueFamilies;
+    std::unordered_map<VkQueue, std::unique_ptr<std::mutex>> queueMtxs;
+
+    std::mutex* getQueueMtxLocked(VkQueue q) {
+        auto& ptr = queueMtxs[q];
+        if (!ptr) ptr = std::make_unique<std::mutex>();
+        return ptr.get();
+    }
 
     uint32_t findMemType(uint32_t typeBits, VkMemoryPropertyFlags req) const {
         for (uint32_t i = 0; i < memProps.memoryTypeCount; ++i) {
@@ -371,13 +386,27 @@ struct VkDevState {
     }
 };
 
+struct VkSwapJob {
+    VkQueue queue = VK_NULL_HANDLE;
+    std::mutex* queueMtx = nullptr;
+    PFN_vkQueuePresentKHR realPresent = nullptr;
+    uint32_t realIdx = 0;
+    uint32_t cSlot = 0;
+    uint32_t pSlot = 0;
+    bool canSynth = false;
+    int64_t halfDtNs = 8'333'333LL;
+    const char* bypassWhy = "ok";
+};
+
 struct VkSwapState {
     VkDevState* dev = nullptr;
     VkSwapchainKHR handle = VK_NULL_HANDLE;
     VkExtent2D extent{0, 0};
     VkFormat format = VK_FORMAT_R8G8B8A8_UNORM;
+    VkPresentModeKHR presentMode = VK_PRESENT_MODE_FIFO_KHR;
     std::vector<VkImage> images;
     bool canTransfer = false;
+    bool useCopy = false;
 
     bool pipeTried = false;
     bool pipeReady = false;
@@ -386,6 +415,7 @@ struct VkSwapState {
     VkCommandBuffer cmdCopyOut = VK_NULL_HANDLE;
     VkFence fenceIn = VK_NULL_HANDLE;
     VkFence fenceOut = VK_NULL_HANDLE;
+    bool fenceOutSubmitted = false;
     VkSemaphore semSynthAcq = VK_NULL_HANDLE;
     VkSemaphore semSynthDone = VK_NULL_HANDLE;
 
@@ -397,11 +427,183 @@ struct VkSwapState {
     int64_t lastCapNs = 0;
     int64_t lastFrameNs = 0;
     int64_t smoothedDtNs = 16'666'667LL;
+
+    std::mutex workerMtx;
+    std::condition_variable workerCv;
+    std::thread workerThread;
+    bool workerStop = false;
+    bool jobPending = false;
+    VkSwapJob job{};
 };
 
 static std::unordered_map<VkDevice, std::unique_ptr<VkDevState>> g_vkDevs;
 static std::unordered_map<VkQueue, VkDevState*> g_vkQueueToDev;
 static std::unordered_map<VkSwapchainKHR, std::unique_ptr<VkSwapState>> g_vkSwaps;
+
+static void recordBarrier(VkDevState* d, VkCommandBuffer cmd, VkImage img,
+                          VkImageLayout oldL, VkImageLayout newL,
+                          VkAccessFlags srcA, VkAccessFlags dstA,
+                          VkPipelineStageFlags srcS, VkPipelineStageFlags dstS) {
+    VkImageMemoryBarrier b{};
+    b.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
+    b.oldLayout = oldL;
+    b.newLayout = newL;
+    b.srcAccessMask = srcA;
+    b.dstAccessMask = dstA;
+    b.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+    b.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+    b.image = img;
+    b.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+    d->cmdPipelineBarrier(cmd, srcS, dstS, 0, 0, nullptr, 0, nullptr, 1, &b);
+}
+
+static void recordTransfer(VkDevState* d, VkSwapState* sw, VkCommandBuffer cmd,
+                           VkImage srcImg, VkImage dstImg) {
+    if (sw->useCopy && d->cmdCopyImage) {
+        VkImageCopy cp{};
+        cp.srcSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+        cp.dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+        cp.extent = {sw->extent.width, sw->extent.height, 1};
+        d->cmdCopyImage(cmd, srcImg, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                        dstImg, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &cp);
+    } else {
+        VkImageBlit blit{};
+        blit.srcSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+        blit.srcOffsets[1] = {static_cast<int32_t>(sw->extent.width), static_cast<int32_t>(sw->extent.height), 1};
+        blit.dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+        blit.dstOffsets[1] = {static_cast<int32_t>(sw->extent.width), static_cast<int32_t>(sw->extent.height), 1};
+        d->cmdBlitImage(cmd, srcImg, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                        dstImg, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &blit, VK_FILTER_NEAREST);
+    }
+}
+
+static void vkSwapWorkerLoop(VkSwapState* sw) {
+    VkDevState* d = sw->dev;
+    VkCommandBufferBeginInfo bi{
+        VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO, nullptr,
+        VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT, nullptr
+    };
+
+    while (true) {
+        VkSwapJob cur{};
+        {
+            std::unique_lock<std::mutex> lk(sw->workerMtx);
+            sw->workerCv.wait(lk, [&]() { return sw->jobPending || sw->workerStop; });
+            if (sw->workerStop && !sw->jobPending) break;
+            cur = sw->job;
+        }
+
+        // Wait for GPU frame render + copy to inImg[cSlot] (overlapped with Unity's next frame!)
+        d->waitForFences(d->device, 1, &sw->fenceIn, VK_TRUE, 100'000'000ULL);
+
+        bool didSynth = false;
+        float stepMs = 0.0f;
+        const char* why = cur.bypassWhy;
+
+        if (cur.canSynth && g_npu.isReady() && d->acquireNextImage) {
+            if (sw->fenceOutSubmitted) {
+                d->waitForFences(d->device, 1, &sw->fenceOut, VK_TRUE, 50'000'000ULL);
+                sw->fenceOutSubmitted = false;
+            }
+            uint32_t synthIdx = UINT32_MAX;
+            VkResult acq = d->acquireNextImage(
+                d->device, sw->handle, 4'000'000ULL, sw->semSynthAcq, VK_NULL_HANDLE, &synthIdx);
+            if ((acq == VK_SUCCESS || acq == VK_SUBOPTIMAL_KHR) &&
+                synthIdx < sw->images.size() && synthIdx != cur.realIdx) {
+                int64_t tStepStart = nowNs();
+                if (!g_npu.step(cur.pSlot, cur.cSlot, &stepMs)) {
+                    why = "step_fail";
+                } else {
+                    d->resetFences(d->device, 1, &sw->fenceOut);
+                    d->resetCommandBuffer(sw->cmdCopyOut, 0);
+                    d->beginCommandBuffer(sw->cmdCopyOut, &bi);
+
+                    recordBarrier(d, sw->cmdCopyOut, sw->outImg.image,
+                                  VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                                  VK_ACCESS_MEMORY_WRITE_BIT, VK_ACCESS_TRANSFER_READ_BIT,
+                                  VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT);
+                    recordBarrier(d, sw->cmdCopyOut, sw->images[synthIdx],
+                                  VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                                  0, VK_ACCESS_TRANSFER_WRITE_BIT,
+                                  VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT);
+
+                    recordTransfer(d, sw, sw->cmdCopyOut, sw->outImg.image, sw->images[synthIdx]);
+
+                    recordBarrier(d, sw->cmdCopyOut, sw->images[synthIdx],
+                                  VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_PRESENT_SRC_KHR,
+                                  VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_MEMORY_READ_BIT,
+                                  VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT);
+                    recordBarrier(d, sw->cmdCopyOut, sw->outImg.image,
+                                  VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_IMAGE_LAYOUT_GENERAL,
+                                  VK_ACCESS_TRANSFER_READ_BIT, VK_ACCESS_MEMORY_WRITE_BIT,
+                                  VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT);
+                    d->endCommandBuffer(sw->cmdCopyOut);
+
+                    VkPipelineStageFlags acqStage = VK_PIPELINE_STAGE_TRANSFER_BIT;
+                    VkSubmitInfo subOut{VK_STRUCTURE_TYPE_SUBMIT_INFO};
+                    subOut.waitSemaphoreCount = 1;
+                    subOut.pWaitSemaphores = &sw->semSynthAcq;
+                    subOut.pWaitDstStageMask = &acqStage;
+                    subOut.commandBufferCount = 1;
+                    subOut.pCommandBuffers = &sw->cmdCopyOut;
+                    subOut.signalSemaphoreCount = 1;
+                    subOut.pSignalSemaphores = &sw->semSynthDone;
+
+                    VkResult subRes = VK_ERROR_DEVICE_LOST;
+                    VkResult spRes = VK_ERROR_DEVICE_LOST;
+                    {
+                        std::lock_guard<std::mutex> qlk(*cur.queueMtx);
+                        subRes = d->queueSubmit(cur.queue, 1, &subOut, sw->fenceOut);
+                        if (subRes == VK_SUCCESS) {
+                            sw->fenceOutSubmitted = true;
+                            VkPresentInfoKHR synthPi{VK_STRUCTURE_TYPE_PRESENT_INFO_KHR};
+                            synthPi.waitSemaphoreCount = 1;
+                            synthPi.pWaitSemaphores = &sw->semSynthDone;
+                            synthPi.swapchainCount = 1;
+                            synthPi.pSwapchains = &sw->handle;
+                            synthPi.pImageIndices = &synthIdx;
+                            spRes = cur.realPresent(cur.queue, &synthPi);
+                        }
+                    }
+
+                    if (spRes == VK_SUCCESS || spRes == VK_SUBOPTIMAL_KHR) {
+                        didSynth = true;
+                        // FIFO BufferQueue already paces queued frames 1 VSync apart; only sleep for MAILBOX/IMMEDIATE
+                        if (sw->presentMode != VK_PRESENT_MODE_FIFO_KHR) {
+                            int64_t spent = nowNs() - tStepStart;
+                            if (cur.halfDtNs > spent + 500'000LL) {
+                                int64_t nap = std::min<int64_t>(cur.halfDtNs - spent, 8'000'000LL);
+                                std::this_thread::sleep_for(std::chrono::nanoseconds(nap));
+                            }
+                        }
+                    } else {
+                        why = "pres_fail";
+                    }
+                }
+            } else {
+                why = "acq_fail";
+            }
+        }
+
+        // Present real frame N strictly after Synth(N-0.5)
+        VkPresentInfoKHR realPi{VK_STRUCTURE_TYPE_PRESENT_INFO_KHR};
+        realPi.swapchainCount = 1;
+        realPi.pSwapchains = &sw->handle;
+        realPi.pImageIndices = &cur.realIdx;
+        {
+            std::lock_guard<std::mutex> qlk(*cur.queueMtx);
+            cur.realPresent(cur.queue, &realPi);
+        }
+
+        recordTelemetry("Vulkan", didSynth, stepMs, sw->extent.width, sw->extent.height, didSynth ? "ok" : why);
+
+        {
+            std::lock_guard<std::mutex> lk(sw->workerMtx);
+            sw->jobPending = false;
+        }
+        sw->workerCv.notify_all();
+    }
+}
 
 static void destroyAhbVkImage(VkDevState* d, VkAhbImage& img) {
     if (img.image && d->destroyImage) d->destroyImage(d->device, img.image, nullptr);
@@ -484,7 +686,16 @@ static bool createAhbVkImage(VkDevState* d, uint32_t w, uint32_t h, VkImageUsage
 }
 
 static void destroySwapPipe(VkSwapState* sw) {
-    if (!sw || !sw->dev) return;
+    if (!sw) return;
+    if (sw->workerThread.joinable()) {
+        {
+            std::lock_guard<std::mutex> lk(sw->workerMtx);
+            sw->workerStop = true;
+        }
+        sw->workerCv.notify_all();
+        sw->workerThread.join();
+    }
+    if (!sw->dev) return;
     VkDevState* d = sw->dev;
     if (d->deviceWaitIdle) d->deviceWaitIdle(d->device);
     if (sw->semSynthAcq && d->destroySemaphore) d->destroySemaphore(d->device, sw->semSynthAcq, nullptr);
@@ -500,6 +711,7 @@ static void destroySwapPipe(VkSwapState* sw) {
     sw->semSynthDone = VK_NULL_HANDLE;
     sw->fenceIn = VK_NULL_HANDLE;
     sw->fenceOut = VK_NULL_HANDLE;
+    sw->fenceOutSubmitted = false;
     sw->pipeReady = false;
 }
 
@@ -561,27 +773,13 @@ static bool initSwapPipe(VkSwapState* sw, uint32_t qFamily) {
         return false;
     }
 
+    sw->workerStop = false;
+    sw->jobPending = false;
+    sw->workerThread = std::thread(vkSwapWorkerLoop, sw);
     sw->pipeReady = true;
-    LOGI("VK MDLA 5.0 NPU swapchain pipeline READY (%ux%u, images=%zu)",
-         sw->extent.width, sw->extent.height, sw->images.size());
+    LOGI("VK MDLA 5.0 NPU async pipeline READY (%ux%u, imgs=%zu, copy=%d, present=%d)",
+         sw->extent.width, sw->extent.height, sw->images.size(), sw->useCopy ? 1 : 0, static_cast<int>(sw->presentMode));
     return true;
-}
-
-static void recordBarrier(VkDevState* d, VkCommandBuffer cmd, VkImage img,
-                          VkImageLayout oldL, VkImageLayout newL,
-                          VkAccessFlags srcA, VkAccessFlags dstA,
-                          VkPipelineStageFlags srcS, VkPipelineStageFlags dstS) {
-    VkImageMemoryBarrier b{};
-    b.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
-    b.oldLayout = oldL;
-    b.newLayout = newL;
-    b.srcAccessMask = srcA;
-    b.dstAccessMask = dstA;
-    b.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
-    b.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
-    b.image = img;
-    b.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
-    d->cmdPipelineBarrier(cmd, srcS, dstS, 0, 0, nullptr, 0, nullptr, 1, &b);
 }
 
 static VKAPI_ATTR VkResult VKAPI_CALL hook_vkCreateInstance(
@@ -648,7 +846,6 @@ static VKAPI_ATTR VkResult VKAPI_CALL hook_vkCreateDevice(
                     enabledSet.insert(dep);
                 }
             }
-
             VkDeviceCreateInfo modCi = *pCreateInfo;
             modCi.enabledExtensionCount = static_cast<uint32_t>(exts.size());
             modCi.ppEnabledExtensionNames = exts.data();
@@ -699,6 +896,10 @@ static VKAPI_ATTR VkResult VKAPI_CALL hook_vkCreateDevice(
     loadD(st->acquireNextImage, "vkAcquireNextImageKHR");
     loadD(st->queuePresent, "vkQueuePresentKHR");
     loadD(st->queueSubmit, "vkQueueSubmit");
+#ifdef VK_VERSION_1_3
+    loadD(st->queueSubmit2, "vkQueueSubmit2");
+#endif
+    loadD(st->queueWaitIdle, "vkQueueWaitIdle");
     loadD(st->deviceWaitIdle, "vkDeviceWaitIdle");
     loadD(st->createCommandPool, "vkCreateCommandPool");
     loadD(st->destroyCommandPool, "vkDestroyCommandPool");
@@ -707,6 +908,7 @@ static VKAPI_ATTR VkResult VKAPI_CALL hook_vkCreateDevice(
     loadD(st->beginCommandBuffer, "vkBeginCommandBuffer");
     loadD(st->endCommandBuffer, "vkEndCommandBuffer");
     loadD(st->cmdPipelineBarrier, "vkCmdPipelineBarrier");
+    loadD(st->cmdCopyImage, "vkCmdCopyImage");
     loadD(st->cmdBlitImage, "vkCmdBlitImage");
     loadD(st->createFence, "vkCreateFence");
     loadD(st->destroyFence, "vkDestroyFence");
@@ -732,6 +934,7 @@ static VKAPI_ATTR VkResult VKAPI_CALL hook_vkCreateDevice(
 
 static VKAPI_ATTR void VKAPI_CALL hook_vkDestroyDevice(VkDevice device, const VkAllocationCallbacks* pAllocator) {
     PFN_vkDestroyDevice realFn = g_real_destroyDevice;
+    std::vector<std::unique_ptr<VkSwapState>> swapsToDestroy;
     {
         std::lock_guard<std::mutex> lk(g_vkMtx);
         auto it = g_vkDevs.find(device);
@@ -740,12 +943,22 @@ static VKAPI_ATTR void VKAPI_CALL hook_vkDestroyDevice(VkDevice device, const Vk
             if (d->destroyDevice) realFn = d->destroyDevice;
             for (auto sit = g_vkSwaps.begin(); sit != g_vkSwaps.end();) {
                 if (sit->second->dev == d) {
-                    destroySwapPipe(sit->second.get());
+                    swapsToDestroy.push_back(std::move(sit->second));
                     sit = g_vkSwaps.erase(sit);
                 } else {
                     ++sit;
                 }
             }
+        }
+    }
+    for (auto& sw : swapsToDestroy) destroySwapPipe(sw.get());
+    swapsToDestroy.clear();
+
+    {
+        std::lock_guard<std::mutex> lk(g_vkMtx);
+        auto it = g_vkDevs.find(device);
+        if (it != g_vkDevs.end()) {
+            VkDevState* d = it->second.get();
             for (auto qit = g_vkQueueToDev.begin(); qit != g_vkQueueToDev.end();) {
                 if (qit->second == d) qit = g_vkQueueToDev.erase(qit);
                 else ++qit;
@@ -772,6 +985,7 @@ static VKAPI_ATTR void VKAPI_CALL hook_vkGetDeviceQueue(
     if (d && pQueue && *pQueue) {
         std::lock_guard<std::mutex> lk(g_vkMtx);
         d->queueFamilies[*pQueue] = queueFamilyIndex;
+        d->getQueueMtxLocked(*pQueue);
         g_vkQueueToDev[*pQueue] = d;
     }
 }
@@ -792,8 +1006,70 @@ static VKAPI_ATTR void VKAPI_CALL hook_vkGetDeviceQueue2(
     if (d && pQueueInfo && pQueue && *pQueue) {
         std::lock_guard<std::mutex> lk(g_vkMtx);
         d->queueFamilies[*pQueue] = pQueueInfo->queueFamilyIndex;
+        d->getQueueMtxLocked(*pQueue);
         g_vkQueueToDev[*pQueue] = d;
     }
+}
+
+static VKAPI_ATTR VkResult VKAPI_CALL hook_vkQueueSubmit(
+    VkQueue queue, uint32_t submitCount, const VkSubmitInfo* pSubmits, VkFence fence) {
+    PFN_vkQueueSubmit realFn = g_real_queueSubmit;
+    std::mutex* qMtx = nullptr;
+    {
+        std::lock_guard<std::mutex> lk(g_vkMtx);
+        auto it = g_vkQueueToDev.find(queue);
+        if (it != g_vkQueueToDev.end()) {
+            if (it->second->queueSubmit) realFn = it->second->queueSubmit;
+            qMtx = it->second->getQueueMtxLocked(queue);
+        }
+    }
+    if (!realFn) return VK_ERROR_DEVICE_LOST;
+    if (qMtx) {
+        std::lock_guard<std::mutex> qlk(*qMtx);
+        return realFn(queue, submitCount, pSubmits, fence);
+    }
+    return realFn(queue, submitCount, pSubmits, fence);
+}
+
+#ifdef VK_VERSION_1_3
+static VKAPI_ATTR VkResult VKAPI_CALL hook_vkQueueSubmit2(
+    VkQueue queue, uint32_t submitCount, const VkSubmitInfo2* pSubmits, VkFence fence) {
+    PFN_vkQueueSubmit2 realFn = g_real_queueSubmit2;
+    std::mutex* qMtx = nullptr;
+    {
+        std::lock_guard<std::mutex> lk(g_vkMtx);
+        auto it = g_vkQueueToDev.find(queue);
+        if (it != g_vkQueueToDev.end()) {
+            if (it->second->queueSubmit2) realFn = it->second->queueSubmit2;
+            qMtx = it->second->getQueueMtxLocked(queue);
+        }
+    }
+    if (!realFn) return VK_ERROR_DEVICE_LOST;
+    if (qMtx) {
+        std::lock_guard<std::mutex> qlk(*qMtx);
+        return realFn(queue, submitCount, pSubmits, fence);
+    }
+    return realFn(queue, submitCount, pSubmits, fence);
+}
+#endif
+
+static VKAPI_ATTR VkResult VKAPI_CALL hook_vkQueueWaitIdle(VkQueue queue) {
+    PFN_vkQueueWaitIdle realFn = g_real_queueWaitIdle;
+    std::mutex* qMtx = nullptr;
+    {
+        std::lock_guard<std::mutex> lk(g_vkMtx);
+        auto it = g_vkQueueToDev.find(queue);
+        if (it != g_vkQueueToDev.end()) {
+            if (it->second->queueWaitIdle) realFn = it->second->queueWaitIdle;
+            qMtx = it->second->getQueueMtxLocked(queue);
+        }
+    }
+    if (!realFn) return VK_ERROR_DEVICE_LOST;
+    if (qMtx) {
+        std::lock_guard<std::mutex> qlk(*qMtx);
+        return realFn(queue);
+    }
+    return realFn(queue);
 }
 
 static VKAPI_ATTR VkResult VKAPI_CALL hook_vkCreateSwapchainKHR(
@@ -826,7 +1102,7 @@ static VKAPI_ATTR VkResult VKAPI_CALL hook_vkCreateSwapchainKHR(
             modCi.imageUsage |= VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
             canXfer = true;
         }
-        uint32_t wantCnt = std::max<uint32_t>(modCi.minImageCount, 4u);
+        uint32_t wantCnt = std::max<uint32_t>(modCi.minImageCount, 5u);
         if (haveCaps && caps.maxImageCount > 0) wantCnt = std::min(wantCnt, caps.maxImageCount);
         modCi.minImageCount = wantCnt;
         if (g_cfg.forcePresentMode) modCi.presentMode = g_cfg.forcedPresentMode;
@@ -834,6 +1110,7 @@ static VKAPI_ATTR VkResult VKAPI_CALL hook_vkCreateSwapchainKHR(
 
     VkResult res = realFn(device, &modCi, pAllocator, pSwapchain);
     if (res != VK_SUCCESS) {
+        modCi = *pCreateInfo;
         canXfer = (pCreateInfo->imageUsage & (VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT)) ==
                   (VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT);
         res = realFn(device, pCreateInfo, pAllocator, pSwapchain);
@@ -845,7 +1122,10 @@ static VKAPI_ATTR VkResult VKAPI_CALL hook_vkCreateSwapchainKHR(
     sw->handle = *pSwapchain;
     sw->extent = pCreateInfo->imageExtent;
     sw->format = pCreateInfo->imageFormat;
+    sw->presentMode = modCi.presentMode;
     sw->canTransfer = canXfer;
+    sw->useCopy = (d->cmdCopyImage != nullptr) &&
+                  (sw->format == VK_FORMAT_R8G8B8A8_UNORM || sw->format == VK_FORMAT_R8G8B8A8_SRGB);
 
     if (d->getSwapchainImages) {
         uint32_t cnt = 0;
@@ -854,9 +1134,9 @@ static VKAPI_ATTR VkResult VKAPI_CALL hook_vkCreateSwapchainKHR(
             d->getSwapchainImages(device, *pSwapchain, &cnt, sw->images.data());
         }
     }
-    LOGI("Swapchain hooked: %ux%u fmt=%d imgs=%zu present=%d canXfer=%d",
+    LOGI("Swapchain hooked: %ux%u fmt=%d imgs=%zu present=%d canXfer=%d copy=%d",
          sw->extent.width, sw->extent.height, static_cast<int>(sw->format),
-         sw->images.size(), static_cast<int>(modCi.presentMode), canXfer ? 1 : 0);
+         sw->images.size(), static_cast<int>(sw->presentMode), canXfer ? 1 : 0, sw->useCopy ? 1 : 0);
     {
         std::lock_guard<std::mutex> lk(g_vkMtx);
         g_vkSwaps[*pSwapchain] = std::move(sw);
@@ -867,22 +1147,25 @@ static VKAPI_ATTR VkResult VKAPI_CALL hook_vkCreateSwapchainKHR(
 static VKAPI_ATTR void VKAPI_CALL hook_vkDestroySwapchainKHR(
     VkDevice device, VkSwapchainKHR swapchain, const VkAllocationCallbacks* pAllocator) {
     PFN_vkDestroySwapchainKHR realFn = g_real_destroySwapchain;
+    std::unique_ptr<VkSwapState> toDestroy;
     {
         std::lock_guard<std::mutex> lk(g_vkMtx);
         auto dit = g_vkDevs.find(device);
         if (dit != g_vkDevs.end() && dit->second->destroySwapchain) realFn = dit->second->destroySwapchain;
         auto sit = g_vkSwaps.find(swapchain);
         if (sit != g_vkSwaps.end()) {
-            destroySwapPipe(sit->second.get());
+            toDestroy = std::move(sit->second);
             g_vkSwaps.erase(sit);
         }
     }
+    if (toDestroy) destroySwapPipe(toDestroy.get());
     if (realFn) realFn(device, swapchain, pAllocator);
 }
 
 static VKAPI_ATTR VkResult VKAPI_CALL hook_vkQueuePresentKHR(VkQueue queue, const VkPresentInfoKHR* pPresentInfo) {
     VkDevState* d = nullptr;
     VkSwapState* sw = nullptr;
+    std::mutex* qMtx = nullptr;
     uint32_t qFam = 0;
     PFN_vkQueuePresentKHR realFn = g_real_queuePresent;
 
@@ -901,30 +1184,45 @@ static VKAPI_ATTR VkResult VKAPI_CALL hook_vkQueuePresentKHR(VkQueue queue, cons
             if (d->queuePresent) realFn = d->queuePresent;
             auto fit = d->queueFamilies.find(queue);
             qFam = (fit != d->queueFamilies.end()) ? fit->second : d->defaultQueueFamily;
+            qMtx = d->getQueueMtxLocked(queue);
         }
     }
 
     if (!realFn) return VK_ERROR_DEVICE_LOST;
-    if (!g_cfg.enabled || !allowVulkan() || !d || !sw || !pPresentInfo || pPresentInfo->swapchainCount != 1) {
+    auto passthrough = [&]() -> VkResult {
+        if (qMtx) {
+            std::lock_guard<std::mutex> qlk(*qMtx);
+            return realFn(queue, pPresentInfo);
+        }
         return realFn(queue, pPresentInfo);
+    };
+
+    if (!g_cfg.enabled || !allowVulkan() || !d || !sw || !qMtx || !pPresentInfo || pPresentInfo->swapchainCount != 1) {
+        return passthrough();
     }
 
     uint32_t realIdx = pPresentInfo->pImageIndices[0];
-    if (realIdx >= sw->images.size()) return realFn(queue, pPresentInfo);
+    if (realIdx >= sw->images.size()) return passthrough();
 
     if (!sw->pipeReady && !sw->pipeTried) {
         initSwapPipe(sw, qFam);
     }
     if (!sw->pipeReady) {
         recordTelemetry("Vulkan", false, 0.0f, sw->extent.width, sw->extent.height, g_lastFailReason);
-        return realFn(queue, pPresentInfo);
+        return passthrough();
     }
 
-    // Half-RR input frame limiter (e.g. 60 -> 120 locks input to 16.67 ms)
+    // Ensure previous frame's async worker finished presenting Real(N-1) (normally 0 ms wait)
+    {
+        std::unique_lock<std::mutex> wlk(sw->workerMtx);
+        sw->workerCv.wait(wlk, [&]() { return !sw->jobPending || sw->workerStop; });
+    }
+
+    // Only cap input cadence if game is running FASTER than targetInputNs (never slow down a <=60fps game)
     int64_t tNow = nowNs();
     if (g_cfg.targetInputNs > 0 && sw->lastCapNs > 0) {
         int64_t rem = (sw->lastCapNs + g_cfg.targetInputNs) - tNow;
-        if (rem > 500'000LL && rem < 60'000'000LL) {
+        if (rem > 1'000'000LL && rem < 25'000'000LL) {
             std::this_thread::sleep_for(std::chrono::nanoseconds(rem));
             tNow = nowNs();
         }
@@ -932,22 +1230,28 @@ static VKAPI_ATTR VkResult VKAPI_CALL hook_vkQueuePresentKHR(VkQueue queue, cons
     sw->lastCapNs = tNow;
 
     if (sw->lastFrameNs > 0) {
-        int64_t dt = std::clamp<int64_t>(tNow - sw->lastFrameNs, 6'000'000LL, 50'000'000LL);
+        int64_t dt = std::clamp<int64_t>(tNow - sw->lastFrameNs, 6'000'000LL, 33'333'333LL);
         sw->smoothedDtNs = (sw->smoothedDtNs * 4LL + dt) / 5LL;
     }
     sw->lastFrameNs = tNow;
 
     double estInFps = 1e9 / static_cast<double>(std::max<int64_t>(sw->smoothedDtNs, 1'000'000LL));
     bool withinThresh = (g_cfg.targetInputNs > 0) || (estInFps >= g_cfg.minFps && estInFps <= g_cfg.maxFps);
+    int64_t halfDtNs = (g_cfg.targetInputNs > 0)
+        ? std::min<int64_t>(sw->smoothedDtNs / 2LL, g_cfg.targetInputNs / 2LL)
+        : std::clamp<int64_t>(sw->smoothedDtNs / 2LL, 4'000'000LL, 8'333'333LL);
 
-    // 1) Blit real swapchain image -> AHardwareBuffer inImg[currSlot]
+    // Submit async GPU copy of Real(N) -> inImg[cSlot] and return immediately to Unity!
     uint32_t cSlot = sw->currSlot;
     uint32_t pSlot = cSlot ^ 1u;
     VkAhbImage& dstIn = sw->inImg[cSlot];
 
     d->resetFences(d->device, 1, &sw->fenceIn);
     d->resetCommandBuffer(sw->cmdCopyIn, 0);
-    VkCommandBufferBeginInfo bi{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO, nullptr, VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT, nullptr};
+    VkCommandBufferBeginInfo bi{
+        VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO, nullptr,
+        VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT, nullptr
+    };
     d->beginCommandBuffer(sw->cmdCopyIn, &bi);
 
     recordBarrier(d, sw->cmdCopyIn, sw->images[realIdx],
@@ -959,13 +1263,7 @@ static VKAPI_ATTR VkResult VKAPI_CALL hook_vkQueuePresentKHR(VkQueue queue, cons
                   0, VK_ACCESS_TRANSFER_WRITE_BIT,
                   VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT);
 
-    VkImageBlit blit{};
-    blit.srcSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
-    blit.srcOffsets[1] = {static_cast<int32_t>(sw->extent.width), static_cast<int32_t>(sw->extent.height), 1};
-    blit.dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
-    blit.dstOffsets[1] = {static_cast<int32_t>(sw->extent.width), static_cast<int32_t>(sw->extent.height), 1};
-    d->cmdBlitImage(sw->cmdCopyIn, sw->images[realIdx], VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
-                    dstIn.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &blit, VK_FILTER_NEAREST);
+    recordTransfer(d, sw, sw->cmdCopyIn, sw->images[realIdx], dstIn.image);
 
     recordBarrier(d, sw->cmdCopyIn, sw->images[realIdx],
                   VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_IMAGE_LAYOUT_PRESENT_SRC_KHR,
@@ -986,91 +1284,30 @@ static VKAPI_ATTR VkResult VKAPI_CALL hook_vkQueuePresentKHR(VkQueue queue, cons
     subIn.commandBufferCount = 1;
     subIn.pCommandBuffers = &sw->cmdCopyIn;
 
-    if (d->queueSubmit(queue, 1, &subIn, sw->fenceIn) != VK_SUCCESS) {
-        recordTelemetry("Vulkan", false, 0.0f, sw->extent.width, sw->extent.height);
-        return realFn(queue, pPresentInfo);
+    VkResult subRes;
+    {
+        std::lock_guard<std::mutex> qlk(*qMtx);
+        subRes = d->queueSubmit(queue, 1, &subIn, sw->fenceIn);
     }
-    d->waitForFences(d->device, 1, &sw->fenceIn, VK_TRUE, 100'000'000ULL);
-
-    // 2) Run MDLA 5.0 NPU zero-copy synthesis & present T0.5 BEFORE real frame N
-    bool didSynth = false;
-    float stepMs = 0.0f;
-    const char* why = !sw->hasPrev ? "warmup" : (!withinThresh ? "thresh" : (!g_npu.isReady() ? g_lastFailReason : "acq_fail"));
-    if (sw->hasPrev && withinThresh && g_npu.isReady() && d->acquireNextImage) {
-        uint32_t synthIdx = UINT32_MAX;
-        VkResult acq = d->acquireNextImage(d->device, sw->handle, 8'000'000ULL, sw->semSynthAcq, VK_NULL_HANDLE, &synthIdx);
-        if ((acq == VK_SUCCESS || acq == VK_SUBOPTIMAL_KHR) && synthIdx < sw->images.size() && synthIdx != realIdx) {
-            int64_t tStepStart = nowNs();
-            if (!g_npu.step(pSlot, cSlot, &stepMs)) { why = "step_fail"; } else {
-                d->resetFences(d->device, 1, &sw->fenceOut);
-                d->resetCommandBuffer(sw->cmdCopyOut, 0);
-                d->beginCommandBuffer(sw->cmdCopyOut, &bi);
-
-                recordBarrier(d, sw->cmdCopyOut, sw->outImg.image,
-                              VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
-                              VK_ACCESS_MEMORY_WRITE_BIT, VK_ACCESS_TRANSFER_READ_BIT,
-                              VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT);
-                recordBarrier(d, sw->cmdCopyOut, sw->images[synthIdx],
-                              VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
-                              0, VK_ACCESS_TRANSFER_WRITE_BIT,
-                              VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT);
-
-                d->cmdBlitImage(sw->cmdCopyOut, sw->outImg.image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
-                                sw->images[synthIdx], VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &blit, VK_FILTER_NEAREST);
-
-                recordBarrier(d, sw->cmdCopyOut, sw->images[synthIdx],
-                              VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_PRESENT_SRC_KHR,
-                              VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_MEMORY_READ_BIT,
-                              VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT);
-                recordBarrier(d, sw->cmdCopyOut, sw->outImg.image,
-                              VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_IMAGE_LAYOUT_GENERAL,
-                              VK_ACCESS_TRANSFER_READ_BIT, VK_ACCESS_MEMORY_WRITE_BIT,
-                              VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT);
-                d->endCommandBuffer(sw->cmdCopyOut);
-
-                VkPipelineStageFlags acqStage = VK_PIPELINE_STAGE_TRANSFER_BIT;
-                VkSubmitInfo subOut{VK_STRUCTURE_TYPE_SUBMIT_INFO};
-                subOut.waitSemaphoreCount = 1;
-                subOut.pWaitSemaphores = &sw->semSynthAcq;
-                subOut.pWaitDstStageMask = &acqStage;
-                subOut.commandBufferCount = 1;
-                subOut.pCommandBuffers = &sw->cmdCopyOut;
-                subOut.signalSemaphoreCount = 1;
-                subOut.pSignalSemaphores = &sw->semSynthDone;
-
-                if (d->queueSubmit(queue, 1, &subOut, sw->fenceOut) == VK_SUCCESS) {
-                    VkPresentInfoKHR synthPi{VK_STRUCTURE_TYPE_PRESENT_INFO_KHR};
-                    synthPi.waitSemaphoreCount = 1;
-                    synthPi.pWaitSemaphores = &sw->semSynthDone;
-                    synthPi.swapchainCount = 1;
-                    synthPi.pSwapchains = &sw->handle;
-                    synthPi.pImageIndices = &synthIdx;
-                    VkResult spRes = realFn(queue, &synthPi);
-                    d->waitForFences(d->device, 1, &sw->fenceOut, VK_TRUE, 50'000'000ULL);
-                    if (spRes == VK_SUCCESS || spRes == VK_SUBOPTIMAL_KHR) {
-                        didSynth = true;
-                        int64_t halfDt = sw->smoothedDtNs / 2LL;
-                        int64_t spent = nowNs() - tStepStart;
-                        if (halfDt > spent + 500'000LL) {
-                            int64_t nap = std::min<int64_t>(halfDt - spent, 12'000'000LL);
-                            std::this_thread::sleep_for(std::chrono::nanoseconds(nap));
-                        }
-                    }
-                }
-            }
-        }
+    if (subRes != VK_SUCCESS) {
+        recordTelemetry("Vulkan", false, 0.0f, sw->extent.width, sw->extent.height, "sub_fail");
+        return passthrough();
     }
 
-    // 3) Present real frame N (wait semaphores were already consumed & fenced in step 1)
-    VkPresentInfoKHR realPi = *pPresentInfo;
-    realPi.waitSemaphoreCount = 0;
-    realPi.pWaitSemaphores = nullptr;
-    VkResult res = realFn(queue, &realPi);
-
+    bool canSynth = sw->hasPrev && withinThresh && g_npu.isReady();
+    const char* bypassWhy = !sw->hasPrev ? "warmup" : (!withinThresh ? "thresh" : (!g_npu.isReady() ? g_lastFailReason : "ok"));
     sw->currSlot = pSlot;
     sw->hasPrev = true;
-    recordTelemetry("Vulkan", didSynth, stepMs, sw->extent.width, sw->extent.height, didSynth ? "ok" : why);
-    return res;
+
+    {
+        std::lock_guard<std::mutex> wlk(sw->workerMtx);
+        sw->job = VkSwapJob{queue, qMtx, realFn, realIdx, cSlot, pSlot, canSynth, halfDtNs, bypassWhy};
+        sw->jobPending = true;
+    }
+    sw->workerCv.notify_one();
+
+    if (pPresentInfo->pResults) pPresentInfo->pResults[0] = VK_SUCCESS;
+    return VK_SUCCESS;
 }
 
 static VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL hook_vkGetDeviceProcAddr(VkDevice device, const char* pName) {
@@ -1092,6 +1329,11 @@ static VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL hook_vkGetDeviceProcAddr(VkDevic
     if (std::strcmp(pName, "vkDestroyDevice") == 0)       { g_real_destroyDevice = reinterpret_cast<PFN_vkDestroyDevice>(fn); return reinterpret_cast<PFN_vkVoidFunction>(hook_vkDestroyDevice); }
     if (std::strcmp(pName, "vkGetDeviceQueue") == 0)      { g_real_getDeviceQueue = reinterpret_cast<PFN_vkGetDeviceQueue>(fn); return reinterpret_cast<PFN_vkVoidFunction>(hook_vkGetDeviceQueue); }
     if (std::strcmp(pName, "vkGetDeviceQueue2") == 0)     { g_real_getDeviceQueue2 = reinterpret_cast<PFN_vkGetDeviceQueue2>(fn); return reinterpret_cast<PFN_vkVoidFunction>(hook_vkGetDeviceQueue2); }
+    if (std::strcmp(pName, "vkQueueSubmit") == 0)         { g_real_queueSubmit = reinterpret_cast<PFN_vkQueueSubmit>(fn); return reinterpret_cast<PFN_vkVoidFunction>(hook_vkQueueSubmit); }
+#ifdef VK_VERSION_1_3
+    if (std::strcmp(pName, "vkQueueSubmit2") == 0)        { g_real_queueSubmit2 = reinterpret_cast<PFN_vkQueueSubmit2>(fn); return reinterpret_cast<PFN_vkVoidFunction>(hook_vkQueueSubmit2); }
+#endif
+    if (std::strcmp(pName, "vkQueueWaitIdle") == 0)       { g_real_queueWaitIdle = reinterpret_cast<PFN_vkQueueWaitIdle>(fn); return reinterpret_cast<PFN_vkVoidFunction>(hook_vkQueueWaitIdle); }
     if (std::strcmp(pName, "vkCreateSwapchainKHR") == 0)  { g_real_createSwapchain = reinterpret_cast<PFN_vkCreateSwapchainKHR>(fn); return reinterpret_cast<PFN_vkVoidFunction>(hook_vkCreateSwapchainKHR); }
     if (std::strcmp(pName, "vkDestroySwapchainKHR") == 0) { g_real_destroySwapchain = reinterpret_cast<PFN_vkDestroySwapchainKHR>(fn); return reinterpret_cast<PFN_vkVoidFunction>(hook_vkDestroySwapchainKHR); }
     if (std::strcmp(pName, "vkQueuePresentKHR") == 0)     { g_real_queuePresent = reinterpret_cast<PFN_vkQueuePresentKHR>(fn); return reinterpret_cast<PFN_vkVoidFunction>(hook_vkQueuePresentKHR); }
@@ -1118,6 +1360,11 @@ static VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL hook_vkGetInstanceProcAddr(VkIns
     if (std::strcmp(pName, "vkDestroyDevice") == 0)       { g_real_destroyDevice = reinterpret_cast<PFN_vkDestroyDevice>(fn); return reinterpret_cast<PFN_vkVoidFunction>(hook_vkDestroyDevice); }
     if (std::strcmp(pName, "vkGetDeviceQueue") == 0)      { g_real_getDeviceQueue = reinterpret_cast<PFN_vkGetDeviceQueue>(fn); return reinterpret_cast<PFN_vkVoidFunction>(hook_vkGetDeviceQueue); }
     if (std::strcmp(pName, "vkGetDeviceQueue2") == 0)     { g_real_getDeviceQueue2 = reinterpret_cast<PFN_vkGetDeviceQueue2>(fn); return reinterpret_cast<PFN_vkVoidFunction>(hook_vkGetDeviceQueue2); }
+    if (std::strcmp(pName, "vkQueueSubmit") == 0)         { g_real_queueSubmit = reinterpret_cast<PFN_vkQueueSubmit>(fn); return reinterpret_cast<PFN_vkVoidFunction>(hook_vkQueueSubmit); }
+#ifdef VK_VERSION_1_3
+    if (std::strcmp(pName, "vkQueueSubmit2") == 0)        { g_real_queueSubmit2 = reinterpret_cast<PFN_vkQueueSubmit2>(fn); return reinterpret_cast<PFN_vkVoidFunction>(hook_vkQueueSubmit2); }
+#endif
+    if (std::strcmp(pName, "vkQueueWaitIdle") == 0)       { g_real_queueWaitIdle = reinterpret_cast<PFN_vkQueueWaitIdle>(fn); return reinterpret_cast<PFN_vkVoidFunction>(hook_vkQueueWaitIdle); }
     if (std::strcmp(pName, "vkCreateSwapchainKHR") == 0)  { g_real_createSwapchain = reinterpret_cast<PFN_vkCreateSwapchainKHR>(fn); return reinterpret_cast<PFN_vkVoidFunction>(hook_vkCreateSwapchainKHR); }
     if (std::strcmp(pName, "vkDestroySwapchainKHR") == 0) { g_real_destroySwapchain = reinterpret_cast<PFN_vkDestroySwapchainKHR>(fn); return reinterpret_cast<PFN_vkVoidFunction>(hook_vkDestroySwapchainKHR); }
     if (std::strcmp(pName, "vkQueuePresentKHR") == 0)     { g_real_queuePresent = reinterpret_cast<PFN_vkQueuePresentKHR>(fn); return reinterpret_cast<PFN_vkVoidFunction>(hook_vkQueuePresentKHR); }
@@ -1406,19 +1653,18 @@ static EGLBoolean hook_eglSwapBuffers(EGLDisplay dpy, EGLSurface surface) {
     int64_t tNow = nowNs();
     if (g_cfg.targetInputNs > 0 && g_glPipe.lastCapNs > 0) {
         int64_t rem = (g_glPipe.lastCapNs + g_cfg.targetInputNs) - tNow;
-        if (rem > 500'000LL && rem < 60'000'000LL) {
+        if (rem > 1'000'000LL && rem < 25'000'000LL) {
             std::this_thread::sleep_for(std::chrono::nanoseconds(rem));
             tNow = nowNs();
         }
     }
     g_glPipe.lastCapNs = tNow;
     if (g_glPipe.lastFrameNs > 0) {
-        int64_t dt = std::clamp<int64_t>(tNow - g_glPipe.lastFrameNs, 6'000'000LL, 50'000'000LL);
+        int64_t dt = std::clamp<int64_t>(tNow - g_glPipe.lastFrameNs, 6'000'000LL, 33'333'333LL);
         g_glPipe.smoothedDtNs = (g_glPipe.smoothedDtNs * 4LL + dt) / 5LL;
     }
     g_glPipe.lastFrameNs = tNow;
 
-    // Save GL state
     GLint prevDrawFbo = 0, prevReadFbo = 0, prevProg = 0, prevVao = 0, prevActTex = 0, prevTex2D = 0;
     GLint prevVp[4]{0, 0, w, h};
     g_gl.glGetIntegerv(GL_DRAW_FRAMEBUFFER_BINDING, &prevDrawFbo);
@@ -1437,7 +1683,6 @@ static EGLBoolean hook_eglSwapBuffers(EGLDisplay dpy, EGLSurface surface) {
     uint32_t cSlot = g_glPipe.currSlot;
     uint32_t pSlot = cSlot ^ 1u;
 
-    // Blit default FBO 0 -> inFbo[cSlot] (flip Y so Vulkan/NPU sees top-down)
     g_gl.glDisable(GL_SCISSOR_TEST);
     g_gl.glBindFramebuffer(GL_READ_FRAMEBUFFER, 0);
     g_gl.glBindFramebuffer(GL_DRAW_FRAMEBUFFER, g_glPipe.inFbo[cSlot]);
@@ -1464,23 +1709,14 @@ static EGLBoolean hook_eglSwapBuffers(EGLDisplay dpy, EGLSurface surface) {
     bool didSynth = false;
     float stepMs = 0.0f;
     if (g_glPipe.hasPrev && withinThresh && g_npu.isReady()) {
-        int64_t tStart = nowNs();
         if (g_npu.step(pSlot, cSlot, &stepMs)) {
             drawTexToScreen(g_glPipe.outTex);
             g_real_eglSwapBuffers(dpy, surface);
             didSynth = true;
-
-            int64_t halfDt = g_glPipe.smoothedDtNs / 2LL;
-            int64_t spent = nowNs() - tStart;
-            if (halfDt > spent + 500'000LL) {
-                int64_t nap = std::min<int64_t>(halfDt - spent, 12'000'000LL);
-                std::this_thread::sleep_for(std::chrono::nanoseconds(nap));
-            }
             drawTexToScreen(g_glPipe.inTex[cSlot]);
         }
     }
 
-    // Restore GL state
     g_gl.glBindFramebuffer(GL_DRAW_FRAMEBUFFER, prevDrawFbo);
     g_gl.glBindFramebuffer(GL_READ_FRAMEBUFFER, prevReadFbo);
     g_gl.glViewport(prevVp[0], prevVp[1], prevVp[2], prevVp[3]);
@@ -1541,6 +1777,11 @@ static void* hook_dlsym(void* handle, const char* symbol) {
     if (std::strcmp(symbol, "vkDestroyDevice") == 0)       { g_real_destroyDevice = reinterpret_cast<PFN_vkDestroyDevice>(real); return reinterpret_cast<void*>(hook_vkDestroyDevice); }
     if (std::strcmp(symbol, "vkGetDeviceQueue") == 0)      { g_real_getDeviceQueue = reinterpret_cast<PFN_vkGetDeviceQueue>(real); return reinterpret_cast<void*>(hook_vkGetDeviceQueue); }
     if (std::strcmp(symbol, "vkGetDeviceQueue2") == 0)     { g_real_getDeviceQueue2 = reinterpret_cast<PFN_vkGetDeviceQueue2>(real); return reinterpret_cast<void*>(hook_vkGetDeviceQueue2); }
+    if (std::strcmp(symbol, "vkQueueSubmit") == 0)         { g_real_queueSubmit = reinterpret_cast<PFN_vkQueueSubmit>(real); return reinterpret_cast<void*>(hook_vkQueueSubmit); }
+#ifdef VK_VERSION_1_3
+    if (std::strcmp(symbol, "vkQueueSubmit2") == 0)        { g_real_queueSubmit2 = reinterpret_cast<PFN_vkQueueSubmit2>(real); return reinterpret_cast<void*>(hook_vkQueueSubmit2); }
+#endif
+    if (std::strcmp(symbol, "vkQueueWaitIdle") == 0)       { g_real_queueWaitIdle = reinterpret_cast<PFN_vkQueueWaitIdle>(real); return reinterpret_cast<void*>(hook_vkQueueWaitIdle); }
     if (std::strcmp(symbol, "vkCreateSwapchainKHR") == 0)  { g_real_createSwapchain = reinterpret_cast<PFN_vkCreateSwapchainKHR>(real); return reinterpret_cast<void*>(hook_vkCreateSwapchainKHR); }
     if (std::strcmp(symbol, "vkDestroySwapchainKHR") == 0) { g_real_destroySwapchain = reinterpret_cast<PFN_vkDestroySwapchainKHR>(real); return reinterpret_cast<void*>(hook_vkDestroySwapchainKHR); }
     if (std::strcmp(symbol, "vkQueuePresentKHR") == 0)     { g_real_queuePresent = reinterpret_cast<PFN_vkQueuePresentKHR>(real); return reinterpret_cast<void*>(hook_vkQueuePresentKHR); }
@@ -1666,6 +1907,11 @@ static int patchAppModulesCb(struct dl_phdr_info* info, size_t, void*) {
         {"vkDestroyDevice",       reinterpret_cast<void*>(hook_vkDestroyDevice),      reinterpret_cast<void**>(&g_real_destroyDevice)},
         {"vkGetDeviceQueue",      reinterpret_cast<void*>(hook_vkGetDeviceQueue),     reinterpret_cast<void**>(&g_real_getDeviceQueue)},
         {"vkGetDeviceQueue2",     reinterpret_cast<void*>(hook_vkGetDeviceQueue2),    reinterpret_cast<void**>(&g_real_getDeviceQueue2)},
+        {"vkQueueSubmit",         reinterpret_cast<void*>(hook_vkQueueSubmit),        reinterpret_cast<void**>(&g_real_queueSubmit)},
+#ifdef VK_VERSION_1_3
+        {"vkQueueSubmit2",        reinterpret_cast<void*>(hook_vkQueueSubmit2),       reinterpret_cast<void**>(&g_real_queueSubmit2)},
+#endif
+        {"vkQueueWaitIdle",       reinterpret_cast<void*>(hook_vkQueueWaitIdle),      reinterpret_cast<void**>(&g_real_queueWaitIdle)},
         {"vkCreateSwapchainKHR",  reinterpret_cast<void*>(hook_vkCreateSwapchainKHR), reinterpret_cast<void**>(&g_real_createSwapchain)},
         {"vkDestroySwapchainKHR", reinterpret_cast<void*>(hook_vkDestroySwapchainKHR),reinterpret_cast<void**>(&g_real_destroySwapchain)},
         {"vkQueuePresentKHR",     reinterpret_cast<void*>(hook_vkQueuePresentKHR),    reinterpret_cast<void**>(&g_real_queuePresent)},
@@ -1683,7 +1929,7 @@ static void patchAllAppModules() {
 }
 
 // =========================================================================
-// ROOT COMPANION (Config lookup + On-Demand fgmtkd MDLA 5.0 NPU Spawner)
+// ROOT COMPANION (Config lookup + Unrestricted /data/local/tmp fgmtkd Spawn)
 // =========================================================================
 static bool writeFull(int fd, const void* buf, size_t len) {
     const auto* p = static_cast<const uint8_t*>(buf);
@@ -1824,14 +2070,6 @@ static void companionHandler(int fd) {
         uint32_t cfgLen = static_cast<uint32_t>(cfgLine.size());
         writeFull(fd, &cfgLen, sizeof(cfgLen));
         if (cfgLen > 0) writeFull(fd, cfgLine.data(), cfgLen);
-    } else if (op == 2) {
-        uint32_t sLen = 0;
-        if (!readFull(fd, &sLen, sizeof(sLen)) || sLen == 0 || sLen > 96) return;
-        std::string sockName(sLen, '\0');
-        if (!readFull(fd, sockName.data(), sLen)) return;
-        spawnFgmtkdDetached(sockName);
-        uint8_t ok = 1;
-        writeFull(fd, &ok, sizeof(ok));
     }
 }
 
@@ -1904,7 +2142,6 @@ public:
         g_pkg = pkg_;
         parseConfigString(cfgStr_, g_cfg);
 
-        // Bind abstract listener now that app is specialized; fgmtkd spawned in preAppSpecialize connects here
         std::string sockName = "fgmtk_z_" + std::to_string(getpid());
         g_listenFd = bindAbstractListener(sockName);
 
@@ -1912,7 +2149,7 @@ public:
         dl_iterate_phdr(patchNativeLoaderCb, &nlPatched);
         patchAllAppModules();
 
-        LOGI("Armed direct %s hook (%s) for %s (nativeloader=%d sock=@%s listenFd=%d cfg:%s)",
+        LOGI("Armed async %s hook (%s) for %s (nativeloader=%d sock=@%s listenFd=%d cfg:%s)",
              g_cfg.api.c_str(), g_cfg.backend.c_str(), pkg_.c_str(), nlPatched, sockName.c_str(), g_listenFd, cfgStr_.c_str());
     }
 
