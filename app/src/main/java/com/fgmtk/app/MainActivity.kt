@@ -809,6 +809,15 @@ class MainActivity : ComponentActivity() {
                                 }
                             )
                             HyperDropdownRow(
+                                title = "Upscaler",
+                                value = upscaleOptions[curUpscaleIdx].title,
+                                onClick = {
+                                    openMenu(upscaleOptions, curUpscaleIdx) { idx ->
+                                        editorCfg = editorCfg.copy(upscale = upscaleValues[idx])
+                                    }
+                                }
+                            )
+                            HyperDropdownRow(
                                 title = "Present Mode",
                                 value = presentOptions[curPresentIdx].title,
                                 onClick = {
