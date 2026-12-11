@@ -27,6 +27,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <ctime>
 #include <fstream>
 #include <memory>
 #include <mutex>
@@ -61,6 +62,12 @@ static int64_t nowNs() {
     return std::chrono::duration_cast<std::chrono::nanoseconds>(
                std::chrono::steady_clock::now().time_since_epoch())
         .count();
+}
+
+static int64_t monoNowNs() {
+    struct timespec ts{};
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return static_cast<int64_t>(ts.tv_sec) * 1'000'000'000LL + static_cast<int64_t>(ts.tv_nsec);
 }
 
 // ---------- Runtime Config ----------
@@ -330,6 +337,7 @@ struct VkDevState {
     uint32_t defaultQueueFamily = 0;
     bool canImportAhb = false;
     bool hasForeignQueue = false;
+    bool hasDisplayTiming = false;
 
     PFN_vkGetDeviceProcAddr gdpa = nullptr;
     PFN_vkDestroyDevice destroyDevice = nullptr;
@@ -367,6 +375,7 @@ struct VkDevState {
     PFN_vkFreeMemory freeMemory = nullptr;
     PFN_vkBindImageMemory bindImageMemory = nullptr;
     PFN_vkGetAndroidHardwareBufferPropertiesANDROID getAhbProps = nullptr;
+    PFN_vkGetRefreshCycleDurationGOOGLE getRefreshCycleDuration = nullptr;
 
     std::unordered_map<VkQueue, uint32_t> queueFamilies;
     std::unordered_map<VkQueue, std::unique_ptr<std::mutex>> queueMtxs;
@@ -431,6 +440,10 @@ struct VkSwapState {
     int64_t lastFrameNs = 0;
     int64_t smoothedDtNs = 16'666'667LL;
     int64_t lastAcqWarnNs = 0;
+    int64_t refreshNs = 8'333'333LL;
+    int64_t lastRefreshQueryNs = 0;
+    int64_t paceAnchorNs = 0;
+    uint32_t nextPresentId = 1;
 
     std::mutex workerMtx;
     std::condition_variable workerCv;
@@ -505,6 +518,20 @@ static void vkSwapWorkerLoop(VkSwapState* sw) {
         bool didSynth = false;
         float stepMs = 0.0f;
         const char* why = cur.bypassWhy;
+        bool useTiming = d->hasDisplayTiming && (sw->presentMode == VK_PRESENT_MODE_FIFO_KHR);
+        int64_t desiredRealNs = 0;
+
+        if (useTiming && d->getRefreshCycleDuration) {
+            int64_t tChk = monoNowNs();
+            if (tChk - sw->lastRefreshQueryNs > 2'000'000'000LL) {
+                sw->lastRefreshQueryNs = tChk;
+                VkRefreshCycleDurationGOOGLE rcd{};
+                if (d->getRefreshCycleDuration(d->device, sw->handle, &rcd) == VK_SUCCESS &&
+                    rcd.refreshDuration >= 4'000'000ULL && rcd.refreshDuration <= 35'000'000ULL) {
+                    sw->refreshNs = static_cast<int64_t>(rcd.refreshDuration);
+                }
+            }
+        }
 
         if (cur.hasSynthSlot && cur.synthIdx < sw->images.size()) {
             // Ensure previous frame's GPU read of outImg is complete before fgmtkd writes new pixels into outImg
@@ -568,6 +595,26 @@ static void vkSwapWorkerLoop(VkSwapState* sw) {
             subOut.signalSemaphoreCount = 1;
             subOut.pSignalSemaphores = &sDone;
 
+            int64_t desiredSynthNs = 0;
+            if (useTiming && stepOk) {
+                int64_t tPres = monoNowNs();
+                int64_t stepNs = std::clamp<int64_t>(cur.halfDtNs, sw->refreshNs, 20'000'000LL);
+                int64_t marginNs = sw->refreshNs / 2LL;
+
+                int64_t synthIdealNs = (sw->paceAnchorNs > 0) ? (sw->paceAnchorNs + stepNs) : tPres;
+                if (synthIdealNs < tPres || synthIdealNs > tPres + stepNs * 2LL) {
+                    synthIdealNs = tPres;
+                } else if (synthIdealNs > tPres + sw->refreshNs) {
+                    synthIdealNs = tPres + sw->refreshNs;
+                }
+
+                int64_t realIdealNs = synthIdealNs + stepNs;
+                sw->paceAnchorNs = realIdealNs;
+
+                desiredSynthNs = (synthIdealNs - marginNs > tPres) ? (synthIdealNs - marginNs) : 0;
+                desiredRealNs  = (realIdealNs  - marginNs > tPres) ? (realIdealNs  - marginNs) : 0;
+            }
+
             VkResult subRes = VK_ERROR_DEVICE_LOST;
             VkResult spRes = VK_ERROR_DEVICE_LOST;
             {
@@ -575,7 +622,12 @@ static void vkSwapWorkerLoop(VkSwapState* sw) {
                 subRes = d->queueSubmit(cur.queue, 1, &subOut, fOut);
                 if (subRes == VK_SUCCESS) {
                     sw->fenceOutSubmitted[cur.cSlot] = true;
+                    VkPresentTimeGOOGLE synthPt{sw->nextPresentId++, static_cast<uint64_t>(desiredSynthNs)};
+                    VkPresentTimesInfoGOOGLE synthPti{
+                        VK_STRUCTURE_TYPE_PRESENT_TIMES_INFO_GOOGLE, nullptr, 1, &synthPt
+                    };
                     VkPresentInfoKHR synthPi{VK_STRUCTURE_TYPE_PRESENT_INFO_KHR};
+                    if (useTiming && desiredSynthNs > 0) synthPi.pNext = &synthPti;
                     synthPi.waitSemaphoreCount = 1;
                     synthPi.pWaitSemaphores = &sDone;
                     synthPi.swapchainCount = 1;
@@ -599,8 +651,14 @@ static void vkSwapWorkerLoop(VkSwapState* sw) {
             }
         }
 
-        // Present real frame N strictly after Synth(N-0.5)
+        // Present real frame N strictly after Synth(N-0.5), paced via VK_GOOGLE_display_timing
+        if (!didSynth) sw->paceAnchorNs = 0;
+        VkPresentTimeGOOGLE realPt{sw->nextPresentId++, static_cast<uint64_t>(desiredRealNs)};
+        VkPresentTimesInfoGOOGLE realPti{
+            VK_STRUCTURE_TYPE_PRESENT_TIMES_INFO_GOOGLE, nullptr, 1, &realPt
+        };
         VkPresentInfoKHR realPi{VK_STRUCTURE_TYPE_PRESENT_INFO_KHR};
+        if (useTiming && didSynth && desiredRealNs > 0) realPi.pNext = &realPti;
         realPi.swapchainCount = 1;
         realPi.pSwapchains = &sw->handle;
         realPi.pImageIndices = &cur.realIdx;
@@ -827,6 +885,7 @@ static VKAPI_ATTR VkResult VKAPI_CALL hook_vkCreateDevice(
 
     bool addedAhb = false;
     bool addedForeign = false;
+    bool addedDisplayTiming = false;
     VkResult res = VK_ERROR_INITIALIZATION_FAILED;
 
     if (allowVulkan() && g_real_gipa && g_vkInstance && pCreateInfo) {
@@ -841,6 +900,7 @@ static VKAPI_ATTR VkResult VKAPI_CALL hook_vkCreateDevice(
             "VK_KHR_sampler_ycbcr_conversion",
             VK_EXT_QUEUE_FAMILY_FOREIGN_EXTENSION_NAME,
             VK_ANDROID_EXTERNAL_MEMORY_ANDROID_HARDWARE_BUFFER_EXTENSION_NAME,
+            VK_GOOGLE_DISPLAY_TIMING_EXTENSION_NAME,
         };
         std::unordered_set<std::string> availExts;
         if (fnEnumExt) {
@@ -855,7 +915,7 @@ static VKAPI_ATTR VkResult VKAPI_CALL hook_vkCreateDevice(
         if (availExts.count(VK_ANDROID_EXTERNAL_MEMORY_ANDROID_HARDWARE_BUFFER_EXTENSION_NAME)) {
             std::vector<const char*> exts;
             std::unordered_set<std::string> enabledSet;
-            exts.reserve(pCreateInfo->enabledExtensionCount + 8);
+            exts.reserve(pCreateInfo->enabledExtensionCount + 9);
             for (uint32_t i = 0; i < pCreateInfo->enabledExtensionCount; ++i) {
                 const char* e = pCreateInfo->ppEnabledExtensionNames[i];
                 exts.push_back(e);
@@ -871,7 +931,11 @@ static VKAPI_ATTR VkResult VKAPI_CALL hook_vkCreateDevice(
             modCi.enabledExtensionCount = static_cast<uint32_t>(exts.size());
             modCi.ppEnabledExtensionNames = exts.data();
             res = g_real_createDevice(physDev, &modCi, pAllocator, pDevice);
-            if (res == VK_SUCCESS) { addedAhb = true; addedForeign = enabledSet.count(VK_EXT_QUEUE_FAMILY_FOREIGN_EXTENSION_NAME) > 0; }
+            if (res == VK_SUCCESS) {
+                addedAhb = true;
+                addedForeign = enabledSet.count(VK_EXT_QUEUE_FAMILY_FOREIGN_EXTENSION_NAME) > 0;
+                addedDisplayTiming = enabledSet.count(VK_GOOGLE_DISPLAY_TIMING_EXTENSION_NAME) > 0;
+            }
         }
     }
 
@@ -886,6 +950,7 @@ static VKAPI_ATTR VkResult VKAPI_CALL hook_vkCreateDevice(
     st->physDev = physDev;
     st->canImportAhb = addedAhb;
     st->hasForeignQueue = addedForeign;
+    st->hasDisplayTiming = addedDisplayTiming;
     if (pCreateInfo && pCreateInfo->queueCreateInfoCount > 0 && pCreateInfo->pQueueCreateInfos) {
         st->defaultQueueFamily = pCreateInfo->pQueueCreateInfos[0].queueFamilyIndex;
     }
@@ -944,9 +1009,11 @@ static VKAPI_ATTR VkResult VKAPI_CALL hook_vkCreateDevice(
     loadD(st->freeMemory, "vkFreeMemory");
     loadD(st->bindImageMemory, "vkBindImageMemory");
     loadD(st->getAhbProps, "vkGetAndroidHardwareBufferPropertiesANDROID");
+    loadD(st->getRefreshCycleDuration, "vkGetRefreshCycleDurationGOOGLE");
     if (!st->getAhbProps) st->canImportAhb = false;
 
-    LOGI("Hooked vkCreateDevice -> %p (canImportAhb=%d)", *pDevice, st->canImportAhb ? 1 : 0);
+    LOGI("Hooked vkCreateDevice -> %p (canImportAhb=%d foreign=%d displayTiming=%d)",
+         *pDevice, st->canImportAhb ? 1 : 0, st->hasForeignQueue ? 1 : 0, st->hasDisplayTiming ? 1 : 0);
     {
         std::lock_guard<std::mutex> lk(g_vkMtx);
         g_vkDevs[*pDevice] = std::move(st);
@@ -1156,9 +1223,18 @@ static VKAPI_ATTR VkResult VKAPI_CALL hook_vkCreateSwapchainKHR(
             d->getSwapchainImages(device, *pSwapchain, &cnt, sw->images.data());
         }
     }
-    LOGI("Swapchain hooked: %ux%u fmt=%d imgs=%zu present=%d canXfer=%d copy=%d",
+    if (d->hasDisplayTiming && d->getRefreshCycleDuration) {
+        VkRefreshCycleDurationGOOGLE rcd{};
+        if (d->getRefreshCycleDuration(device, *pSwapchain, &rcd) == VK_SUCCESS &&
+            rcd.refreshDuration >= 4'000'000ULL && rcd.refreshDuration <= 35'000'000ULL) {
+            sw->refreshNs = static_cast<int64_t>(rcd.refreshDuration);
+            sw->lastRefreshQueryNs = monoNowNs();
+        }
+    }
+    LOGI("Swapchain hooked: %ux%u fmt=%d imgs=%zu present=%d canXfer=%d copy=%d refresh=%.2fms",
          sw->extent.width, sw->extent.height, static_cast<int>(sw->format),
-         sw->images.size(), static_cast<int>(sw->presentMode), canXfer ? 1 : 0, sw->useCopy ? 1 : 0);
+         sw->images.size(), static_cast<int>(sw->presentMode), canXfer ? 1 : 0, sw->useCopy ? 1 : 0,
+         static_cast<double>(sw->refreshNs) / 1e6);
     {
         std::lock_guard<std::mutex> lk(g_vkMtx);
         g_vkSwaps[*pSwapchain] = std::move(sw);
@@ -1259,9 +1335,7 @@ static VKAPI_ATTR VkResult VKAPI_CALL hook_vkQueuePresentKHR(VkQueue queue, cons
 
     double estInFps = 1e9 / static_cast<double>(std::max<int64_t>(sw->smoothedDtNs, 1'000'000LL));
     bool withinThresh = (g_cfg.targetInputNs > 0) || (estInFps >= g_cfg.minFps && estInFps <= g_cfg.maxFps);
-    int64_t halfDtNs = (g_cfg.targetInputNs > 0)
-        ? std::min<int64_t>(sw->smoothedDtNs / 2LL, g_cfg.targetInputNs / 2LL)
-        : std::clamp<int64_t>(sw->smoothedDtNs / 2LL, 4'000'000LL, 8'333'333LL);
+    int64_t halfDtNs = std::clamp<int64_t>(sw->smoothedDtNs / 2LL, 4'000'000LL, 20'000'000LL);
 
     // Submit async GPU copy of Real(N) -> inImg[cSlot] and return immediately to Unity!
     uint32_t cSlot = sw->currSlot;
