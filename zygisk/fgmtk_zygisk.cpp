@@ -82,6 +82,7 @@ struct FgConfig {
     float sharpness = 0.25f;
     bool splitWipe = false;
     std::string upscale = "off"; // off | sgsr1
+    std::string outRes = "native"; // native | game | 1080p | 900p
     float minFps = 22.0f;
     float maxFps = 105.0f;
 };
@@ -124,6 +125,8 @@ static void parseConfigString(const std::string& raw, FgConfig& c) {
             c.splitWipe = (v == "1");
         } else if (k == "upscale") {
             c.upscale = v;
+        } else if (k == "outres") {
+            c.outRes = v;
         } else if (k == "minfps") {
             c.minFps = std::clamp(std::strtof(v.c_str(), nullptr), 10.0f, 60.0f);
         } else if (k == "maxfps") {
@@ -156,7 +159,7 @@ struct AhbApi {
 static AhbApi g_ahb;
 
 // ---------- Telemetry Emitter (500ms -> FGMTK_STAT) ----------
-static void recordTelemetry(const char* apiName, bool didSynth, float stepMs, uint32_t w, uint32_t h, const char* why = "ok") {
+static void recordTelemetry(const char* apiName, bool didSynth, float stepMs, uint32_t w, uint32_t h, const char* why = "ok", uint32_t inW = 0, uint32_t inH = 0, const char* upTag = "off") {
     static std::mutex s_mtx;
     static int64_t s_lastEmitNs = 0;
     static uint32_t s_base = 0;
@@ -187,10 +190,13 @@ static void recordTelemetry(const char* apiName, bool didSynth, float stepMs, ui
             : std::min(baseFps * 2.0, 120.0);
         double avgMs = (s_msCnt > 0) ? (s_msSum / s_msCnt) : 0.0;
         const char* eng = (g_cfg.backend == "gpu") ? "GPU" : "NPU";
+        uint32_t effInW = (inW > 0) ? inW : w;
+        uint32_t effInH = (inH > 0) ? inH : h;
+        const char* effUp = (upTag && *upTag) ? upTag : "off";
         __android_log_print(
             ANDROID_LOG_INFO, "FGMTK_STAT",
-            "api=%s eng=%s ms=%.2f base=%.1f gen=%.1f out=%.1f target=%.0f res=%ux%u active=%d why=%s pkg=%s",
-            apiName, eng, avgMs, baseFps, genFps, outFps, targetFps, w, h,
+            "api=%s eng=%s ms=%.2f base=%.1f gen=%.1f out=%.1f target=%.0f res=%ux%u inres=%ux%u up=%s active=%d why=%s pkg=%s",
+            apiName, eng, avgMs, baseFps, genFps, outFps, targetFps, w, h, effInW, effInH, effUp,
             s_gen > 0 ? 1 : 0, s_gen > 0 ? "ok" : s_lastWhy, g_pkg.c_str()
         );
         s_base = 0;
@@ -980,7 +986,7 @@ static void vkSwapWorkerLoop(VkSwapState* sw) {
             cur.realPresent(cur.queue, &realPi);
         }
 
-        recordTelemetry("Vulkan", didSynth, stepMs, sw->extent.width, sw->extent.height, didSynth ? "ok" : why);
+        recordTelemetry("Vulkan", didSynth, stepMs, sw->extent.width, sw->extent.height, didSynth ? "ok" : why, sw->inExtent.width, sw->inExtent.height, sw->sgsrReady ? "SGSR1" : "off");
 
         {
             std::lock_guard<std::mutex> lk(sw->workerMtx);
@@ -1697,11 +1703,23 @@ static VKAPI_ATTR VkResult VKAPI_CALL hook_vkCreateSwapchainKHR(
         if (haveCaps && caps.maxImageCount > 0) wantCnt = std::min(wantCnt, caps.maxImageCount);
         modCi.minImageCount = wantCnt;
         if (g_cfg.forcePresentMode) modCi.presentMode = g_cfg.forcedPresentMode;
-        if (g_cfg.upscale == "sgsr1" && haveCaps &&
-            caps.currentExtent.width != 0xFFFFFFFFu && caps.currentExtent.height != 0xFFFFFFFFu &&
-            caps.currentExtent.width > modCi.imageExtent.width &&
-            caps.currentExtent.height > modCi.imageExtent.height) {
-            modCi.imageExtent = caps.currentExtent;
+        if (g_cfg.upscale == "sgsr1" && g_cfg.outRes != "game" && haveCaps &&
+            caps.currentExtent.width != 0xFFFFFFFFu && caps.currentExtent.height != 0xFFFFFFFFu) {
+            VkExtent2D target = caps.currentExtent;
+            uint32_t capLong = (g_cfg.outRes == "1080p") ? 1920u : (g_cfg.outRes == "900p" ? 1600u : 0u);
+            if (capLong > 0u) {
+                uint32_t curLong = std::max(target.width, target.height);
+                if (curLong > capLong) {
+                    double scale = static_cast<double>(capLong) / static_cast<double>(curLong);
+                    target.width  = static_cast<uint32_t>(target.width  * scale + 0.5) & ~1u;
+                    target.height = static_cast<uint32_t>(target.height * scale + 0.5) & ~1u;
+                }
+            }
+            target.width  = std::clamp(target.width,  caps.minImageExtent.width,  caps.maxImageExtent.width);
+            target.height = std::clamp(target.height, caps.minImageExtent.height, caps.maxImageExtent.height);
+            if (target.width > modCi.imageExtent.width && target.height > modCi.imageExtent.height) {
+                modCi.imageExtent = target;
+            }
         }
     }
 
@@ -1817,7 +1835,7 @@ static VKAPI_ATTR VkResult VKAPI_CALL hook_vkQueuePresentKHR(VkQueue queue, cons
         initSwapPipe(sw, qFam);
     }
     if (!sw->pipeReady) {
-        recordTelemetry("Vulkan", false, 0.0f, sw->extent.width, sw->extent.height, g_lastFailReason);
+        recordTelemetry("Vulkan", false, 0.0f, sw->extent.width, sw->extent.height, g_lastFailReason, sw->inExtent.width, sw->inExtent.height, sw->sgsrReady ? "SGSR1" : "off");
         return passthrough();
     }
 
@@ -1900,7 +1918,7 @@ static VKAPI_ATTR VkResult VKAPI_CALL hook_vkQueuePresentKHR(VkQueue queue, cons
         subRes = d->queueSubmit(queue, 1, &subIn, sw->fenceIn);
     }
     if (subRes != VK_SUCCESS) {
-        recordTelemetry("Vulkan", false, 0.0f, sw->extent.width, sw->extent.height, "sub_fail");
+        recordTelemetry("Vulkan", false, 0.0f, sw->extent.width, sw->extent.height, "sub_fail", sw->inExtent.width, sw->inExtent.height, sw->sgsrReady ? "SGSR1" : "off");
         return passthrough();
     }
 

@@ -676,6 +676,17 @@ class MainActivity : ComponentActivity() {
                         }
                         val curUpscaleIdx = upscaleValues.indexOf(editorCfg.upscale).coerceAtLeast(0)
 
+                        val outResValues = listOf("native", "game", "1080p", "900p")
+                        val outResOptions = remember {
+                            listOf(
+                                DropdownOption("Native Panel", "Upscale sub-native games to full display"),
+                                DropdownOption("Auto (Game Res)", "Keep game buffer size (1.0x RCAS)"),
+                                DropdownOption("1080p Cap", "1920px long edge upscale target"),
+                                DropdownOption("900p Cap", "1600px long edge upscale target")
+                            )
+                        }
+                        val curOutResIdx = outResValues.indexOf(editorCfg.outRes).coerceAtLeast(0)
+
                         SmallTitle(text = "In-Process Frame Gen (ReZygisk)")
                         Card(
                             modifier = Modifier
@@ -900,6 +911,15 @@ class MainActivity : ComponentActivity() {
                                         fontSize = 14.sp,
                                         fontWeight = FontWeight.SemiBold,
                                         color = Color.White
+                                    )
+                                    HyperDropdownRow(
+                                        title = "Output Resolution",
+                                        value = outResOptions[curOutResIdx].title,
+                                        onClick = {
+                                            openMenu(outResOptions, curOutResIdx) { idx ->
+                                                editorCfg = editorCfg.copy(outRes = outResValues[idx])
+                                            }
+                                        }
                                     )
                                 }
                                 if (isSaved) {

@@ -221,7 +221,15 @@ class ZygiskFpsOverlayService : Service() {
         val gen = map["gen"]?.toFloatOrNull() ?: 0f
         val out = map["out"]?.toFloatOrNull() ?: (base + gen)
         val target = map["target"]?.toFloatOrNull() ?: 120f
-        val res = map["res"] ?: ""
+        val rawRes = map["res"] ?: ""
+        val inRes = map["inres"] ?: ""
+        val upTag = map["up"] ?: "off"
+        val res = when {
+            rawRes.isEmpty() -> ""
+            upTag != "off" && inRes.isNotEmpty() && inRes != rawRes -> "$inRes->$rawRes $upTag"
+            upTag != "off" -> "$rawRes $upTag(1x)"
+            else -> rawRes
+        }
         val eng = map["eng"] ?: "NPU"
         val ms = map["ms"]?.toFloatOrNull() ?: 0f
         val why = map["why"] ?: ""
