@@ -1,6 +1,6 @@
 id=fgmtk_zygisk
-name=FG-MTK Vulkan Layer Loader
-version=v1.0.0
-versionCode=100
+name=FG-MTK NPU Frame Generation
+version=v1.1.0
+versionCode=110
 author=system32crowdstrikewin11
-description=Clean-room ReZygisk loader for VK_LAYER_FGMTK_fsr3 (AMD FidelityFX Optical Flow v1.1.4) on user builds
+description=Zero-copy AHardwareBuffer ReZygisk Vulkan/GLES frame generator for MediaTek Dimensity MDLA 5.0 NPU
