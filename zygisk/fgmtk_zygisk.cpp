@@ -1916,6 +1916,14 @@ static void* hook_dlsym(void* handle, const char* symbol) {
 static bool isTargetAppLib(const char* path) {
     if (!path || !*path) return false;
     if (std::strstr(path, "arm64-v8a.so") && std::strstr(path, "fgmtk")) return false;
+    static const char* const kSkip[] = {
+        "libpairip", "libdex", "libjiagu", "libtersafe", "libanogs",
+        "libmsaoaid", "libBugly", "libcrashlytics", "libfirebase",
+        "libturing", "libsec", "libshield", "libstub"
+    };
+    for (const char* s : kSkip) {
+        if (std::strstr(path, s)) return false;
+    }
     if (std::strstr(path, "/data/app/") || std::strstr(path, "/data/user/") || std::strstr(path, "/data/data/")) return true;
     static const char* const kHints[] = {
         "libunity", "libUnreal", "libUE4", "libminecraft", "libgallium",
@@ -1947,11 +1955,15 @@ struct GotHook {
 
 static int patchElfGot(struct dl_phdr_info* info, GotHook* hooks, size_t hookCount) {
     uintptr_t bias = static_cast<uintptr_t>(info->dlpi_addr);
+    size_t pageSz = static_cast<size_t>(sysconf(_SC_PAGESIZE));
     const Elf64_Dyn* dyn = nullptr;
+    uintptr_t relroStart = 0, relroEnd = 0;
     for (int i = 0; i < info->dlpi_phnum; ++i) {
         if (info->dlpi_phdr[i].p_type == PT_DYNAMIC) {
             dyn = reinterpret_cast<const Elf64_Dyn*>(bias + info->dlpi_phdr[i].p_vaddr);
-            break;
+        } else if (info->dlpi_phdr[i].p_type == PT_GNU_RELRO) {
+            relroStart = (bias + info->dlpi_phdr[i].p_vaddr) & ~(pageSz - 1);
+            relroEnd   = (bias + info->dlpi_phdr[i].p_vaddr + info->dlpi_phdr[i].p_memsz) & ~(pageSz - 1);
         }
     }
     if (!dyn) return 0;
@@ -1976,7 +1988,6 @@ static int patchElfGot(struct dl_phdr_info* info, GotHook* hooks, size_t hookCou
     const Elf64_Rela* drela = reinterpret_cast<const Elf64_Rela*>(fixPtr(relaPtr));
     if (!strtab || !symtab) return 0;
 
-    size_t pageSz = static_cast<size_t>(sysconf(_SC_PAGESIZE));
     int patched = 0;
     auto scan = [&](const Elf64_Rela* rela, size_t bytes) {
         if (!rela || !bytes) return;
@@ -1994,6 +2005,9 @@ static int patchElfGot(struct dl_phdr_info* info, GotHook* hooks, size_t hookCou
                 if (mprotect(reinterpret_cast<void*>(page), pageSz, PROT_READ | PROT_WRITE) == 0) {
                     if (hooks[j].origOut && !*hooks[j].origOut) *hooks[j].origOut = *slot;
                     *slot = hooks[j].replacement;
+                    if (relroStart && page >= relroStart && page < relroEnd) {
+                        mprotect(reinterpret_cast<void*>(page), pageSz, PROT_READ);
+                    }
                     patched++;
                 }
             }
