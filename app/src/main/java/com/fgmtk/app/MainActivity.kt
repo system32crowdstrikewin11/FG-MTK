@@ -829,6 +829,15 @@ class MainActivity : ComponentActivity() {
                                 }
                             )
                             HyperDropdownRow(
+                                title = "Output Resolution",
+                                value = outResOptions[curOutResIdx].title,
+                                onClick = {
+                                    openMenu(outResOptions, curOutResIdx) { idx ->
+                                        editorCfg = editorCfg.copy(outRes = outResValues[idx])
+                                    }
+                                }
+                            )
+                            HyperDropdownRow(
                                 title = "Present Mode",
                                 value = presentOptions[curPresentIdx].title,
                                 onClick = {
@@ -911,15 +920,6 @@ class MainActivity : ComponentActivity() {
                                         fontSize = 14.sp,
                                         fontWeight = FontWeight.SemiBold,
                                         color = Color.White
-                                    )
-                                    HyperDropdownRow(
-                                        title = "Output Resolution",
-                                        value = outResOptions[curOutResIdx].title,
-                                        onClick = {
-                                            openMenu(outResOptions, curOutResIdx) { idx ->
-                                                editorCfg = editorCfg.copy(outRes = outResValues[idx])
-                                            }
-                                        }
                                     )
                                 }
                                 if (isSaved) {

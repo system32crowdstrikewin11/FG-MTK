@@ -218,15 +218,19 @@ jobs:
             "$APKSIGNER" verify --verbose --print-certs app/build/outputs/apk/release/app-release.apk
           fi
 
-      - name: Upload FG-MTK Signed Release & Debug APKs
+      - name: Upload Release APK
         uses: actions/upload-artifact@v7
         with:
-          name: FG-MTK-APKs
-          compression-level: 0
-          path: |
-            app/build/outputs/apk/release/app-release.apk
-            app/build/outputs/apk/debug/app-debug.apk
-            build_ci/libVkLayer_FGMTK_fsr3.so
+          name: FG-MTK-APK-Release
+          path: app/build/outputs/apk/release/*.apk
+          if-no-files-found: warn
+
+      - name: Upload Debug APK
+        uses: actions/upload-artifact@v7
+        with:
+          name: FG-MTK-APK-Debug
+          path: app/build/outputs/apk/debug/*.apk
+          if-no-files-found: warn
 
       - name: Upload FG-MTK ReZygisk Module
         uses: actions/upload-artifact@v7
