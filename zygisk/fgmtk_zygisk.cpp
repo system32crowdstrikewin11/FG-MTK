@@ -2079,7 +2079,9 @@ static bool isTargetAppLib(const char* path) {
     static const char* const kSkip[] = {
         "libpairip", "libdex", "libjiagu", "libtersafe", "libanogs",
         "libmsaoaid", "libBugly", "libcrashlytics", "libfirebase",
-        "libturing", "libsec", "libshield", "libstub"
+        "libturing", "libsec", "libshield", "libstub",
+        "libmojoexec", "libadrenotools", "liblinkernsbypass",
+        "libvulkan_panfrost", "libvulkan_freedreno"
     };
     for (const char* s : kSkip) {
         if (std::strstr(path, s)) return false;
