@@ -2401,24 +2401,41 @@ public:
             return;
         }
         const char* raw = env_->GetStringUTFChars(args->nice_name, nullptr);
-        bool isSubProc = false;
         if (raw) {
             pkg_ = raw;
             env_->ReleaseStringUTFChars(args->nice_name, raw);
-            if (pkg_.find(':') != std::string::npos) isSubProc = true;
         }
-        if (pkg_.empty() || isSubProc) {
+        if (pkg_.empty()) {
             api_->setOption(zygisk::Option::DLCLOSE_MODULE_LIBRARY);
             return;
+        }
+
+        std::string queryPkg = pkg_;
+        size_t colon = pkg_.find(':');
+        if (colon != std::string::npos) {
+            std::string suffix = pkg_.substr(colon + 1);
+            for (char& c : suffix) {
+                if (c >= 'A' && c <= 'Z') c = static_cast<char>(c - 'A' + 'a');
+            }
+            bool allowSub = (suffix == "game" || suffix == "render" || suffix == "engine" ||
+                             suffix == "main" || suffix == "play" || suffix == "unity" ||
+                             suffix == "unreal" || suffix == "jvm" || suffix == "gl" ||
+                             suffix == "vulkan" || suffix.find("game") != std::string::npos ||
+                             suffix.find("render") != std::string::npos);
+            if (!allowSub) {
+                api_->setOption(zygisk::Option::DLCLOSE_MODULE_LIBRARY);
+                return;
+            }
+            queryPkg = pkg_.substr(0, colon);
         }
 
         int cfd = api_->connectCompanion();
         if (cfd >= 0) {
             uint8_t op = 1;
             uint32_t appPid = static_cast<uint32_t>(getpid());
-            uint32_t len = static_cast<uint32_t>(pkg_.size());
+            uint32_t len = static_cast<uint32_t>(queryPkg.size());
             if (writeFull(cfd, &op, sizeof(op)) && writeFull(cfd, &appPid, sizeof(appPid)) &&
-                writeFull(cfd, &len, sizeof(len)) && writeFull(cfd, pkg_.data(), len)) {
+                writeFull(cfd, &len, sizeof(len)) && writeFull(cfd, queryPkg.data(), len)) {
                 uint8_t en = 0;
                 uint32_t cfgLen = 0;
                 if (readFull(cfd, &en, sizeof(en)) && readFull(cfd, &cfgLen, sizeof(cfgLen))) {
