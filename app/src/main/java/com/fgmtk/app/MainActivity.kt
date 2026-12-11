@@ -667,6 +667,15 @@ class MainActivity : ComponentActivity() {
                         }
                         val curSharpIdx = sharpVals.indices.minByOrNull { kotlin.math.abs(sharpVals[it] - editorCfg.sharpen) } ?: 1
 
+                        val upscaleValues = listOf("off", "sgsr1")
+                        val upscaleOptions = remember {
+                            listOf(
+                                DropdownOption("Off", "Direct swapchain copy + RCAS"),
+                                DropdownOption("SGSR v1", "Qualcomm 12-tap edge-directed upscale")
+                            )
+                        }
+                        val curUpscaleIdx = upscaleValues.indexOf(editorCfg.upscale).coerceAtLeast(0)
+
                         SmallTitle(text = "In-Process Frame Gen (ReZygisk)")
                         Card(
                             modifier = Modifier
