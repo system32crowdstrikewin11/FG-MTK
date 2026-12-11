@@ -396,6 +396,149 @@ struct VkDevState {
     }
 };
 
+using PfnAnwAcquire = void (*)(ANativeWindow*);
+using PfnAnwRelease = void (*)(ANativeWindow*);
+using PfnAnwSetFrameRate = int32_t (*)(ANativeWindow*, float, int8_t);
+using PfnAnwSetFrameRateStrat = int32_t (*)(ANativeWindow*, float, int8_t, int8_t);
+
+static PFN_vkCreateAndroidSurfaceKHR g_real_createAndroidSurface = nullptr;
+static PFN_vkDestroySurfaceKHR g_real_destroySurface = nullptr;
+static PfnAnwSetFrameRate g_real_anwSetFrameRate = nullptr;
+static PfnAnwSetFrameRateStrat g_real_anwSetFrameRateStrat = nullptr;
+
+static PfnAnwAcquire g_sys_anwAcquire = nullptr;
+static PfnAnwRelease g_sys_anwRelease = nullptr;
+static PfnAnwSetFrameRate g_sys_anwSetFrameRate = nullptr;
+static PfnAnwSetFrameRateStrat g_sys_anwSetFrameRateStrat = nullptr;
+
+static std::mutex g_surfWinMtx;
+static std::vector<std::pair<VkSurfaceKHR, ANativeWindow*>> g_surfaceWins;
+
+static void resolveAnwFns() {
+    static std::once_flag once;
+    std::call_once(once, []() {
+        void* lib = dlopen("libandroid.so", RTLD_NOW | RTLD_LOCAL);
+        if (!lib) return;
+        g_sys_anwAcquire = reinterpret_cast<PfnAnwAcquire>(dlsym(lib, "ANativeWindow_acquire"));
+        g_sys_anwRelease = reinterpret_cast<PfnAnwRelease>(dlsym(lib, "ANativeWindow_release"));
+        g_sys_anwSetFrameRate = reinterpret_cast<PfnAnwSetFrameRate>(dlsym(lib, "ANativeWindow_setFrameRate"));
+        g_sys_anwSetFrameRateStrat = reinterpret_cast<PfnAnwSetFrameRateStrat>(
+            dlsym(lib, "ANativeWindow_setFrameRateWithChangeStrategy"));
+    });
+}
+
+static void registerSurfaceWindow(VkSurfaceKHR surface, ANativeWindow* win) {
+    if (surface == VK_NULL_HANDLE || !win) return;
+    resolveAnwFns();
+    std::lock_guard<std::mutex> lk(g_surfWinMtx);
+    for (auto& kv : g_surfaceWins) {
+        if (kv.first == surface) {
+            if (kv.second != win) {
+                if (g_sys_anwAcquire) g_sys_anwAcquire(win);
+                if (kv.second && g_sys_anwRelease) g_sys_anwRelease(kv.second);
+                kv.second = win;
+            }
+            return;
+        }
+    }
+    if (g_sys_anwAcquire) g_sys_anwAcquire(win);
+    g_surfaceWins.emplace_back(surface, win);
+}
+
+static void unregisterSurfaceWindow(VkSurfaceKHR surface) {
+    if (surface == VK_NULL_HANDLE) return;
+    resolveAnwFns();
+    ANativeWindow* oldWin = nullptr;
+    {
+        std::lock_guard<std::mutex> lk(g_surfWinMtx);
+        for (auto it = g_surfaceWins.begin(); it != g_surfaceWins.end(); ++it) {
+            if (it->first == surface) {
+                oldWin = it->second;
+                g_surfaceWins.erase(it);
+                break;
+            }
+        }
+    }
+    if (oldWin && g_sys_anwRelease) g_sys_anwRelease(oldWin);
+}
+
+static void boostSurfaceFrameRate(VkSurfaceKHR surface, int64_t refreshNs) {
+    if (surface == VK_NULL_HANDLE) return;
+    resolveAnwFns();
+    if (!g_sys_anwSetFrameRate && !g_sys_anwSetFrameRateStrat) return;
+    ANativeWindow* win = nullptr;
+    {
+        std::lock_guard<std::mutex> lk(g_surfWinMtx);
+        for (const auto& kv : g_surfaceWins) {
+            if (kv.first == surface) {
+                win = kv.second;
+                if (win && g_sys_anwAcquire) g_sys_anwAcquire(win);
+                break;
+            }
+        }
+    }
+    if (!win) return;
+    int64_t ref = (refreshNs >= 4'000'000LL && refreshNs <= 35'000'000LL) ? refreshNs : 8'333'333LL;
+    float targetHz = static_cast<float>((1'000'000'000LL + ref / 2LL) / ref);
+    if (targetHz < 60.0f) targetHz = 60.0f;
+    if (targetHz > 144.0f) targetHz = 144.0f;
+    if (g_sys_anwSetFrameRateStrat) {
+        g_sys_anwSetFrameRateStrat(win, targetHz, 0 /*DEFAULT*/, 0 /*ONLY_IF_SEAMLESS*/);
+    } else {
+        g_sys_anwSetFrameRate(win, targetHz, 0 /*DEFAULT*/);
+    }
+    if (g_sys_anwRelease) g_sys_anwRelease(win);
+}
+
+static int32_t hook_ANativeWindow_setFrameRate(ANativeWindow* window, float frameRate, int8_t compatibility) {
+    resolveAnwFns();
+    if (frameRate > 0.0f && frameRate <= 65.0f) {
+        frameRate = std::min(frameRate * 2.0f, 120.0f);
+        compatibility = 0;
+    }
+    auto fn = g_real_anwSetFrameRate ? g_real_anwSetFrameRate : g_sys_anwSetFrameRate;
+    return fn ? fn(window, frameRate, compatibility) : 0;
+}
+
+static int32_t hook_ANativeWindow_setFrameRateWithChangeStrategy(
+    ANativeWindow* window, float frameRate, int8_t compatibility, int8_t strategy) {
+    resolveAnwFns();
+    if (frameRate > 0.0f && frameRate <= 65.0f) {
+        frameRate = std::min(frameRate * 2.0f, 120.0f);
+        compatibility = 0;
+    }
+    auto fn = g_real_anwSetFrameRateStrat ? g_real_anwSetFrameRateStrat : g_sys_anwSetFrameRateStrat;
+    return fn ? fn(window, frameRate, compatibility, strategy) : 0;
+}
+
+static VKAPI_ATTR VkResult VKAPI_CALL hook_vkCreateAndroidSurfaceKHR(
+    VkInstance instance, const VkAndroidSurfaceCreateInfoKHR* pCreateInfo,
+    const VkAllocationCallbacks* pAllocator, VkSurfaceKHR* pSurface) {
+    if (!g_real_createAndroidSurface && g_real_gipa) {
+        g_real_createAndroidSurface = reinterpret_cast<PFN_vkCreateAndroidSurfaceKHR>(
+            g_real_gipa(instance, "vkCreateAndroidSurfaceKHR"));
+    }
+    if (!g_real_createAndroidSurface) return VK_ERROR_EXTENSION_NOT_PRESENT;
+    VkResult res = g_real_createAndroidSurface(instance, pCreateInfo, pAllocator, pSurface);
+    if (res == VK_SUCCESS && pCreateInfo && pCreateInfo->window && pSurface && *pSurface) {
+        registerSurfaceWindow(*pSurface, pCreateInfo->window);
+        boostSurfaceFrameRate(*pSurface, 8'333'333LL);
+        LOGI("Captured AndroidSurface 0x%llx -> ANativeWindow %p",
+             static_cast<unsigned long long>(reinterpret_cast<uintptr_t>(*pSurface)), pCreateInfo->window);
+    }
+    return res;
+}
+
+static VKAPI_ATTR void VKAPI_CALL hook_vkDestroySurfaceKHR(
+    VkInstance instance, VkSurfaceKHR surface, const VkAllocationCallbacks* pAllocator) {
+    unregisterSurfaceWindow(surface);
+    if (!g_real_destroySurface && g_real_gipa) {
+        g_real_destroySurface = reinterpret_cast<PFN_vkDestroySurfaceKHR>(
+            g_real_gipa(instance, "vkDestroySurfaceKHR"));
+    }
+    if (g_real_destroySurface) g_real_destroySurface(instance, surface, pAllocator);
+}
+
 struct VkSwapJob {
     VkQueue queue = VK_NULL_HANDLE;
     std::mutex* queueMtx = nullptr;
@@ -413,6 +556,7 @@ struct VkSwapJob {
 struct VkSwapState {
     VkDevState* dev = nullptr;
     VkSwapchainKHR handle = VK_NULL_HANDLE;
+    VkSurfaceKHR surface = VK_NULL_HANDLE;
     VkExtent2D extent{0, 0};
     VkFormat format = VK_FORMAT_R8G8B8A8_UNORM;
     VkPresentModeKHR presentMode = VK_PRESENT_MODE_FIFO_KHR;
@@ -518,20 +662,28 @@ static void vkSwapWorkerLoop(VkSwapState* sw) {
         bool didSynth = false;
         float stepMs = 0.0f;
         const char* why = cur.bypassWhy;
-        bool useTiming = d->hasDisplayTiming && (sw->presentMode == VK_PRESENT_MODE_FIFO_KHR);
         int64_t desiredRealNs = 0;
 
-        if (useTiming && d->getRefreshCycleDuration) {
+        {
             int64_t tChk = monoNowNs();
             if (tChk - sw->lastRefreshQueryNs > 2'000'000'000LL) {
                 sw->lastRefreshQueryNs = tChk;
-                VkRefreshCycleDurationGOOGLE rcd{};
-                if (d->getRefreshCycleDuration(d->device, sw->handle, &rcd) == VK_SUCCESS &&
-                    rcd.refreshDuration >= 4'000'000ULL && rcd.refreshDuration <= 35'000'000ULL) {
-                    sw->refreshNs = static_cast<int64_t>(rcd.refreshDuration);
+                if (d->hasDisplayTiming && d->getRefreshCycleDuration) {
+                    VkRefreshCycleDurationGOOGLE rcd{};
+                    if (d->getRefreshCycleDuration(d->device, sw->handle, &rcd) == VK_SUCCESS &&
+                        rcd.refreshDuration >= 4'000'000ULL && rcd.refreshDuration <= 35'000'000ULL) {
+                        sw->refreshNs = static_cast<int64_t>(rcd.refreshDuration);
+                    }
                 }
+                boostSurfaceFrameRate(sw->surface, sw->refreshNs);
             }
         }
+
+        // Only attach explicit VK_GOOGLE_display_timing timestamps when target spacing exceeds 1 VSync
+        // (e.g. 30->60 or 45->90 on 120Hz); at 60->120 on 120Hz let plain FIFO scan out 1:1 with zero drops.
+        bool useTiming = d->hasDisplayTiming &&
+                         (sw->presentMode == VK_PRESENT_MODE_FIFO_KHR) &&
+                         (cur.halfDtNs > (sw->refreshNs * 115LL) / 100LL);
 
         if (cur.hasSynthSlot && cur.synthIdx < sw->images.size()) {
             // Ensure previous frame's GPU read of outImg is complete before fgmtkd writes new pixels into outImg
@@ -1223,6 +1375,7 @@ static VKAPI_ATTR VkResult VKAPI_CALL hook_vkCreateSwapchainKHR(
             d->getSwapchainImages(device, *pSwapchain, &cnt, sw->images.data());
         }
     }
+    sw->surface = modCi.surface;
     if (d->hasDisplayTiming && d->getRefreshCycleDuration) {
         VkRefreshCycleDurationGOOGLE rcd{};
         if (d->getRefreshCycleDuration(device, *pSwapchain, &rcd) == VK_SUCCESS &&
@@ -1231,6 +1384,7 @@ static VKAPI_ATTR VkResult VKAPI_CALL hook_vkCreateSwapchainKHR(
             sw->lastRefreshQueryNs = monoNowNs();
         }
     }
+    boostSurfaceFrameRate(sw->surface, sw->refreshNs);
     LOGI("Swapchain hooked: %ux%u fmt=%d imgs=%zu present=%d canXfer=%d copy=%d refresh=%.2fms",
          sw->extent.width, sw->extent.height, static_cast<int>(sw->format),
          sw->images.size(), static_cast<int>(sw->presentMode), canXfer ? 1 : 0, sw->useCopy ? 1 : 0,
@@ -1478,6 +1632,8 @@ static VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL hook_vkGetInstanceProcAddr(VkIns
 
     if (std::strcmp(pName, "vkGetInstanceProcAddr") == 0) return reinterpret_cast<PFN_vkVoidFunction>(hook_vkGetInstanceProcAddr);
     if (std::strcmp(pName, "vkCreateInstance") == 0)      { g_real_createInstance = reinterpret_cast<PFN_vkCreateInstance>(fn); return reinterpret_cast<PFN_vkVoidFunction>(hook_vkCreateInstance); }
+    if (std::strcmp(pName, "vkCreateAndroidSurfaceKHR") == 0) { g_real_createAndroidSurface = reinterpret_cast<PFN_vkCreateAndroidSurfaceKHR>(fn); return reinterpret_cast<PFN_vkVoidFunction>(hook_vkCreateAndroidSurfaceKHR); }
+    if (std::strcmp(pName, "vkDestroySurfaceKHR") == 0)       { g_real_destroySurface = reinterpret_cast<PFN_vkDestroySurfaceKHR>(fn); return reinterpret_cast<PFN_vkVoidFunction>(hook_vkDestroySurfaceKHR); }
     if (std::strcmp(pName, "vkCreateDevice") == 0)        { g_real_createDevice = reinterpret_cast<PFN_vkCreateDevice>(fn); return reinterpret_cast<PFN_vkVoidFunction>(hook_vkCreateDevice); }
     if (std::strcmp(pName, "vkGetDeviceProcAddr") == 0)   { g_real_gdpa = reinterpret_cast<PFN_vkGetDeviceProcAddr>(fn); return reinterpret_cast<PFN_vkVoidFunction>(hook_vkGetDeviceProcAddr); }
     if (std::strcmp(pName, "vkDestroyDevice") == 0)       { g_real_destroyDevice = reinterpret_cast<PFN_vkDestroyDevice>(fn); return reinterpret_cast<PFN_vkVoidFunction>(hook_vkDestroyDevice); }
@@ -1906,6 +2062,10 @@ static void* hook_dlsym(void* handle, const char* symbol) {
 #endif
     if (std::strcmp(symbol, "vkQueueWaitIdle") == 0)       { g_real_queueWaitIdle = reinterpret_cast<PFN_vkQueueWaitIdle>(real); return reinterpret_cast<void*>(hook_vkQueueWaitIdle); }
     if (std::strcmp(symbol, "vkCreateSwapchainKHR") == 0)  { g_real_createSwapchain = reinterpret_cast<PFN_vkCreateSwapchainKHR>(real); return reinterpret_cast<void*>(hook_vkCreateSwapchainKHR); }
+    if (std::strcmp(symbol, "vkCreateAndroidSurfaceKHR") == 0) { g_real_createAndroidSurface = reinterpret_cast<PFN_vkCreateAndroidSurfaceKHR>(real); return reinterpret_cast<void*>(hook_vkCreateAndroidSurfaceKHR); }
+    if (std::strcmp(symbol, "vkDestroySurfaceKHR") == 0)       { g_real_destroySurface = reinterpret_cast<PFN_vkDestroySurfaceKHR>(real); return reinterpret_cast<void*>(hook_vkDestroySurfaceKHR); }
+    if (std::strcmp(symbol, "ANativeWindow_setFrameRate") == 0) { g_real_anwSetFrameRate = reinterpret_cast<PfnAnwSetFrameRate>(real); return reinterpret_cast<void*>(hook_ANativeWindow_setFrameRate); }
+    if (std::strcmp(symbol, "ANativeWindow_setFrameRateWithChangeStrategy") == 0) { g_real_anwSetFrameRateStrat = reinterpret_cast<PfnAnwSetFrameRateStrat>(real); return reinterpret_cast<void*>(hook_ANativeWindow_setFrameRateWithChangeStrategy); }
     if (std::strcmp(symbol, "vkDestroySwapchainKHR") == 0) { g_real_destroySwapchain = reinterpret_cast<PFN_vkDestroySwapchainKHR>(real); return reinterpret_cast<void*>(hook_vkDestroySwapchainKHR); }
     if (std::strcmp(symbol, "vkQueuePresentKHR") == 0)     { g_real_queuePresent = reinterpret_cast<PFN_vkQueuePresentKHR>(real); return reinterpret_cast<void*>(hook_vkQueuePresentKHR); }
     if (std::strcmp(symbol, "eglSwapBuffers") == 0)        { g_real_eglSwapBuffers = reinterpret_cast<PfnEglSwapBuffers>(real); return reinterpret_cast<void*>(hook_eglSwapBuffers); }
@@ -2050,6 +2210,10 @@ static int patchAppModulesCb(struct dl_phdr_info* info, size_t, void*) {
 #endif
         {"vkQueueWaitIdle",       reinterpret_cast<void*>(hook_vkQueueWaitIdle),      reinterpret_cast<void**>(&g_real_queueWaitIdle)},
         {"vkCreateSwapchainKHR",  reinterpret_cast<void*>(hook_vkCreateSwapchainKHR), reinterpret_cast<void**>(&g_real_createSwapchain)},
+        {"vkCreateAndroidSurfaceKHR", reinterpret_cast<void*>(hook_vkCreateAndroidSurfaceKHR), reinterpret_cast<void**>(&g_real_createAndroidSurface)},
+        {"vkDestroySurfaceKHR",       reinterpret_cast<void*>(hook_vkDestroySurfaceKHR),       reinterpret_cast<void**>(&g_real_destroySurface)},
+        {"ANativeWindow_setFrameRate", reinterpret_cast<void*>(hook_ANativeWindow_setFrameRate), reinterpret_cast<void**>(&g_real_anwSetFrameRate)},
+        {"ANativeWindow_setFrameRateWithChangeStrategy", reinterpret_cast<void*>(hook_ANativeWindow_setFrameRateWithChangeStrategy), reinterpret_cast<void**>(&g_real_anwSetFrameRateStrat)},
         {"vkDestroySwapchainKHR", reinterpret_cast<void*>(hook_vkDestroySwapchainKHR),reinterpret_cast<void**>(&g_real_destroySwapchain)},
         {"vkQueuePresentKHR",     reinterpret_cast<void*>(hook_vkQueuePresentKHR),    reinterpret_cast<void**>(&g_real_queuePresent)},
         {"eglSwapBuffers",        reinterpret_cast<void*>(hook_eglSwapBuffers),       reinterpret_cast<void**>(&g_real_eglSwapBuffers)},
