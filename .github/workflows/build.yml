@@ -3,9 +3,24 @@ name: Build FG-MTK Engine & Signed Android 16 APK
 on:
   push:
     branches: [ main ]
+    tags: [ 'v*' ]
   pull_request:
     branches: [ main ]
   workflow_dispatch:
+    inputs:
+      release_tag:
+        description: 'Tag to publish as a GitHub Release (e.g. v1.0.0; leave blank for CI build only)'
+        required: false
+        default: ''
+        type: string
+      prerelease:
+        description: 'Mark manual release as pre-release'
+        required: false
+        default: false
+        type: boolean
+
+permissions:
+  contents: write
 
 jobs:
   build-all:
@@ -13,6 +28,40 @@ jobs:
     steps:
       - name: Checkout repository
         uses: actions/checkout@v7
+
+      - name: Resolve release metadata
+        id: release_meta
+        env:
+          INPUT_TAG: ${{ inputs.release_tag }}
+          INPUT_PRE: ${{ inputs.prerelease }}
+        run: |
+          set -euo pipefail
+          TAG=""
+          IS_PRE="false"
+          if [ "${GITHUB_EVENT_NAME}" = "push" ] && [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
+            TAG="${GITHUB_REF_NAME}"
+            [[ "${TAG}" == *-* ]] && IS_PRE="true"
+          elif [ "${GITHUB_EVENT_NAME}" = "workflow_dispatch" ] && [ -n "${INPUT_TAG}" ]; then
+            TAG="${INPUT_TAG}"
+            if [ "${INPUT_PRE}" = "true" ] || [[ "${TAG}" == *-* ]]; then
+              IS_PRE="true"
+            fi
+          fi
+          if [ -n "${TAG}" ]; then
+            if ! [[ "${TAG}" =~ ^v[0-9A-Za-z._-]+$ ]]; then
+              echo "::error::Invalid release tag '${TAG}' (must start with 'v' and contain only [0-9A-Za-z._-])"
+              exit 1
+            fi
+            echo "should_release=true" >> "$GITHUB_OUTPUT"
+            echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
+            echo "prerelease=${IS_PRE}" >> "$GITHUB_OUTPUT"
+            echo "Release mode enabled: tag=${TAG} (prerelease=${IS_PRE})"
+          else
+            echo "should_release=false" >> "$GITHUB_OUTPUT"
+            echo "tag=" >> "$GITHUB_OUTPUT"
+            echo "prerelease=false" >> "$GITHUB_OUTPUT"
+            echo "CI build only (no GitHub Release)."
+          fi
 
       - name: Set up JDK 17 (Gradle runtime)
         uses: actions/setup-java@v5
@@ -132,6 +181,9 @@ jobs:
           cp models/ifnet_lite_480x270.fgbin build_ci/zygisk_mod/bin/ifnet_lite_480x270.fgbin
           cp build_ci/libVkLayer_FGMTK_fsr3.so build_ci/zygisk_mod/system/lib64/fgmtk/libVkLayer_FGMTK_fsr3.so
           cp zygisk/module.prop zygisk/customize.sh build_ci/zygisk_mod/
+          if [ "${{ steps.release_meta.outputs.should_release }}" = "true" ]; then
+            sed -i "s/^version=.*/version=${{ steps.release_meta.outputs.tag }}/" build_ci/zygisk_mod/module.prop
+          fi
           cp -r zygisk/META-INF build_ci/zygisk_mod/
           python3 zygisk/pack_zip.py
 
@@ -181,3 +233,65 @@ jobs:
           name: FG-MTK-Zygisk-Module
           compression-level: 0
           path: build_ci/fgmtk-zygisk-arm64.zip
+
+      - name: Publish GitHub Release
+        if: steps.release_meta.outputs.should_release == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ steps.release_meta.outputs.tag }}
+          IS_PRERELEASE: ${{ steps.release_meta.outputs.prerelease }}
+          TARGET_SHA: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+          [ -f app/build/outputs/apk/release/app-release.apk ] || {
+            echo "::error::Signed release APK missing (verify FGMTK_KEYSTORE_* secrets)."
+            exit 1
+          }
+          [ -f build_ci/fgmtk-zygisk-arm64.zip ] || {
+            echo "::error::fgmtk-zygisk-arm64.zip missing."
+            exit 1
+          }
+
+          mkdir -p build_ci/release
+          APK_ASSET="FG-MTK-${RELEASE_TAG}-arm64-release.apk"
+          ZIP_ASSET="FG-MTK-Zygisk-Module-${RELEASE_TAG}-arm64.zip"
+          cp app/build/outputs/apk/release/app-release.apk "build_ci/release/${APK_ASSET}"
+          cp build_ci/fgmtk-zygisk-arm64.zip "build_ci/release/${ZIP_ASSET}"
+          (
+            cd build_ci/release
+            sha256sum "${APK_ASSET}" "${ZIP_ASSET}" > SHA256SUMS.txt
+          )
+
+          sed 's/^          //' > build_ci/release/NOTES.md <<EOF
+          ### Assets
+          - **Companion App:** \`${APK_ASSET}\` (Signed, R8-optimized, Java 11 bytecode, Android 16 / SDK 36)
+          - **ReZygisk Module:** \`${ZIP_ASSET}\` (Includes \`fgmtkd\`, NPU model, and \`libVkLayer_FGMTK_fsr3.so\`)
+          - **Checksums:** \`SHA256SUMS.txt\`
+
+          ### Install
+          1. Flash \`${ZIP_ASSET}\` in **KernelSU Next** or **Magisk** (with **ReZygisk** active) and reboot.
+          2. Install \`${APK_ASSET}\`, grant root and overlay permissions, enable your target games, and tap **Save & Apply**.
+          EOF
+
+          if gh release view "${RELEASE_TAG}" >/dev/null 2>&1; then
+            gh release upload "${RELEASE_TAG}" \
+              "build_ci/release/${APK_ASSET}" \
+              "build_ci/release/${ZIP_ASSET}" \
+              "build_ci/release/SHA256SUMS.txt" \
+              --clobber
+          else
+            ARGS=(
+              --title "FG-MTK ${RELEASE_TAG}"
+              --target "${TARGET_SHA}"
+              --notes-file build_ci/release/NOTES.md
+              --generate-notes
+            )
+            if [ "${IS_PRERELEASE}" = "true" ]; then
+              ARGS+=(--prerelease)
+            fi
+            gh release create "${RELEASE_TAG}" \
+              "build_ci/release/${APK_ASSET}" \
+              "build_ci/release/${ZIP_ASSET}" \
+              "build_ci/release/SHA256SUMS.txt" \
+              "${ARGS[@]}"
+          fi
