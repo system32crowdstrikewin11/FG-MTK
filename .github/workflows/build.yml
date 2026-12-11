@@ -169,8 +169,15 @@ jobs:
         uses: actions/upload-artifact@v7
         with:
           name: FG-MTK-APKs
+          compression-level: 0
           path: |
             app/build/outputs/apk/release/app-release.apk
             app/build/outputs/apk/debug/app-debug.apk
             build_ci/libVkLayer_FGMTK_fsr3.so
-            build_ci/fgmtk-zygisk-arm64.zip
+
+      - name: Upload FG-MTK ReZygisk Module
+        uses: actions/upload-artifact@v7
+        with:
+          name: FG-MTK-Zygisk-Module
+          compression-level: 0
+          path: build_ci/fgmtk-zygisk-arm64.zip

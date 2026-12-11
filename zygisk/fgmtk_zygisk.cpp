@@ -12,6 +12,7 @@
 #include <poll.h>
 #include <sys/mman.h>
 #include <sys/socket.h>
+#include <sys/stat.h>
 #include <sys/un.h>
 #include <sys/wait.h>
 #include <unistd.h>
@@ -201,7 +202,7 @@ public:
         if (g_listenFd < 0 || failedConnect_) return false;
 
         pollfd pfd{g_listenFd, POLLIN, 0};
-        int pr = poll(&pfd, 1, 2000);
+        int pr = poll(&pfd, 1, 3500);
         if (pr <= 0) {
             LOGW("Timed out waiting for fgmtkd daemon connection (pr=%d listenFd=%d)", pr, g_listenFd);
             g_lastFailReason = "no_daemon";
@@ -1719,22 +1720,60 @@ static bool isGlobalDeniedPackage(const std::string& pkg) {
     return false;
 }
 
+static bool ensureTmpDaemon(const char* dstPath) {
+    struct stat srcSt{}, dstSt{};
+    if (stat(kDaemonBin, &srcSt) != 0) return false;
+    if (stat(dstPath, &dstSt) == 0 && dstSt.st_size == srcSt.st_size && dstSt.st_mtime >= srcSt.st_mtime) {
+        chmod(dstPath, 0755);
+        return true;
+    }
+    std::string tmpPath = std::string(dstPath) + ".tmp";
+    int inFd = open(kDaemonBin, O_RDONLY);
+    if (inFd < 0) return false;
+    int outFd = open(tmpPath.c_str(), O_WRONLY | O_CREAT | O_TRUNC, 0755);
+    if (outFd < 0) { close(inFd); return false; }
+    char buf[65536];
+    ssize_t n;
+    bool ok = true;
+    while ((n = read(inFd, buf, sizeof(buf))) > 0) {
+        const char* p = buf;
+        ssize_t rem = n;
+        while (rem > 0) {
+            ssize_t w = write(outFd, p, static_cast<size_t>(rem));
+            if (w <= 0) { ok = false; break; }
+            p += w;
+            rem -= w;
+        }
+        if (!ok) break;
+    }
+    close(inFd);
+    close(outFd);
+    if (!ok || chmod(tmpPath.c_str(), 0755) != 0 || rename(tmpPath.c_str(), dstPath) != 0) {
+        unlink(tmpPath.c_str());
+        return false;
+    }
+    return true;
+}
+
 static void spawnFgmtkdDetached(const std::string& sockName) {
-    if (access(kDaemonBin, X_OK) != 0) {
-        LOGW("Companion: fgmtkd missing or not executable at %s", kDaemonBin);
+    constexpr const char* kTmpBin = "/data/local/tmp/fgmtkd_z";
+    const char* runBin = ensureTmpDaemon(kTmpBin) ? kTmpBin : kDaemonBin;
+    if (access(runBin, X_OK) != 0) {
+        LOGW("Companion: fgmtkd missing or not executable at %s", runBin);
         return;
     }
-    LOGI("Companion: spawning %s --connect %s", kDaemonBin, sockName.c_str());
+    LOGI("Companion: spawning %s --connect %s", runBin, sockName.c_str());
     pid_t pid = fork();
     if (pid == 0) {
         setsid();
         pid_t pid2 = fork();
         if (pid2 == 0) {
+            unsetenv("LD_LIBRARY_PATH");
             int dn = open("/dev/null", O_RDONLY);
             if (dn >= 0) { dup2(dn, 0); if (dn > 2) close(dn); }
             int lg = open("/data/local/tmp/fgmtkd_zygisk.log", O_WRONLY | O_CREAT | O_TRUNC, 0644);
             if (lg >= 0) { dup2(lg, 1); dup2(lg, 2); if (lg > 2) close(lg); }
-            execl(kDaemonBin, "fgmtkd", "--connect", sockName.c_str(), kModelPath, nullptr);
+            execl(runBin, "fgmtkd_z", "--connect", sockName.c_str(), kModelPath, nullptr);
             _exit(127);
         }
         _exit(0);
