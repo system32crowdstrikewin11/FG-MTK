@@ -221,17 +221,20 @@ void main() {
         mask = texture(flowMaskTex, vUv).r;
     }
 
-    bool enableUp = (!splitPreview) || (vUv.x >= 0.5);
     vec3 color;
-    if (enableUp && upscaleMode == 1u) {
+    if (splitPreview && vUv.x < 0.5) {
+        // Left half = true FG OFF (repeat previous real frame T0 on synth frames, raw T1 on real frames)
+        highp vec2 uvC = clamp(vUv, vec2(0.0), vec2(1.0));
+        color = passthrough ? texture(tex1, uvC).rgb : texture(tex0, uvC).rgb;
+    } else if (upscaleMode == 1u) {
         color = sgsr1Fast(vUv, off0, off1, mask, passthrough);
-    } else if (enableUp && upscaleMode == 2u) {
+    } else if (upscaleMode == 2u) {
         color = fsr1EasuFused(vUv, off0, off1, mask, passthrough);
     } else {
         color = sampleSrc(vUv, off0, off1, mask, passthrough);
     }
 
-    if (splitPreview && abs(float(vUv.x) - 0.5) < 0.0014) {
+    if (splitPreview && abs(float(vUv.x) - 0.5) < 0.0018) {
         color = vec3(0.22, 0.74, 0.97);
     }
 

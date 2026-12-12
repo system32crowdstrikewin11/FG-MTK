@@ -1093,23 +1093,20 @@ static void vkSwapWorkerLoop(VkSwapState* sw) {
             subOut.pSignalSemaphores = &sDone;
 
             int64_t desiredSynthNs = 0;
+            int64_t synthIdealNs = 0;
             if (useTiming && stepOk) {
                 int64_t tPres = monoNowNs();
                 int64_t stepNs = std::clamp<int64_t>(cur.halfDtNs, sw->refreshNs, 20'000'000LL);
                 int64_t marginNs = sw->refreshNs / 2LL;
 
-                int64_t synthIdealNs = (sw->paceAnchorNs > 0) ? (sw->paceAnchorNs + stepNs) : tPres;
+                synthIdealNs = (sw->paceAnchorNs > 0) ? (sw->paceAnchorNs + stepNs) : tPres;
                 if (synthIdealNs < tPres || synthIdealNs > tPres + stepNs * 2LL) {
                     synthIdealNs = tPres;
                 } else if (synthIdealNs > tPres + sw->refreshNs) {
                     synthIdealNs = tPres + sw->refreshNs;
                 }
 
-                int64_t realIdealNs = synthIdealNs + stepNs;
-                sw->paceAnchorNs = realIdealNs;
-
                 desiredSynthNs = (synthIdealNs - marginNs > tPres) ? (synthIdealNs - marginNs) : 0;
-                desiredRealNs  = (realIdealNs  - marginNs > tPres) ? (realIdealNs  - marginNs) : 0;
             }
 
             VkResult subRes = VK_ERROR_DEVICE_LOST;
@@ -1140,6 +1137,17 @@ static void vkSwapWorkerLoop(VkSwapState* sw) {
 
             if (stepOk && (spRes == VK_SUCCESS || spRes == VK_SUBOPTIMAL_KHR)) {
                 didSynth = true;
+                if (useTiming) {
+                    // Wait until synth GPU render actually finishes so desiredRealNs never expires early
+                    waitOutFence(cur.cSlot);
+                    int64_t tReady = monoNowNs();
+                    int64_t stepNs = std::clamp<int64_t>(cur.halfDtNs, sw->refreshNs, 20'000'000LL);
+                    int64_t marginNs = sw->refreshNs / 2LL;
+                    int64_t effectiveSynthNs = std::max(synthIdealNs, tReady);
+                    int64_t realIdealNs = effectiveSynthNs + stepNs;
+                    sw->paceAnchorNs = realIdealNs;
+                    desiredRealNs = (realIdealNs - marginNs > tReady) ? (realIdealNs - marginNs) : 0;
+                }
                 if (sw->presentMode != VK_PRESENT_MODE_FIFO_KHR) {
                     int64_t spent = nowNs() - tStepStart;
                     if (cur.halfDtNs > spent + 500'000LL) {
@@ -1155,7 +1163,7 @@ static void vkSwapWorkerLoop(VkSwapState* sw) {
         // Present real frame N strictly after Synth(N-0.5), paced via VK_GOOGLE_display_timing
         if (!didSynth) sw->paceAnchorNs = 0;
         bool realHasWait = false;
-        if (sw->directNpuReady && g_cfg.upscale == "sgsr1" && cur.realIdx < sw->swapFbs.size()) {
+        if (sw->directNpuReady && (g_cfg.upscale == "sgsr1" || g_cfg.splitWipe) && cur.realIdx < sw->swapFbs.size()) {
             if (sw->fenceRealSubmitted[cur.cSlot]) {
                 d->waitForFences(d->device, 1, &sw->fenceReal[cur.cSlot], VK_TRUE, 50'000'000ULL);
                 sw->fenceRealSubmitted[cur.cSlot] = false;
@@ -1178,7 +1186,7 @@ static void vkSwapWorkerLoop(VkSwapState* sw) {
             d->cmdSetViewport(cmdReal, 0, 1, &vp);
             d->cmdSetScissor(cmdReal, 0, 1, &sc);
 
-            uint32_t rFlags = FG_FLAG_PASSTHROUGH_T1 | (1u << 3u);
+            uint32_t rFlags = FG_FLAG_PASSTHROUGH_T1 | ((g_cfg.upscale == "sgsr1") ? (1u << 3u) : 0u);
             if (g_cfg.splitWipe) rFlags |= FG_FLAG_SPLIT_WIPE;
             if (sw->directOutSrgb) rFlags |= FG_FLAG_OUT_SRGB;
             VkWarpPC rpc{sw->inExtent.width, sw->inExtent.height, sw->extent.width, sw->extent.height,
