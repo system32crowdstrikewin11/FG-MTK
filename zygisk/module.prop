@@ -1,6 +1,6 @@
 id=fgmtk_zygisk
 name=FG-MTK NPU Frame Generation
-version=v1.1.0
-versionCode=110
+version=v1.2.0
+versionCode=120
 author=system32crowdstrikewin11
 description=Zero-copy AHardwareBuffer ReZygisk Vulkan/GLES frame generator for MediaTek Dimensity MDLA 5.0 NPU
