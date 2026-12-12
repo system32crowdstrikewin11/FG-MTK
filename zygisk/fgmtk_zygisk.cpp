@@ -2936,12 +2936,12 @@ static VKAPI_ATTR VkResult VKAPI_CALL hook_vkQueuePresentKHR(VkQueue queue, cons
         const char* why = !sw->amdPipe.hasHistory() ? "warmup" : (!withinThresh ? "thresh" : "ok");
 
         if (wantSynth >= 1u) {
-            VkResult a0 = d->acquireNextImage(d->device, sw->handle, 4'500'000ULL, slot.semSynthAcq, VK_NULL_HANDLE, &synthIdx[0]);
+            VkResult a0 = d->acquireNextImage(d->device, sw->handle, 11'000'000ULL, slot.semSynthAcq, VK_NULL_HANDLE, &synthIdx[0]);
             if ((a0 == VK_SUCCESS || a0 == VK_SUBOPTIMAL_KHR) && synthIdx[0] < sw->images.size() && synthIdx[0] != realIdx) {
                 synthImgs[0] = sw->images[synthIdx[0]];
                 synthCnt = 1u;
                 if (wantSynth == 2u) {
-                    VkResult a1 = d->acquireNextImage(d->device, sw->handle, 4'000'000ULL, slot.semSynthAcq2, VK_NULL_HANDLE, &synthIdx[1]);
+                    VkResult a1 = d->acquireNextImage(d->device, sw->handle, 11'000'000ULL, slot.semSynthAcq2, VK_NULL_HANDLE, &synthIdx[1]);
                     if ((a1 == VK_SUCCESS || a1 == VK_SUBOPTIMAL_KHR) && synthIdx[1] < sw->images.size() &&
                         synthIdx[1] != realIdx && synthIdx[1] != synthIdx[0]) {
                         synthImgs[1] = sw->images[synthIdx[1]];
@@ -3231,14 +3231,14 @@ static VKAPI_ATTR VkResult VKAPI_CALL hook_vkQueuePresentKHR(VkQueue queue, cons
             }
         }
         VkResult acq = d->acquireNextImage(
-            d->device, sw->handle, 4'500'000ULL, sw->semSynthAcq[cSlot], VK_NULL_HANDLE, &synthIdx);
+            d->device, sw->handle, 11'000'000ULL, sw->semSynthAcq[cSlot], VK_NULL_HANDLE, &synthIdx);
         if ((acq == VK_SUCCESS || acq == VK_SUBOPTIMAL_KHR) &&
             synthIdx < sw->images.size() && synthIdx != realIdx) {
             hasSynthSlot = true;
             synthCnt = 1u;
             if (wantSynth == 2u) {
                 VkResult acq2 = d->acquireNextImage(
-                    d->device, sw->handle, 4'000'000ULL, sw->semSynthAcq2[cSlot], VK_NULL_HANDLE, &synthIdx2);
+                    d->device, sw->handle, 11'000'000ULL, sw->semSynthAcq2[cSlot], VK_NULL_HANDLE, &synthIdx2);
                 if ((acq2 == VK_SUCCESS || acq2 == VK_SUBOPTIMAL_KHR) &&
                     synthIdx2 < sw->images.size() && synthIdx2 != realIdx && synthIdx2 != synthIdx) {
                     synthCnt = 2u;
