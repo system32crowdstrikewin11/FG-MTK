@@ -237,7 +237,7 @@ public:
     }
 
     bool initSession(uint32_t w, uint32_t h, AHardwareBuffer* in0, AHardwareBuffer* in1, AHardwareBuffer* out0,
-                     AHardwareBuffer* in2 = nullptr) {
+                     AHardwareBuffer* in2 = nullptr, AHardwareBuffer* out1 = nullptr) {
         if (!ensureConnected() || !g_ahb.init()) return false;
         std::lock_guard<std::mutex> lk(mtx_);
         if (cfd_ < 0) return false;
@@ -257,8 +257,9 @@ public:
 
         if (!regBufLocked(FG_SLOT_INPUT,  0, w, h, in0) ||
             !regBufLocked(FG_SLOT_INPUT,  1, w, h, in1) ||
-            (in2 && !regBufLocked(FG_SLOT_INPUT, 2, w, h, in2)) ||
-            !regBufLocked(FG_SLOT_OUTPUT, 0, w, h, out0)) {
+            (in2  && !regBufLocked(FG_SLOT_INPUT,  2, w, h, in2)) ||
+            !regBufLocked(FG_SLOT_OUTPUT, 0, w, h, out0) ||
+            (out1 && !regBufLocked(FG_SLOT_OUTPUT, 1, w, h, out1))) {
             LOGW("fgmtkd FG_OP_REG_BUF failed");
             g_lastFailReason = "ipc_reg";
             closeConnLocked();
@@ -268,7 +269,7 @@ public:
         return true;
     }
 
-    bool step(uint32_t t0Slot, uint32_t t1Slot, float* outMs) {
+    bool step(uint32_t t0Slot, uint32_t t1Slot, float* outMs, uint32_t outSlot = 0u) {
         std::lock_guard<std::mutex> lk(mtx_);
         if (cfd_ < 0 || !ready_) return false;
         uint32_t flags = 0u;
@@ -277,7 +278,7 @@ public:
         if (g_cfg.splitWipe && !inProcSgsr) flags |= FG_FLAG_SPLIT_WIPE;
 
         FgIpcHdr hdr{FGMTK_IPC_MAGIC, FG_OP_STEP, sizeof(FgStepReq)};
-        FgStepReq req{t0Slot, t1Slot, 0u, inProcSgsr ? 0.0f : g_cfg.sharpness, flags};
+        FgStepReq req{t0Slot, t1Slot, outSlot, inProcSgsr ? 0.0f : g_cfg.sharpness, flags};
         FgStepResp resp{};
         if (!fgSendAll(cfd_, &hdr, sizeof(hdr)) || !fgSendAll(cfd_, &req, sizeof(req)) ||
             !fgRecvAll(cfd_, &resp, sizeof(resp))) {
@@ -2081,8 +2082,21 @@ static VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL hook_vkGetInstanceProcAddr(VkIns
 }
 
 // =========================================================================
-// DIRECT OPENGL ES (eglSwapBuffers) HOOK -> MDLA 5.0 NPU
+// DIRECT OPENGL ES (eglSwapBuffers) HOOK -> MDLA 5.0 NPU (Async Native Fence)
 // =========================================================================
+#ifndef EGL_SYNC_NATIVE_FENCE_ANDROID
+#define EGL_SYNC_NATIVE_FENCE_ANDROID 0x3144
+#endif
+#ifndef EGL_NO_NATIVE_FENCE_FD_ANDROID
+#define EGL_NO_NATIVE_FENCE_FD_ANDROID -1
+#endif
+#ifndef EGL_NO_SYNC_KHR
+#define EGL_NO_SYNC_KHR ((EGLSyncKHR)0)
+#endif
+#ifndef GL_COLOR
+#define GL_COLOR 0x1800
+#endif
+
 using PfnEglSwapBuffers = EGLBoolean (*)(EGLDisplay, EGLSurface);
 using PfnEglGetProcAddress = void* (*)(const char*);
 using PfnEglQuerySurface = EGLBoolean (*)(EGLDisplay, EGLSurface, EGLint, EGLint*);
@@ -2090,6 +2104,10 @@ using PfnEglGetCurrentContext = EGLContext (*)();
 using PfnEglGetNativeClientBuf = EGLClientBuffer (*)(const AHardwareBuffer*);
 using PfnEglCreateImageKHR = EGLImageKHR (*)(EGLDisplay, EGLContext, EGLenum, EGLClientBuffer, const EGLint*);
 using PfnEglDestroyImageKHR = EGLBoolean (*)(EGLDisplay, EGLImageKHR);
+using PfnEglCreateSyncKHR = EGLSyncKHR (*)(EGLDisplay, EGLenum, const EGLint*);
+using PfnEglDestroySyncKHR = EGLBoolean (*)(EGLDisplay, EGLSyncKHR);
+using PfnEglDupNativeFenceFDANDROID = EGLint (*)(EGLDisplay, EGLSyncKHR);
+using PfnEglPresentationTimeANDROID = EGLBoolean (*)(EGLDisplay, EGLSurface, int64_t);
 using PfnGlEglImageTargetTex2D = void (*)(GLenum, void*);
 
 static PfnEglSwapBuffers g_real_eglSwapBuffers = nullptr;
@@ -2101,6 +2119,10 @@ struct GlApi {
     PfnEglGetNativeClientBuf eglGetNativeClientBuf = nullptr;
     PfnEglCreateImageKHR eglCreateImageKHR = nullptr;
     PfnEglDestroyImageKHR eglDestroyImageKHR = nullptr;
+    PfnEglCreateSyncKHR eglCreateSyncKHR = nullptr;
+    PfnEglDestroySyncKHR eglDestroySyncKHR = nullptr;
+    PfnEglDupNativeFenceFDANDROID eglDupNativeFenceFDANDROID = nullptr;
+    PfnEglPresentationTimeANDROID eglPresentationTimeANDROID = nullptr;
     PfnGlEglImageTargetTex2D glEglImageTargetTex2D = nullptr;
 
     void (*glGenTextures)(GLsizei, GLuint*) = nullptr;
@@ -2113,6 +2135,8 @@ struct GlApi {
     void (*glBindFramebuffer)(GLenum, GLuint) = nullptr;
     void (*glFramebufferTexture2D)(GLenum, GLenum, GLenum, GLuint, GLint) = nullptr;
     void (*glBlitFramebuffer)(GLint, GLint, GLint, GLint, GLint, GLint, GLint, GLint, GLbitfield, GLenum) = nullptr;
+    void (*glInvalidateFramebuffer)(GLenum, GLsizei, const GLenum*) = nullptr;
+    void (*glFlush)() = nullptr;
     void (*glFinish)() = nullptr;
     void (*glViewport)(GLint, GLint, GLsizei, GLsizei) = nullptr;
     void (*glDisable)(GLenum) = nullptr;
@@ -2157,6 +2181,10 @@ struct GlApi {
         getExt(eglGetNativeClientBuf, "eglGetNativeClientBufferANDROID");
         getExt(eglCreateImageKHR, "eglCreateImageKHR");
         getExt(eglDestroyImageKHR, "eglDestroyImageKHR");
+        getExt(eglCreateSyncKHR, "eglCreateSyncKHR");
+        getExt(eglDestroySyncKHR, "eglDestroySyncKHR");
+        getExt(eglDupNativeFenceFDANDROID, "eglDupNativeFenceFDANDROID");
+        getExt(eglPresentationTimeANDROID, "eglPresentationTimeANDROID");
         getExt(glEglImageTargetTex2D, "glEGLImageTargetTexture2DOES");
 
         auto getGl = [&](auto& fn, const char* name) {
@@ -2172,6 +2200,8 @@ struct GlApi {
         getGl(glBindFramebuffer, "glBindFramebuffer");
         getGl(glFramebufferTexture2D, "glFramebufferTexture2D");
         getGl(glBlitFramebuffer, "glBlitFramebuffer");
+        getGl(glInvalidateFramebuffer, "glInvalidateFramebuffer");
+        getGl(glFlush, "glFlush");
         getGl(glFinish, "glFinish");
         getGl(glViewport, "glViewport");
         getGl(glDisable, "glDisable");
@@ -2196,51 +2226,168 @@ struct GlApi {
 
         return glBlitFramebuffer && eglCreateImageKHR && glEglImageTargetTex2D && glDrawArrays;
     }
+
+    int exportNativeFence(EGLDisplay dpy) const {
+        if (!eglCreateSyncKHR || !eglDupNativeFenceFDANDROID || !eglDestroySyncKHR || !glFlush) {
+            return -1;
+        }
+        EGLSyncKHR sync = eglCreateSyncKHR(dpy, EGL_SYNC_NATIVE_FENCE_ANDROID, nullptr);
+        if (sync == EGL_NO_SYNC_KHR) return -1;
+        glFlush();
+        int fd = eglDupNativeFenceFDANDROID(dpy, sync);
+        eglDestroySyncKHR(dpy, sync);
+        return fd;
+    }
 };
 
 static GlApi g_gl;
 
+struct GlSynthJob {
+    uint32_t t0Slot = 0;
+    uint32_t t1Slot = 0;
+    uint32_t outSlot = 0;
+    int blitFenceFd = -1;
+    int outReadFenceFd = -1;
+};
+
 struct GlPipeState {
+    static constexpr uint32_t kInSlots = 3u;
+    static constexpr uint32_t kOutSlots = 2u;
+
     EGLDisplay dpy = EGL_NO_DISPLAY;
     EGLContext ctx = EGL_NO_CONTEXT;
     uint32_t w = 0, h = 0;
     bool ready = false;
     bool failed = false;
 
-    AHardwareBuffer* inAhb[2]{};
-    AHardwareBuffer* outAhb = nullptr;
-    EGLImageKHR inImg[2]{};
-    EGLImageKHR outImg = EGL_NO_IMAGE_KHR;
-    GLuint inTex[2]{};
-    GLuint outTex = 0;
-    GLuint inFbo[2]{};
+    AHardwareBuffer* inAhb[kInSlots]{};
+    AHardwareBuffer* outAhb[kOutSlots]{};
+    EGLImageKHR inImg[kInSlots]{};
+    EGLImageKHR outImg[kOutSlots]{};
+    GLuint inTex[kInSlots]{};
+    GLuint outTex[kOutSlots]{};
+    GLuint inFbo[kInSlots]{};
+    int outReadFenceFd[kOutSlots]{-1, -1};
     GLuint prog = 0;
     GLuint vao = 0;
     GLint uTexLoc = -1;
 
-    uint32_t currSlot = 0;
+    uint32_t currInSlot = 0;
+    uint32_t prevInSlot = 0;
+    uint32_t currOutSlot = 0;
     bool hasPrev = false;
+    bool pendingPresent = false;
+    uint32_t pendingRealSlot = 0;
+    uint32_t pendingOutSlot = 0;
     int64_t lastCapNs = 0;
     int64_t lastFrameNs = 0;
     int64_t smoothedDtNs = 16'666'667LL;
+    int64_t paceAnchorNs = 0;
+
+    std::mutex workerMtx;
+    std::condition_variable workerCv;
+    std::thread workerThread;
+    bool workerStop = false;
+    bool jobPending = false;
+    bool jobBusy = false;
+    GlSynthJob job{};
+    bool lastJobOk = false;
+    float lastJobMs = 0.0f;
+
+    void workerLoop() {
+        setpriority(PRIO_PROCESS, 0, -10);
+        while (true) {
+            GlSynthJob cur{};
+            {
+                std::unique_lock<std::mutex> lk(workerMtx);
+                workerCv.wait(lk, [&]() { return jobPending || workerStop; });
+                if (workerStop && !jobPending) break;
+                cur = job;
+                jobPending = false;
+                jobBusy = true;
+            }
+
+            if (cur.blitFenceFd >= 0) {
+                struct pollfd pfd{cur.blitFenceFd, POLLIN, 0};
+                poll(&pfd, 1, 100);
+                close(cur.blitFenceFd);
+            }
+            if (cur.outReadFenceFd >= 0) {
+                struct pollfd pfd{cur.outReadFenceFd, POLLIN, 0};
+                poll(&pfd, 1, 50);
+                close(cur.outReadFenceFd);
+            }
+
+            float ms = 0.0f;
+            bool ok = g_npu.isReady() && g_npu.step(cur.t0Slot, cur.t1Slot, &ms, cur.outSlot);
+
+            {
+                std::lock_guard<std::mutex> lk(workerMtx);
+                lastJobOk = ok;
+                lastJobMs = ms;
+                jobBusy = false;
+            }
+            workerCv.notify_all();
+        }
+    }
+
+    void stopWorker() {
+        if (workerThread.joinable()) {
+            {
+                std::lock_guard<std::mutex> lk(workerMtx);
+                if (jobPending) {
+                    if (job.blitFenceFd >= 0) { close(job.blitFenceFd); job.blitFenceFd = -1; }
+                    if (job.outReadFenceFd >= 0) { close(job.outReadFenceFd); job.outReadFenceFd = -1; }
+                    jobPending = false;
+                }
+                workerStop = true;
+            }
+            workerCv.notify_all();
+            workerThread.join();
+        }
+        workerStop = false;
+        jobPending = false;
+        jobBusy = false;
+        lastJobOk = false;
+        lastJobMs = 0.0f;
+    }
 
     void reset() {
-        if (g_gl.glDeleteFramebuffers && (inFbo[0] || inFbo[1])) g_gl.glDeleteFramebuffers(2, inFbo);
-        if (g_gl.glDeleteTextures && (inTex[0] || inTex[1])) g_gl.glDeleteTextures(2, inTex);
-        if (g_gl.glDeleteTextures && outTex) g_gl.glDeleteTextures(1, &outTex);
+        stopWorker();
+        for (uint32_t i = 0; i < kOutSlots; ++i) {
+            if (outReadFenceFd[i] >= 0) { close(outReadFenceFd[i]); outReadFenceFd[i] = -1; }
+        }
+        if (g_gl.glDeleteFramebuffers && (inFbo[0] || inFbo[1] || inFbo[2])) g_gl.glDeleteFramebuffers(kInSlots, inFbo);
+        if (g_gl.glDeleteTextures && (inTex[0] || inTex[1] || inTex[2])) g_gl.glDeleteTextures(kInSlots, inTex);
+        if (g_gl.glDeleteTextures && (outTex[0] || outTex[1])) g_gl.glDeleteTextures(kOutSlots, outTex);
         if (g_gl.glDeleteVertexArrays && vao) g_gl.glDeleteVertexArrays(1, &vao);
         if (g_gl.glDeleteProgram && prog) g_gl.glDeleteProgram(prog);
         if (g_gl.eglDestroyImageKHR && dpy != EGL_NO_DISPLAY) {
-            if (inImg[0]) g_gl.eglDestroyImageKHR(dpy, inImg[0]);
-            if (inImg[1]) g_gl.eglDestroyImageKHR(dpy, inImg[1]);
-            if (outImg)   g_gl.eglDestroyImageKHR(dpy, outImg);
+            for (uint32_t i = 0; i < kInSlots; ++i)  if (inImg[i])  g_gl.eglDestroyImageKHR(dpy, inImg[i]);
+            for (uint32_t i = 0; i < kOutSlots; ++i) if (outImg[i]) g_gl.eglDestroyImageKHR(dpy, outImg[i]);
         }
         if (g_ahb.release) {
-            if (inAhb[0]) g_ahb.release(inAhb[0]);
-            if (inAhb[1]) g_ahb.release(inAhb[1]);
-            if (outAhb)   g_ahb.release(outAhb);
+            for (uint32_t i = 0; i < kInSlots; ++i)  if (inAhb[i])  g_ahb.release(inAhb[i]);
+            for (uint32_t i = 0; i < kOutSlots; ++i) if (outAhb[i]) g_ahb.release(outAhb[i]);
         }
-        *this = GlPipeState{};
+        dpy = EGL_NO_DISPLAY;
+        ctx = EGL_NO_CONTEXT;
+        w = h = 0;
+        ready = false;
+        failed = false;
+        for (uint32_t i = 0; i < kInSlots; ++i) {
+            inAhb[i] = nullptr; inImg[i] = EGL_NO_IMAGE_KHR; inTex[i] = 0; inFbo[i] = 0;
+        }
+        for (uint32_t i = 0; i < kOutSlots; ++i) {
+            outAhb[i] = nullptr; outImg[i] = EGL_NO_IMAGE_KHR; outTex[i] = 0; outReadFenceFd[i] = -1;
+        }
+        prog = 0; vao = 0; uTexLoc = -1;
+        currInSlot = prevInSlot = currOutSlot = 0;
+        hasPrev = false;
+        pendingPresent = false;
+        pendingRealSlot = pendingOutSlot = 0;
+        lastCapNs = lastFrameNs = paceAnchorNs = 0;
+        smoothedDtNs = 16'666'667LL;
     }
 
     bool init(EGLDisplay display, EGLContext context, uint32_t width, uint32_t height) {
@@ -2270,16 +2417,15 @@ struct GlPipeState {
             return true;
         };
 
-        if (!makeTex(inAhb[0], inImg[0], inTex[0]) ||
-            !makeTex(inAhb[1], inImg[1], inTex[1]) ||
-            !makeTex(outAhb,   outImg,   outTex)) {
-            reset();
-            failed = true;
-            return false;
+        for (uint32_t i = 0; i < kInSlots; ++i) {
+            if (!makeTex(inAhb[i], inImg[i], inTex[i])) { reset(); failed = true; return false; }
+        }
+        for (uint32_t i = 0; i < kOutSlots; ++i) {
+            if (!makeTex(outAhb[i], outImg[i], outTex[i])) { reset(); failed = true; return false; }
         }
 
-        g_gl.glGenFramebuffers(2, inFbo);
-        for (int i = 0; i < 2; ++i) {
+        g_gl.glGenFramebuffers(kInSlots, inFbo);
+        for (uint32_t i = 0; i < kInSlots; ++i) {
             g_gl.glBindFramebuffer(GL_FRAMEBUFFER, inFbo[i]);
             g_gl.glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, inTex[i], 0);
         }
@@ -2316,13 +2462,21 @@ struct GlPipeState {
         uTexLoc = g_gl.glGetUniformLocation(prog, "uTex");
         g_gl.glGenVertexArrays(1, &vao);
 
-        if (!g_npu.initSession(w, h, inAhb[0], inAhb[1], outAhb)) {
+        if (!g_npu.initSession(w, h, inAhb[0], inAhb[1], outAhb[0], inAhb[2], outAhb[1])) {
             reset();
             failed = true;
             return false;
         }
+        workerStop = false;
+        jobPending = false;
+        jobBusy = false;
+        workerThread = std::thread(&GlPipeState::workerLoop, this);
         ready = true;
-        LOGI("OpenGL ES MDLA 5.0 NPU pipeline READY (%ux%u)", w, h);
+        LOGI("OpenGL ES MDLA 5.0 NPU async pipeline READY (%ux%u, nativeFence=%d, presTime=%d, invalidate=%d)",
+             w, h,
+             (g_gl.eglCreateSyncKHR && g_gl.eglDupNativeFenceFDANDROID) ? 1 : 0,
+             g_gl.eglPresentationTimeANDROID ? 1 : 0,
+             g_gl.glInvalidateFramebuffer ? 1 : 0);
         return true;
     }
 };
@@ -2359,20 +2513,39 @@ static EGLBoolean hook_eglSwapBuffers(EGLDisplay dpy, EGLSurface surface) {
         return g_real_eglSwapBuffers(dpy, surface);
     }
 
+    // Drift-free input cadence pacer: skip software sleep on 60->120 (120Hz VSync paces 1:1 with zero overshoot)
     int64_t tNow = nowNs();
-    if (g_cfg.targetInputNs > 0 && g_glPipe.lastCapNs > 0) {
-        int64_t rem = (g_glPipe.lastCapNs + g_cfg.targetInputNs) - tNow;
+    bool nativeHalfCap = (g_cfg.targetInputNs > 0) && (g_cfg.targetInputNs <= 17'900'000LL);
+    if (g_cfg.targetInputNs > 0 && !nativeHalfCap && g_glPipe.lastCapNs > 0) {
+        int64_t targetNs = g_glPipe.lastCapNs + g_cfg.targetInputNs;
+        int64_t rem = targetNs - tNow;
         if (rem > 1'000'000LL && rem < 25'000'000LL) {
             std::this_thread::sleep_for(std::chrono::nanoseconds(rem));
             tNow = nowNs();
+            g_glPipe.lastCapNs = targetNs;
+        } else {
+            g_glPipe.lastCapNs = tNow;
         }
+    } else {
+        g_glPipe.lastCapNs = tNow;
     }
-    g_glPipe.lastCapNs = tNow;
     if (g_glPipe.lastFrameNs > 0) {
         int64_t dt = std::clamp<int64_t>(tNow - g_glPipe.lastFrameNs, 6'000'000LL, 33'333'333LL);
         g_glPipe.smoothedDtNs = (g_glPipe.smoothedDtNs * 4LL + dt) / 5LL;
     }
     g_glPipe.lastFrameNs = tNow;
+
+    double estInFps = 1e9 / static_cast<double>(std::max<int64_t>(g_glPipe.smoothedDtNs, 1'000'000LL));
+    bool withinThresh = (g_cfg.targetInputNs > 0) || (estInFps >= g_cfg.minFps && estInFps <= g_cfg.maxFps);
+
+    // Fast bypass when out of threshold and no pipelined frame is pending
+    if (!g_glPipe.pendingPresent && (!withinThresh || !g_npu.isReady())) {
+        g_glPipe.hasPrev = false;
+        g_glPipe.paceAnchorNs = 0;
+        recordTelemetry("OpenGLES", false, 0.0f, static_cast<uint32_t>(w), static_cast<uint32_t>(h),
+                        !withinThresh ? "thresh" : g_lastFailReason);
+        return g_real_eglSwapBuffers(dpy, surface);
+    }
 
     GLint prevDrawFbo = 0, prevReadFbo = 0, prevProg = 0, prevVao = 0, prevActTex = 0, prevTex2D = 0;
     GLint prevVp[4]{0, 0, w, h};
@@ -2389,17 +2562,27 @@ static EGLBoolean hook_eglSwapBuffers(EGLDisplay dpy, EGLSurface surface) {
     g_gl.glActiveTexture(GL_TEXTURE0);
     g_gl.glGetIntegerv(GL_TEXTURE_BINDING_2D, &prevTex2D);
 
-    uint32_t cSlot = g_glPipe.currSlot;
-    uint32_t pSlot = cSlot ^ 1u;
-
-    g_gl.glDisable(GL_SCISSOR_TEST);
-    g_gl.glBindFramebuffer(GL_READ_FRAMEBUFFER, 0);
-    g_gl.glBindFramebuffer(GL_DRAW_FRAMEBUFFER, g_glPipe.inFbo[cSlot]);
-    g_gl.glBlitFramebuffer(0, 0, w, h, 0, h, w, 0, GL_COLOR_BUFFER_BIT, GL_NEAREST);
-    g_gl.glFinish();
+    auto restoreGl = [&]() {
+        g_gl.glBindFramebuffer(GL_DRAW_FRAMEBUFFER, prevDrawFbo);
+        g_gl.glBindFramebuffer(GL_READ_FRAMEBUFFER, prevReadFbo);
+        g_gl.glViewport(prevVp[0], prevVp[1], prevVp[2], prevVp[3]);
+        g_gl.glUseProgram(prevProg);
+        g_gl.glBindVertexArray(prevVao);
+        g_gl.glActiveTexture(GL_TEXTURE0);
+        g_gl.glBindTexture(GL_TEXTURE_2D, prevTex2D);
+        g_gl.glActiveTexture(prevActTex);
+        if (enScissor) g_gl.glEnable(GL_SCISSOR_TEST);
+        if (enBlend)   g_gl.glEnable(GL_BLEND);
+        if (enDepth)   g_gl.glEnable(GL_DEPTH_TEST);
+        if (enCull)    g_gl.glEnable(GL_CULL_FACE);
+    };
 
     auto drawTexToScreen = [&](GLuint tex) {
         g_gl.glBindFramebuffer(GL_FRAMEBUFFER, 0);
+        if (g_gl.glInvalidateFramebuffer) {
+            const GLenum att = GL_COLOR;
+            g_gl.glInvalidateFramebuffer(GL_FRAMEBUFFER, 1, &att);
+        }
         g_gl.glViewport(0, 0, w, h);
         g_gl.glDisable(GL_BLEND);
         g_gl.glDisable(GL_DEPTH_TEST);
@@ -2412,37 +2595,124 @@ static EGLBoolean hook_eglSwapBuffers(EGLDisplay dpy, EGLSurface surface) {
         g_gl.glDrawArrays(GL_TRIANGLES, 0, 3);
     };
 
-    double estInFps = 1e9 / static_cast<double>(std::max<int64_t>(g_glPipe.smoothedDtNs, 1'000'000LL));
-    bool withinThresh = (g_cfg.targetInputNs > 0) || (estInFps >= g_cfg.minFps && estInFps <= g_cfg.maxFps);
+    // 1. Async capture Real(N) -> inFbo[cSlot] (invalidate avoids Mali TBDR tile-load from RAM)
+    uint32_t cSlot = g_glPipe.currInSlot;
+    uint32_t pSlot = g_glPipe.prevInSlot;
+    uint32_t oSlot = g_glPipe.currOutSlot;
 
-    bool didSynth = false;
-    float stepMs = 0.0f;
-    if (g_glPipe.hasPrev && withinThresh && g_npu.isReady()) {
-        if (g_npu.step(pSlot, cSlot, &stepMs)) {
-            drawTexToScreen(g_glPipe.outTex);
-            g_real_eglSwapBuffers(dpy, surface);
-            didSynth = true;
-            drawTexToScreen(g_glPipe.inTex[cSlot]);
-        }
+    g_gl.glDisable(GL_SCISSOR_TEST);
+    g_gl.glBindFramebuffer(GL_READ_FRAMEBUFFER, 0);
+    g_gl.glBindFramebuffer(GL_DRAW_FRAMEBUFFER, g_glPipe.inFbo[cSlot]);
+    if (g_gl.glInvalidateFramebuffer) {
+        const GLenum att = GL_COLOR_ATTACHMENT0;
+        g_gl.glInvalidateFramebuffer(GL_DRAW_FRAMEBUFFER, 1, &att);
+    }
+    g_gl.glBlitFramebuffer(0, 0, w, h, 0, h, w, 0, GL_COLOR_BUFFER_BIT, GL_NEAREST);
+
+    // Frame 0 warmup: capture Real(0) and present directly from FBO 0
+    if (!g_glPipe.hasPrev) {
+        if (g_gl.glFlush) g_gl.glFlush();
+        restoreGl();
+        EGLBoolean ok = g_real_eglSwapBuffers(dpy, surface);
+        g_glPipe.prevInSlot = cSlot;
+        g_glPipe.currInSlot = (cSlot + 1u) % GlPipeState::kInSlots;
+        g_glPipe.hasPrev = true;
+        g_glPipe.pendingPresent = false;
+        recordTelemetry("OpenGLES", false, 0.0f, static_cast<uint32_t>(w), static_cast<uint32_t>(h), "warmup");
+        return ok;
     }
 
-    g_gl.glBindFramebuffer(GL_DRAW_FRAMEBUFFER, prevDrawFbo);
-    g_gl.glBindFramebuffer(GL_READ_FRAMEBUFFER, prevReadFbo);
-    g_gl.glViewport(prevVp[0], prevVp[1], prevVp[2], prevVp[3]);
-    g_gl.glUseProgram(prevProg);
-    g_gl.glBindVertexArray(prevVao);
-    g_gl.glActiveTexture(GL_TEXTURE0);
-    g_gl.glBindTexture(GL_TEXTURE_2D, prevTex2D);
-    g_gl.glActiveTexture(prevActTex);
-    if (enScissor) g_gl.glEnable(GL_SCISSOR_TEST);
-    if (enBlend)   g_gl.glEnable(GL_BLEND);
-    if (enDepth)   g_gl.glEnable(GL_DEPTH_TEST);
-    if (enCull)    g_gl.glEnable(GL_CULL_FACE);
+    // Export kernel sync_file FD for the blit (ZERO glFinish() stall on Mali!)
+    int blitFenceFd = g_gl.exportNativeFence(dpy);
+    if (blitFenceFd < 0 && g_gl.glFinish) {
+        g_gl.glFinish();
+    }
 
+    // 2. Collect previous async synthesis result (ran in parallel during game's render -> ~0 ms wait)
+    bool hadPending = g_glPipe.pendingPresent;
+    uint32_t dispRealSlot = g_glPipe.pendingRealSlot;
+    uint32_t dispOutSlot  = g_glPipe.pendingOutSlot;
+    bool prevOk = false;
+    float stepMs = 0.0f;
+    if (hadPending) {
+        std::unique_lock<std::mutex> wlk(g_glPipe.workerMtx);
+        g_glPipe.workerCv.wait(wlk, [&]() { return !g_glPipe.jobPending && !g_glPipe.jobBusy; });
+        prevOk = g_glPipe.lastJobOk;
+        stepMs = g_glPipe.lastJobMs;
+    }
+
+    // 3. Kick background NPU worker for Synth(N-1, N) -> outAhb[oSlot] before presenting N-1
+    bool kickedNext = false;
+    if (withinThresh && g_npu.isReady()) {
+        int outRdFd = g_glPipe.outReadFenceFd[oSlot];
+        g_glPipe.outReadFenceFd[oSlot] = -1;
+        {
+            std::lock_guard<std::mutex> wlk(g_glPipe.workerMtx);
+            g_glPipe.job = GlSynthJob{pSlot, cSlot, oSlot, blitFenceFd, outRdFd};
+            g_glPipe.jobPending = true;
+        }
+        g_glPipe.workerCv.notify_one();
+        blitFenceFd = -1;
+        kickedNext = true;
+        g_glPipe.pendingPresent = true;
+        g_glPipe.pendingRealSlot = cSlot;
+        g_glPipe.pendingOutSlot = oSlot;
+        g_glPipe.prevInSlot = cSlot;
+        g_glPipe.currInSlot = (cSlot + 1u) % GlPipeState::kInSlots;
+        g_glPipe.currOutSlot = oSlot ^ 1u;
+    } else {
+        if (blitFenceFd >= 0) close(blitFenceFd);
+        g_glPipe.pendingPresent = false;
+        g_glPipe.hasPrev = false;
+    }
+
+    // Frame 1 prime: hold Real(0) once while Synth(0, 1) completes asynchronously
+    if (!hadPending) {
+        drawTexToScreen(g_glPipe.inTex[pSlot]);
+        restoreGl();
+        EGLBoolean ok = g_real_eglSwapBuffers(dpy, surface);
+        recordTelemetry("OpenGLES", false, 0.0f, static_cast<uint32_t>(w), static_cast<uint32_t>(h), kickedNext ? "prime" : "bypass");
+        return ok;
+    }
+
+    // 4. Present Synth(N-1.5) + Real(N-1) with optional EGL_ANDROID_presentation_time pacing
+    int64_t halfDtNs = std::clamp<int64_t>(g_glPipe.smoothedDtNs / 2LL, 4'000'000LL, 20'000'000LL);
+    bool usePresTime = (g_gl.eglPresentationTimeANDROID != nullptr) && (halfDtNs > 9'600'000LL);
+    int64_t desiredSynthNs = 0, desiredRealNs = 0;
+    if (usePresTime && prevOk) {
+        int64_t tPres = monoNowNs();
+        int64_t stepNs = std::clamp<int64_t>(halfDtNs, 8'333'333LL, 20'000'000LL);
+        int64_t marginNs = 4'166'666LL;
+        int64_t synthIdealNs = (g_glPipe.paceAnchorNs > 0) ? (g_glPipe.paceAnchorNs + stepNs) : tPres;
+        if (synthIdealNs < tPres || synthIdealNs > tPres + stepNs * 2LL) {
+            synthIdealNs = tPres;
+        } else if (synthIdealNs > tPres + 8'333'333LL) {
+            synthIdealNs = tPres + 8'333'333LL;
+        }
+        int64_t realIdealNs = synthIdealNs + stepNs;
+        g_glPipe.paceAnchorNs = realIdealNs;
+        desiredSynthNs = (synthIdealNs - marginNs > tPres) ? (synthIdealNs - marginNs) : 0;
+        desiredRealNs  = (realIdealNs  - marginNs > tPres) ? (realIdealNs  - marginNs) : 0;
+    } else {
+        g_glPipe.paceAnchorNs = 0;
+    }
+
+    bool didSynth = false;
+    if (prevOk) {
+        if (desiredSynthNs > 0) g_gl.eglPresentationTimeANDROID(dpy, surface, desiredSynthNs);
+        drawTexToScreen(g_glPipe.outTex[dispOutSlot]);
+        int rdFd = g_gl.exportNativeFence(dpy);
+        if (g_glPipe.outReadFenceFd[dispOutSlot] >= 0) close(g_glPipe.outReadFenceFd[dispOutSlot]);
+        g_glPipe.outReadFenceFd[dispOutSlot] = rdFd;
+        g_real_eglSwapBuffers(dpy, surface);
+        didSynth = true;
+    }
+
+    if (desiredRealNs > 0 && didSynth) g_gl.eglPresentationTimeANDROID(dpy, surface, desiredRealNs);
+    drawTexToScreen(g_glPipe.inTex[dispRealSlot]);
+    restoreGl();
     EGLBoolean ok = g_real_eglSwapBuffers(dpy, surface);
-    g_glPipe.currSlot = pSlot;
-    g_glPipe.hasPrev = true;
-    recordTelemetry("OpenGLES", didSynth, stepMs, static_cast<uint32_t>(w), static_cast<uint32_t>(h));
+    recordTelemetry("OpenGLES", didSynth, stepMs, static_cast<uint32_t>(w), static_cast<uint32_t>(h), didSynth ? "ok" : "step_fail");
     return ok;
 }
 
