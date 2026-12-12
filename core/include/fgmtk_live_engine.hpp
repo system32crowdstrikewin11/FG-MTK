@@ -830,13 +830,57 @@ private:
 
         float prio = 1.0f;
         VkDeviceQueueCreateInfo qci{VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO, nullptr, 0, gfxQF_, 1, &prio};
-        const char* devExts[] = {
+        std::vector<const char*> devExts = {
             "VK_KHR_external_memory", "VK_KHR_dedicated_allocation", "VK_KHR_get_memory_requirements2",
             "VK_KHR_external_semaphore", "VK_KHR_external_semaphore_fd",
             VK_ANDROID_EXTERNAL_MEMORY_ANDROID_HARDWARE_BUFFER_EXTENSION_NAME
         };
-        VkDeviceCreateInfo dci{VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO, nullptr, 0, 1, &qci, 0, nullptr, 6, devExts, nullptr};
-        if (createDev(phys_, &dci, nullptr, &dev_) != VK_SUCCESS) return false;
+
+        // Request REALTIME -> HIGH global queue priority (root fgmtkd) so warp/downscale preempts heavy game passes
+        const char* gpExt = nullptr;
+        auto enumDevExts = reinterpret_cast<PFN_vkEnumerateDeviceExtensionProperties>(
+            getIPA(instance_, "vkEnumerateDeviceExtensionProperties"));
+        if (enumDevExts) {
+            uint32_t extCnt = 0;
+            if (enumDevExts(phys_, nullptr, &extCnt, nullptr) == VK_SUCCESS && extCnt > 0) {
+                std::vector<VkExtensionProperties> exts(extCnt);
+                if (enumDevExts(phys_, nullptr, &extCnt, exts.data()) == VK_SUCCESS) {
+                    for (const auto& e : exts) {
+                        if (std::strcmp(e.extensionName, "VK_KHR_global_priority") == 0) { gpExt = "VK_KHR_global_priority"; break; }
+                        if (std::strcmp(e.extensionName, "VK_EXT_global_priority") == 0) { gpExt = "VK_EXT_global_priority"; }
+                    }
+                }
+            }
+        }
+
+        struct FgQueueGlobalPrioInfo {
+            VkStructureType sType;
+            const void* pNext;
+            uint32_t globalPriority;
+        };
+        VkResult devRes = VK_ERROR_INITIALIZATION_FAILED;
+        const char* prioName = "DEFAULT";
+        if (gpExt) {
+            std::vector<const char*> gpExts = devExts;
+            gpExts.push_back(gpExt);
+            const uint32_t prios[2] = {1024u, 512u}; // REALTIME_KHR, HIGH_KHR
+            const char* names[2] = {"REALTIME", "HIGH"};
+            for (int pi = 0; pi < 2; ++pi) {
+                FgQueueGlobalPrioInfo gpInfo{static_cast<VkStructureType>(1000174000), nullptr, prios[pi]};
+                qci.pNext = &gpInfo;
+                VkDeviceCreateInfo dci{VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO, nullptr, 0, 1, &qci, 0, nullptr,
+                                       static_cast<uint32_t>(gpExts.size()), gpExts.data(), nullptr};
+                devRes = createDev(phys_, &dci, nullptr, &dev_);
+                if (devRes == VK_SUCCESS) { prioName = names[pi]; break; }
+            }
+        }
+        if (devRes != VK_SUCCESS) {
+            qci.pNext = nullptr;
+            VkDeviceCreateInfo dci{VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO, nullptr, 0, 1, &qci, 0, nullptr,
+                                   static_cast<uint32_t>(devExts.size()), devExts.data(), nullptr};
+            if (createDev(phys_, &dci, nullptr, &dev_) != VK_SUCCESS) return false;
+        }
+        std::fprintf(stderr, "[fgmtk] Vulkan queue global priority: %s (%s)\n", prioName, gpExt ? gpExt : "none");
 
         #define DSYM(dst, name) dst = reinterpret_cast<PFN_##name>(getDPA(dev_, #name))
         DSYM(vkGetDeviceQueue_, vkGetDeviceQueue);

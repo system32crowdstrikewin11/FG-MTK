@@ -13,6 +13,7 @@
 #include <string>
 #include <sys/socket.h>
 #include <sys/un.h>
+#include <sched.h>
 #include <sys/resource.h>
 #include <unistd.h>
 #include <vector>
@@ -142,10 +143,51 @@ static void handleClient(int cfd, const FgModelSpec& spec) {
     close(cfd);
 }
 
+static void boostDaemonScheduling() {
+    // Pin fgmtkd to performance/prime CPU cores (all cores faster than the efficiency cluster)
+    long freqs[16];
+    long minF = 0, maxF = 0;
+    int cpuCount = 0;
+    for (int i = 0; i < 16; ++i) {
+        freqs[i] = -1;
+        char path[96];
+        std::snprintf(path, sizeof(path), "/sys/devices/system/cpu/cpu%d/cpufreq/cpuinfo_max_freq", i);
+        FILE* fp = std::fopen(path, "r");
+        if (!fp) continue;
+        long f = 0;
+        if (std::fscanf(fp, "%ld", &f) == 1 && f > 0) {
+            freqs[i] = f;
+            if (minF == 0 || f < minF) minF = f;
+            if (f > maxF) maxF = f;
+            ++cpuCount;
+        }
+        std::fclose(fp);
+    }
+    if (cpuCount > 0 && maxF > minF) {
+        cpu_set_t mask;
+        CPU_ZERO(&mask);
+        int pinned = 0;
+        for (int i = 0; i < 16; ++i) {
+            if (freqs[i] > minF) {
+                CPU_SET(i, &mask);
+                ++pinned;
+            }
+        }
+        if (pinned > 0) sched_setaffinity(0, sizeof(mask), &mask);
+    }
+
+    // Elevate to low-priority SCHED_FIFO for deterministic IPC/fence wakeups; fallback to nice -19
+    struct sched_param sp{};
+    sp.sched_priority = 2;
+    if (sched_setscheduler(0, SCHED_FIFO, &sp) != 0) {
+        setpriority(PRIO_PROCESS, 0, -19);
+    }
+}
+
 int main(int argc, char** argv) {
     std::signal(SIGINT, onSig);
     std::signal(SIGTERM, onSig);
-    setpriority(PRIO_PROCESS, 0, -15);
+    boostDaemonScheduling();
 
     if (argc > 2 && std::strcmp(argv[1], "--connect") == 0) {
         const char* sockName = argv[2];
