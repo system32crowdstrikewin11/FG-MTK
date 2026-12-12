@@ -1029,12 +1029,14 @@ static void vkSwapWorkerLoop(VkSwapState* sw) {
                 d->beginCommandBuffer(cmdOut, &bi);
 
                 if (stepOk) {
-                    // Explicit L2 invalidate for MDLA 5.0 output buffer before flow_unpack reads it
+                    // Mali L2 invalidate via FOREIGN_EXT acquire before flow_unpack reads MDLA 5.0 output
+                    uint32_t fSrcQ = d->hasForeignQueue ? VK_QUEUE_FAMILY_FOREIGN_EXT : VK_QUEUE_FAMILY_IGNORED;
+                    uint32_t fDstQ = d->hasForeignQueue ? cur.qFam : VK_QUEUE_FAMILY_IGNORED;
                     recordBufBarrier(d, cmdOut, sw->npuFlow[cur.cSlot].buf,
-                                     VK_ACCESS_MEMORY_WRITE_BIT | VK_ACCESS_HOST_WRITE_BIT,
+                                     d->hasForeignQueue ? 0 : (VK_ACCESS_MEMORY_WRITE_BIT | VK_ACCESS_HOST_WRITE_BIT),
                                      VK_ACCESS_SHADER_READ_BIT,
-                                     VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT | VK_PIPELINE_STAGE_HOST_BIT,
-                                     VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);
+                                     VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,
+                                     VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, fSrcQ, fDstQ);
                     recordBarrier(d, cmdOut, sw->flowMv[cur.cSlot].img,
                                   VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_GENERAL,
                                   0, VK_ACCESS_SHADER_WRITE_BIT,
@@ -1058,6 +1060,12 @@ static void vkSwapWorkerLoop(VkSwapState* sw) {
                                   VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
                                   VK_ACCESS_SHADER_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT,
                                   VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT);
+                    if (d->hasForeignQueue) {
+                        recordBufBarrier(d, cmdOut, sw->npuFlow[cur.cSlot].buf,
+                                         VK_ACCESS_SHADER_READ_BIT, 0,
+                                         VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT,
+                                         fDstQ, fSrcQ);
+                    }
                 }
 
                 auto emitDirectPass = [&](uint32_t fbIdx, float tVal, bool passReal) {
@@ -3171,18 +3179,27 @@ static VKAPI_ATTR VkResult VKAPI_CALL hook_vkQueuePresentKHR(VkQueue queue, cons
                       VK_PIPELINE_STAGE_TRANSFER_BIT,
                       VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT);
         if (wantSynth > 0u) {
+            uint32_t fSrcQ = d->hasForeignQueue ? VK_QUEUE_FAMILY_FOREIGN_EXT : VK_QUEUE_FAMILY_IGNORED;
+            uint32_t fDstQ = d->hasForeignQueue ? qFam : VK_QUEUE_FAMILY_IGNORED;
+            if (d->hasForeignQueue) {
+                recordBufBarrier(d, cmdIn, sw->npuLow[cSlot].buf,
+                                 0, VK_ACCESS_SHADER_WRITE_BIT,
+                                 VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                                 fSrcQ, fDstQ);
+            }
             VkDownscalePC dpc{sw->inExtent.width, sw->inExtent.height, sw->npuLowW, sw->npuLowH};
             d->cmdBindPipeline(cmdIn, VK_PIPELINE_BIND_POINT_COMPUTE, sw->dsPipe);
             d->cmdBindDescriptorSets(cmdIn, VK_PIPELINE_BIND_POINT_COMPUTE, sw->dsPl, 0, 1, &sw->dsSet[cSlot], 0, nullptr);
             d->cmdPushConstants(cmdIn, sw->dsPl, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(dpc), &dpc);
             d->cmdDispatch(cmdIn, (sw->npuLowW + 15u) / 16u, (sw->npuLowH + 15u) / 16u, 1u);
 
-            // Explicit Mali L2 flush to DRAM before MDLA 5.0 reads npuLow[cSlot]
+            // Mali L2 flush to DRAM via FOREIGN_EXT release before MDLA 5.0 reads npuLow[cSlot]
             recordBufBarrier(d, cmdIn, sw->npuLow[cSlot].buf,
                              VK_ACCESS_SHADER_WRITE_BIT,
-                             VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_HOST_READ_BIT,
+                             d->hasForeignQueue ? 0 : VK_ACCESS_MEMORY_READ_BIT,
                              VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
-                             VK_PIPELINE_STAGE_HOST_BIT | VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT);
+                             d->hasForeignQueue ? VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT : VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
+                             fDstQ, fSrcQ);
             didDownscale = true;
         }
     } else {

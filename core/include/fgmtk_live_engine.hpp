@@ -4,6 +4,7 @@
 
 #include <algorithm>
 #include <chrono>
+#include <cmath>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -169,6 +170,7 @@ public:
             destroyNpuSlot(slot);
             return false;
         }
+        s.lowAhwb = lowAhwb;
         s.flowAhwb = flowAhwb;
         s.ready = true;
         return true;
@@ -180,8 +182,9 @@ public:
         int rc = napi_.execCompute(npuSlots_[slot].exec);
         auto t1 = std::chrono::steady_clock::now();
         if (outMs) *outMs = std::chrono::duration<double, std::milli>(t1 - t0).count();
-        if (rc == NEURON_NO_ERROR && ++npuRunCount_ == 60u && npuSlots_[slot].flowAhwb) {
-            logAbsFlowSanity(npuSlots_[slot].flowAhwb);
+        ++npuRunCount_;
+        if (rc == NEURON_NO_ERROR && (npuRunCount_ == 60u || npuRunCount_ == 180u || (npuRunCount_ % 300u == 0u))) {
+            logAbsFlowSanity(npuSlots_[slot].lowAhwb, npuSlots_[slot].flowAhwb, npuRunCount_);
         }
         return rc == NEURON_NO_ERROR;
     }
@@ -550,39 +553,74 @@ private:
         NeuronMemory* inMem = nullptr;
         NeuronMemory* outMem = nullptr;
         NeuronExecution* exec = nullptr;
+        const AHardwareBuffer* lowAhwb = nullptr;
         const AHardwareBuffer* flowAhwb = nullptr;
         bool ready = false;
     };
     NpuSlot npuSlots_[16]{};
     uint64_t npuRunCount_ = 0;
 
-    void logAbsFlowSanity(const AHardwareBuffer* ahwb) const {
-        void* ptr = nullptr;
+    void logAbsFlowSanity(const AHardwareBuffer* lowAhwb, const AHardwareBuffer* flowAhwb, uint64_t frameNo) const {
         void* alib = dlopen("libandroid.so", RTLD_NOW | RTLD_LOCAL);
         auto pLock = alib ? (int(*)(AHardwareBuffer*, uint64_t, int32_t, const ARect*, void**))dlsym(alib, "AHardwareBuffer_lock") : nullptr;
         auto pUnlock = alib ? (int(*)(AHardwareBuffer*, int32_t*))dlsym(alib, "AHardwareBuffer_unlock") : nullptr;
-        if (!pLock || !pUnlock || pLock(const_cast<AHardwareBuffer*>(ahwb), AHARDWAREBUFFER_USAGE_CPU_READ_OFTEN, -1, nullptr, &ptr) != 0 || !ptr) return;
+        if (!pLock || !pUnlock) return;
         auto h2f = [](uint16_t h) -> float {
             uint32_t s = (h >> 15) & 1u, e = (h >> 10) & 31u, m = h & 1023u;
             uint32_t f = (e == 0) ? 0u : ((s << 31) | ((e + 112u) << 23) | (m << 13));
             float v = 0.0f; std::memcpy(&v, &f, 4); return v;
         };
-        const uint16_t* p = static_cast<const uint16_t*>(ptr);
-        double absSum[4] = {}, maskSum = 0.0;
-        uint64_t cnt = 0;
-        for (uint32_t y = flowH_ / 4; y < (flowH_ * 3) / 4; ++y) {
-            for (uint32_t x = flowW_ / 4; x < (flowW_ * 3) / 4; ++x) {
-                size_t idx = (size_t(y) * flowW_ + x) * 8;
-                for (int c = 0; c < 4; ++c) absSum[c] += std::abs(h2f(p[idx + c]));
-                maskSum += h2f(p[idx + 4]);
-                ++cnt;
+
+        double inMean = 0.0, inDiff = 0.0;
+        uint64_t inCnt = 0;
+        if (lowAhwb) {
+            void* ptr = nullptr;
+            if (pLock(const_cast<AHardwareBuffer*>(lowAhwb), AHARDWAREBUFFER_USAGE_CPU_READ_OFTEN, -1, nullptr, &ptr) == 0 && ptr) {
+                const uint16_t* p = static_cast<const uint16_t*>(ptr);
+                for (uint32_t y = lowH_ / 4; y < (lowH_ * 3) / 4; ++y) {
+                    for (uint32_t x = lowW_ / 4; x < (lowW_ * 3) / 4; ++x) {
+                        size_t idx = (size_t(y) * lowW_ + x) * 8;
+                        float r0 = h2f(p[idx + 0]), g0 = h2f(p[idx + 1]), b0 = h2f(p[idx + 2]);
+                        float r1 = h2f(p[idx + 3]), g1 = h2f(p[idx + 4]), b1 = h2f(p[idx + 5]);
+                        inMean += (r0 + g0 + b0 + r1 + g1 + b1) / 6.0;
+                        inDiff += (std::abs(r1 - r0) + std::abs(g1 - g0) + std::abs(b1 - b0)) / 3.0;
+                        ++inCnt;
+                    }
+                }
+                pUnlock(const_cast<AHardwareBuffer*>(lowAhwb), nullptr);
             }
         }
-        pUnlock(const_cast<AHardwareBuffer*>(ahwb), nullptr);
-        if (cnt > 0) {
-            std::fprintf(stderr, "[fgmtk] Pure-NPU flow sanity (frame 60): mean |mv0|=(%.3f, %.3f) |mv1|=(%.3f, %.3f) maskLogit=%.3f\n",
-                         absSum[0] / cnt, absSum[1] / cnt, absSum[2] / cnt, absSum[3] / cnt, maskSum / cnt);
-            std::fflush(stderr);
+
+        double absSum[4] = {}, maxMv = 0.0, maskSum = 0.0;
+        uint64_t cnt = 0;
+        if (flowAhwb) {
+            void* ptr = nullptr;
+            if (pLock(const_cast<AHardwareBuffer*>(flowAhwb), AHARDWAREBUFFER_USAGE_CPU_READ_OFTEN, -1, nullptr, &ptr) == 0 && ptr) {
+                const uint16_t* p = static_cast<const uint16_t*>(ptr);
+                for (uint32_t y = flowH_ / 4; y < (flowH_ * 3) / 4; ++y) {
+                    for (uint32_t x = flowW_ / 4; x < (flowW_ * 3) / 4; ++x) {
+                        size_t idx = (size_t(y) * flowW_ + x) * 8;
+                        for (int c = 0; c < 4; ++c) {
+                            float v = std::abs(h2f(p[idx + c]));
+                            absSum[c] += v;
+                            if (v > maxMv) maxMv = v;
+                        }
+                        maskSum += h2f(p[idx + 4]);
+                        ++cnt;
+                    }
+                }
+                pUnlock(const_cast<AHardwareBuffer*>(flowAhwb), nullptr);
+            }
+        }
+
+        if (FILE* lf = std::fopen("/data/local/tmp/fgmtkd_npu.log", "a")) {
+            std::fprintf(lf, "[frame %llu] inMean=%.3f inDiff=%.4f | mean |mv0|=(%.3f,%.3f) |mv1|=(%.3f,%.3f) maxMv=%.2f maskLogit=%.3f\n",
+                         static_cast<unsigned long long>(frameNo),
+                         inCnt ? (inMean / inCnt) : -1.0, inCnt ? (inDiff / inCnt) : -1.0,
+                         cnt ? (absSum[0] / cnt) : -1.0, cnt ? (absSum[1] / cnt) : -1.0,
+                         cnt ? (absSum[2] / cnt) : -1.0, cnt ? (absSum[3] / cnt) : -1.0,
+                         maxMv, cnt ? (maskSum / cnt) : 0.0);
+            std::fclose(lf);
         }
     }
 

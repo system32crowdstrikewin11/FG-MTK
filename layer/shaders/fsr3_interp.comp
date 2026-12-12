@@ -23,8 +23,23 @@ shared uint sTile[8][8];
 
 float luma(vec3 c) { return dot(c, vec3(0.299, 0.587, 0.114)); }
 
-// Bilinear AMD rg16i flow + 4-neighbor motion discontinuity metric (in pixels)
-vec3 sampleAmdFlowAndVar(vec2 uv) {
+float endpointCost(vec2 uv, vec2 mvPx, vec2 invOut, vec3 r0, vec3 r1, out float outE0, out float outE1) {
+    vec2 off = clamp(mvPx * invOut, vec2(-0.14), vec2(0.14));
+    vec3 pAtCurr = texture(texPrev, clamp(uv + off, vec2(0.0), vec2(1.0))).rgb;
+    vec3 cAtPrev = texture(texCurr, clamp(uv - off, vec2(0.0), vec2(1.0))).rgb;
+    outE1 = dot(abs(pAtCurr - r1), vec3(0.3333));
+    outE0 = dot(abs(cAtPrev - r0), vec3(0.3333));
+    return min(outE0, outE1);
+}
+
+vec3 evalInterp(vec2 uv, float t, bool sceneCut) {
+    vec3 r0 = texture(texPrev, uv).rgb;
+    vec3 r1 = texture(texCurr, uv).rgb;
+    vec3 closerRaw = (t < 0.5) ? r0 : r1;
+    if (sceneCut) {
+        return closerRaw;
+    }
+
     ivec2 fSz = max(textureSize(texAmdFlow, 0), ivec2(1));
     vec2 fCoord = uv * vec2(fSz) - 0.5;
     ivec2 p0 = ivec2(floor(fCoord));
@@ -40,69 +55,72 @@ vec3 sampleAmdFlowAndVar(vec2 uv) {
     vec2 v01 = vec2(texelFetch(texAmdFlow, c01, 0).xy);
     vec2 v11 = vec2(texelFetch(texAmdFlow, c11, 0).xy);
 
-    vec2 mvPx = mix(mix(v00, v10, frac.x), mix(v01, v11, frac.x), frac.y);
-    float mvVar = max(max(length(v00 - mvPx), length(v10 - mvPx)),
-                      max(length(v01 - mvPx), length(v11 - mvPx)));
-    return vec3(mvPx, mvVar);
-}
+    vec2 vBi = mix(mix(v00, v10, frac.x), mix(v01, v11, frac.x), frac.y);
+    float mvVar = max(max(length(v00 - vBi), length(v10 - vBi)),
+                      max(length(v01 - vBi), length(v11 - vBi)));
 
-vec3 evalInterp(vec2 uv, float t, bool sceneCut) {
-    vec3 r0 = texture(texPrev, uv).rgb;
-    vec3 r1 = texture(texCurr, uv).rgb;
-    if (sceneCut) {
-        return (t < 0.5) ? r0 : r1;
-    }
-
-    vec3 fv = sampleAmdFlowAndVar(uv);
-    vec2 mvPx = fv.xy;
-    float mvVar = fv.z;
-
-    float staticDiff = dot(abs(r0 - r1), vec3(0.3333));
     vec2 invOut = 1.0 / vec2(max(pc.outW, 1u), max(pc.outH, 1u));
-    vec2 mvUv = clamp(mvPx * invOut, vec2(-0.14), vec2(0.14));
-    vec3 closerRaw = (t < 0.5) ? r0 : r1;
+    float staticDiff = dot(abs(r0 - r1), vec3(0.3333));
 
-    // Endpoint consistency check: detects background flow bleeding onto static character/HUD
-    // without suppressing valid motion on smooth 60fps surfaces (roads, walls, sky)
-    float fgKeep = 0.0;
-    if (length(mvPx) > 2.0) {
-        vec3 epPrev = texture(texPrev, clamp(uv + mvUv, vec2(0.0), vec2(1.0))).rgb;
-        vec3 epCurr = texture(texCurr, clamp(uv - mvUv, vec2(0.0), vec2(1.0))).rgb;
-        float epErr1 = dot(abs(epPrev - r1), vec3(0.3333));
-        float epErr0 = dot(abs(epCurr - r0), vec3(0.3333));
-        float epErr = min(epErr0, epErr1);
+    vec2 bestMv = vBi;
+    float bestE0 = 0.0;
+    float bestE1 = 0.0;
+    bool pickedStatic = false;
 
-        float statOk = 1.0 - smoothstep(0.045, 0.105, staticDiff);
-        float bleed  = smoothstep(staticDiff * 1.5 + 0.035, staticDiff * 2.2 + 0.085, epErr);
-        fgKeep = statOk * bleed;
-        if (fgKeep > 0.95) {
-            return closerRaw;
+    if (mvVar >= 2.0) {
+        // Motion discontinuity boundary (character silhouette / HUD edge):
+        // Pick exact winner among bilinear, 4 sharp 8x8 neighbors, and (0,0) -> zero flow-bleed shredding
+        vec2 cands[5] = vec2[5](vBi, v00, v10, v01, v11);
+        float biases[5] = float[5](0.0, 0.005, 0.005, 0.005, 0.005);
+
+        float bestCost = staticDiff + 0.012;
+        pickedStatic = true;
+        bestMv = vec2(0.0);
+
+        for (int i = 0; i < 5; ++i) {
+            float e0, e1;
+            float cost = endpointCost(uv, cands[i], invOut, r0, r1, e0, e1) + biases[i];
+            if (cost < bestCost) {
+                bestCost = cost;
+                bestMv = cands[i];
+                bestE0 = e0;
+                bestE1 = e1;
+                pickedStatic = false;
+            }
+        }
+    } else if (length(vBi) >= 3.5) {
+        // Uniform fast-moving block (could still be background flow bleeding onto centered character/HUD):
+        // Cheap 2-candidate check (vBi vs static 0)
+        float e0, e1;
+        float flowCost = endpointCost(uv, vBi, invOut, r0, r1, e0, e1);
+        bestE0 = e0;
+        bestE1 = e1;
+        if (staticDiff + 0.014 < flowCost) {
+            pickedStatic = true;
+            bestMv = vec2(0.0);
         }
     }
 
-    // AMD convention: curr(uv) + mv -> prev(uv + mv)
-    // At intermediate time t in (0, 1): prev = uv + mv*t, curr = uv - mv*(1-t)
+    if (pickedStatic) {
+        return closerRaw;
+    }
+
+    vec2 mvUv = clamp(bestMv * invOut, vec2(-0.14), vec2(0.14));
     vec3 c0 = texture(texPrev, clamp(uv + mvUv * t,         vec2(0.0), vec2(1.0))).rgb;
     vec3 c1 = texture(texCurr, clamp(uv - mvUv * (1.0 - t), vec2(0.0), vec2(1.0))).rgb;
     vec3 warped = mix(c0, c1, t);
 
-    // Non-destructive disocclusion refining (crisp closer sample, zero double-exposure)
+    // Directional disocclusion guard: pick the unoccluded warped side instead of ghosting
     float warpDiff = dot(abs(c0 - c1), vec3(0.3333));
-    float edgeBoost = smoothstep(2.5, 10.0, mvVar) * 0.030;
-    float thresh = max(0.055, 0.090 - edgeBoost);
-
-    if (warpDiff > thresh) {
-        if (staticDiff < warpDiff * 0.72) {
-            float w = smoothstep(thresh, thresh + 0.10, warpDiff);
+    if (warpDiff > 0.075) {
+        if (staticDiff < warpDiff * 0.65) {
+            float w = smoothstep(0.075, 0.17, warpDiff);
             warped = mix(warped, closerRaw, w);
         } else {
-            vec3 closer = (t < 0.5) ? c0 : c1;
-            float w = smoothstep(thresh, thresh + 0.14, warpDiff) * 0.88;
-            warped = mix(warped, closer, w);
+            vec3 visSample = (bestE1 + 0.01 < bestE0) ? c1 : ((bestE0 + 0.01 < bestE1) ? c0 : ((t < 0.5) ? c0 : c1));
+            float w = smoothstep(0.075, 0.20, warpDiff) * 0.90;
+            warped = mix(warped, visSample, w);
         }
-    }
-    if (fgKeep > 0.01) {
-        warped = mix(warped, closerRaw, fgKeep);
     }
     return warped;
 }
@@ -123,7 +141,6 @@ void main() {
     if (passReal) {
         c = texture(texCurr, uv).rgb;
     } else if (splitWipe && uv.x < 0.5) {
-        // Left half = true FG OFF (repeat previous real frame T0 on synth frames)
         c = texture(texPrev, uv).rgb;
     } else {
         bool sceneCut = (imageLoad(uScdOut, ivec2(1, 0)).x & 1u) != 0u;
@@ -131,7 +148,6 @@ void main() {
         c = evalInterp(uv, t, sceneCut);
     }
 
-    // Fast single-pass shared-tile RCAS (uniform control flow across all 8x8 threads; 5x cheaper than re-warping)
     if (doRcas) {
         uint lx = gl_LocalInvocationID.x;
         uint ly = gl_LocalInvocationID.y;

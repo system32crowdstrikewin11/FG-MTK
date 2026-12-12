@@ -56,20 +56,20 @@ vec3 sampleSrc(highp vec2 uv, vec2 off0, vec2 off1, float mask, float t, bool pa
     float warpDiff = dot(abs(c0 - c1), vec3(0.3333));
 
     if (isNpuRife) {
-        if (warpDiff > 0.075) {
+        // Endpoint consistency guard: only locks static HUD/character when flow is large AND wrong;
+        // never snaps valid moving pixels back to duplicate T0/T1 frames
+        float mvMag = length(off0) + length(off1);
+        if (mvMag > 0.004 && warpDiff > 0.11) {
             highp vec2 uClamp = clamp(uv, vec2(0.0), vec2(1.0));
             vec3 r0 = texture(tex0, uClamp).rgb;
             vec3 r1 = texture(tex1, uClamp).rgb;
             float staticDiff = dot(abs(r0 - r1), vec3(0.3333));
-            vec3 closerRaw = (t < 0.5) ? r0 : r1;
-            if (staticDiff < warpDiff * 0.65 && staticDiff < 0.06) {
-                // Static HUD / UI or foreground locked over moving background (zero 60fps smooth-surface break)
-                float w = smoothstep(0.075, 0.18, warpDiff);
-                warped = mix(warped, closerRaw, w);
-            } else if (warpDiff > 0.14) {
-                // Revealed disocclusion: prefer temporally closer warped sample to kill silhouette halos
+            if (staticDiff < 0.045 && staticDiff < warpDiff * 0.45) {
+                float w = smoothstep(0.11, 0.24, warpDiff);
+                warped = mix(warped, (t < 0.5) ? r0 : r1, w);
+            } else if (warpDiff > 0.28) {
                 vec3 closerWarp = (t < 0.5) ? c0 : c1;
-                float w = smoothstep(0.14, 0.30, warpDiff) * 0.80;
+                float w = smoothstep(0.28, 0.50, warpDiff) * 0.65;
                 warped = mix(warped, closerWarp, w);
             }
         }
