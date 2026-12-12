@@ -681,6 +681,9 @@ struct VkSwapJob {
     int64_t halfDtNs = 8'333'333LL;
     const char* bypassWhy = "ok";
     bool didDownscale = false;
+    uint32_t synthCnt = 0;
+    uint32_t synthIdx2 = UINT32_MAX;
+    int64_t effDtNs = 16'666'667LL;
 };
 
 struct VkSwapState {
@@ -711,7 +714,10 @@ struct VkSwapState {
     bool fenceOutSubmitted[kSlots]{false, false, false};
     std::mutex slotFenceMtx[kSlots];
     VkSemaphore semSynthAcq[kSlots]{VK_NULL_HANDLE, VK_NULL_HANDLE, VK_NULL_HANDLE};
+    VkSemaphore semSynthAcq2[kSlots]{VK_NULL_HANDLE, VK_NULL_HANDLE, VK_NULL_HANDLE};
     VkSemaphore semSynthDone[kSlots]{VK_NULL_HANDLE, VK_NULL_HANDLE, VK_NULL_HANDLE};
+    VkSemaphore semSynthDone2[kSlots]{VK_NULL_HANDLE, VK_NULL_HANDLE, VK_NULL_HANDLE};
+    bool npuUse3x = false;
 
     VkAhbImage inImg[kSlots]{};
     VkAhbImage outImg{};
@@ -870,7 +876,7 @@ struct SgsrPushConstants {
 
 struct VkDownscalePC { uint32_t fullW, fullH, lowW, lowH; };
 struct VkUnpackPC    { uint32_t flowW, flowH; };
-struct VkWarpPC      { uint32_t inW, inH, outW, outH, flowW, flowH; float sharpness; uint32_t flags; };
+struct VkWarpPC      { uint32_t inW, inH, outW, outH, flowW, flowH; float sharpness; uint32_t flags; float interpT; };
 
 static void recordBufBarrier(VkDevState* d, VkCommandBuffer cmd, VkBuffer buf,
                              VkAccessFlags srcA, VkAccessFlags dstA,
@@ -939,6 +945,8 @@ static void recordSgsrToSwap(VkDevState* d, VkSwapState* sw, VkCommandBuffer cmd
                   fDstQ, fSrcQ);
 }
 
+static void flushAmdPacer(VkSwapState* sw);
+
 static void vkSwapWorkerLoop(VkSwapState* sw) {
     setpriority(PRIO_PROCESS, 0, -10);
     VkDevState* d = sw->dev;
@@ -996,43 +1004,36 @@ static void vkSwapWorkerLoop(VkSwapState* sw) {
                          (sw->presentMode == VK_PRESENT_MODE_FIFO_KHR) &&
                          (cur.halfDtNs > (sw->refreshNs * 115LL) / 100LL);
 
-        if (cur.hasSynthSlot && cur.synthIdx < sw->images.size()) {
-            if (!sw->directNpuReady && sw->lastOutSlot >= 0) {
-                // Legacy shared outImg: wait for previous GPU read before fgmtkd overwrites outImg
-                waitOutFence(static_cast<uint32_t>(sw->lastOutSlot));
-            }
-            waitOutFence(cur.cSlot);
-
-            int64_t tStepStart = nowNs();
+        if (sw->directNpuReady) {
+            // Pure-NPU Direct-to-Swapchain FP16 2x/3x Path (0% GPU in fgmtkd, non-blocking pacer)
+            uint32_t sCnt = cur.synthCnt;
             bool stepOk = false;
-            if (sw->directNpuReady) {
-                stepOk = cur.didDownscale && g_npu.isPureNpuReady() && g_npu.runNpu(cur.cSlot, &stepMs);
-            } else {
-                stepOk = g_npu.isReady() && g_npu.step(cur.pSlot, cur.cSlot, &stepMs);
+            if (sCnt > 0u && cur.didDownscale && g_npu.isPureNpuReady()) {
+                stepOk = g_npu.runNpu(cur.cSlot, &stepMs);
+                if (!stepOk) why = "step_fail";
             }
-            if (!stepOk) why = "step_fail";
+
+            // Ensure previous frame's delayed presents have finished before resetting fOut or presenting Synth(N)
+            flushAmdPacer(sw);
 
             VkCommandBuffer cmdOut = sw->cmdCopyOut[cur.cSlot];
             VkFence fOut = sw->fenceOut[cur.cSlot];
-            VkSemaphore sAcq = sw->semSynthAcq[cur.cSlot];
-            VkSemaphore sDone = sw->semSynthDone[cur.cSlot];
+            uint32_t outGen = 0u;
+            bool needRealRender = (g_cfg.upscale == "sgsr1" || g_cfg.splitWipe) && (cur.realIdx < sw->swapFbs.size());
 
-            uint32_t fSrcQ = d->hasForeignQueue ? VK_QUEUE_FAMILY_FOREIGN_EXT : VK_QUEUE_FAMILY_IGNORED;
-            uint32_t fDstQ = d->hasForeignQueue ? cur.qFam : VK_QUEUE_FAMILY_IGNORED;
+            if (sCnt > 0u && cur.synthIdx < sw->swapFbs.size()) {
+                waitOutFence(cur.cSlot);
+                d->resetFences(d->device, 1, &fOut);
+                d->resetCommandBuffer(cmdOut, 0);
+                d->beginCommandBuffer(cmdOut, &bi);
 
-            d->resetFences(d->device, 1, &fOut);
-            d->resetCommandBuffer(cmdOut, 0);
-            d->beginCommandBuffer(cmdOut, &bi);
-
-            VkPipelineStageFlags acqStage = VK_PIPELINE_STAGE_TRANSFER_BIT;
-
-            if (sw->directNpuReady && cur.synthIdx < sw->swapFbs.size()) {
-                acqStage = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT;
                 if (stepOk) {
+                    // Explicit L2 invalidate for MDLA 5.0 output buffer before flow_unpack reads it
                     recordBufBarrier(d, cmdOut, sw->npuFlow[cur.cSlot].buf,
-                                     d->hasForeignQueue ? 0 : VK_ACCESS_MEMORY_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT,
-                                     d->hasForeignQueue ? VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT : VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
-                                     VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, fSrcQ, fDstQ);
+                                     VK_ACCESS_MEMORY_WRITE_BIT | VK_ACCESS_HOST_WRITE_BIT,
+                                     VK_ACCESS_SHADER_READ_BIT,
+                                     VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT | VK_PIPELINE_STAGE_HOST_BIT,
+                                     VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);
                     recordBarrier(d, cmdOut, sw->flowMv[cur.cSlot].img,
                                   VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_GENERAL,
                                   0, VK_ACCESS_SHADER_WRITE_BIT,
@@ -1056,40 +1057,219 @@ static void vkSwapWorkerLoop(VkSwapState* sw) {
                                   VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
                                   VK_ACCESS_SHADER_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT,
                                   VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT);
-                    if (d->hasForeignQueue) {
-                        recordBufBarrier(d, cmdOut, sw->npuFlow[cur.cSlot].buf,
-                                         VK_ACCESS_SHADER_READ_BIT, 0,
-                                         VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT,
-                                         fDstQ, fSrcQ);
-                    }
                 }
 
-                VkRenderPassBeginInfo rpbi{VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO};
-                rpbi.renderPass = sw->directRp;
-                rpbi.framebuffer = sw->swapFbs[cur.synthIdx];
-                rpbi.renderArea = {{0, 0}, sw->extent};
-                d->cmdBeginRenderPass(cmdOut, &rpbi, VK_SUBPASS_CONTENTS_INLINE);
+                auto emitDirectPass = [&](uint32_t fbIdx, float tVal, bool passReal) {
+                    VkRenderPassBeginInfo rpbi{VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO};
+                    rpbi.renderPass = sw->directRp;
+                    rpbi.framebuffer = sw->swapFbs[fbIdx];
+                    rpbi.renderArea = {{0, 0}, sw->extent};
+                    d->cmdBeginRenderPass(cmdOut, &rpbi, VK_SUBPASS_CONTENTS_INLINE);
 
-                VkViewport vp{0.0f, 0.0f, static_cast<float>(sw->extent.width), static_cast<float>(sw->extent.height), 0.0f, 1.0f};
-                VkRect2D sc{{0, 0}, sw->extent};
-                d->cmdSetViewport(cmdOut, 0, 1, &vp);
-                d->cmdSetScissor(cmdOut, 0, 1, &sc);
+                    VkViewport vp{0.0f, 0.0f, static_cast<float>(sw->extent.width), static_cast<float>(sw->extent.height), 0.0f, 1.0f};
+                    VkRect2D sc{{0, 0}, sw->extent};
+                    d->cmdSetViewport(cmdOut, 0, 1, &vp);
+                    d->cmdSetScissor(cmdOut, 0, 1, &sc);
 
-                uint32_t wFlags = stepOk ? FG_FLAG_USE_NPU_FLOW : FG_FLAG_PASSTHROUGH_T1;
-                if (g_cfg.upscale == "sgsr1") wFlags |= (1u << 3u);
-                if (g_cfg.splitWipe) wFlags |= FG_FLAG_SPLIT_WIPE;
-                if (sw->directOutSrgb) wFlags |= FG_FLAG_OUT_SRGB;
+                    uint32_t wFlags = (passReal || !stepOk) ? FG_FLAG_PASSTHROUGH_T1 : FG_FLAG_USE_NPU_FLOW;
+                    if (g_cfg.upscale == "sgsr1") wFlags |= (1u << 3u);
+                    if (g_cfg.splitWipe) wFlags |= FG_FLAG_SPLIT_WIPE;
+                    if (sw->directOutSrgb) wFlags |= FG_FLAG_OUT_SRGB;
 
-                VkWarpPC wpc{sw->inExtent.width, sw->inExtent.height, sw->extent.width, sw->extent.height,
-                             sw->npuFlowW, sw->npuFlowH, g_cfg.sharpness, wFlags};
-                d->cmdBindPipeline(cmdOut, VK_PIPELINE_BIND_POINT_GRAPHICS, sw->wpPipe);
-                d->cmdBindDescriptorSets(cmdOut, VK_PIPELINE_BIND_POINT_GRAPHICS, sw->wpPl, 0, 1, &sw->wpSet[cur.cSlot], 0, nullptr);
-                d->cmdPushConstants(cmdOut, sw->wpPl, VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof(wpc), &wpc);
-                d->cmdDraw(cmdOut, 3, 1, 0, 0);
-                d->cmdEndRenderPass(cmdOut);
+                    VkWarpPC wpc{sw->inExtent.width, sw->inExtent.height, sw->extent.width, sw->extent.height,
+                                 sw->npuFlowW, sw->npuFlowH, passReal ? (g_cfg.upscale == "sgsr1" ? g_cfg.sharpness : 0.0f) : g_cfg.sharpness,
+                                 wFlags, tVal};
+                    d->cmdBindPipeline(cmdOut, VK_PIPELINE_BIND_POINT_GRAPHICS, sw->wpPipe);
+                    d->cmdBindDescriptorSets(cmdOut, VK_PIPELINE_BIND_POINT_GRAPHICS, sw->wpPl, 0, 1, &sw->wpSet[cur.cSlot], 0, nullptr);
+                    d->cmdPushConstants(cmdOut, sw->wpPl, VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof(wpc), &wpc);
+                    d->cmdDraw(cmdOut, 3, 1, 0, 0);
+                    d->cmdEndRenderPass(cmdOut);
+                };
+
+                bool has2 = (sCnt == 2u) && (cur.synthIdx2 < sw->swapFbs.size());
+                uint32_t actualCnt = has2 ? 2u : 1u;
+                emitDirectPass(cur.synthIdx, has2 ? (1.0f / 3.0f) : 0.5f, false);
+                if (has2) {
+                    emitDirectPass(cur.synthIdx2, 2.0f / 3.0f, false);
+                }
+                if (needRealRender) {
+                    emitDirectPass(cur.realIdx, 1.0f, true);
+                }
+                d->endCommandBuffer(cmdOut);
+
+                VkSemaphore waitSems[2] = { sw->semSynthAcq[cur.cSlot], sw->semSynthAcq2[cur.cSlot] };
+                VkPipelineStageFlags waitStages[2] = { VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT, VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT };
+                VkSemaphore sigSems[3] = { sw->semRealDone[cur.cSlot], sw->semSynthDone[cur.cSlot], sw->semSynthDone2[cur.cSlot] };
+
+                VkSubmitInfo subOut{VK_STRUCTURE_TYPE_SUBMIT_INFO};
+                subOut.waitSemaphoreCount = actualCnt;
+                subOut.pWaitSemaphores = waitSems;
+                subOut.pWaitDstStageMask = waitStages;
+                subOut.commandBufferCount = 1u;
+                subOut.pCommandBuffers = &cmdOut;
+                subOut.signalSemaphoreCount = 1u + actualCnt;
+                subOut.pSignalSemaphores = sigSems;
+
+                int64_t slotStepNs = cur.effDtNs / static_cast<int64_t>(actualCnt + 1u);
+                bool directFifo1to1 = (sw->presentMode == VK_PRESENT_MODE_FIFO_KHR) &&
+                                      (slotStepNs <= (sw->refreshNs * 118LL) / 100LL);
+
+                VkResult subRes = VK_ERROR_DEVICE_LOST;
+                VkResult spRes = VK_ERROR_DEVICE_LOST;
+                {
+                    std::lock_guard<std::mutex> qlk(*cur.queueMtx);
+                    subRes = d->queueSubmit(cur.queue, 1, &subOut, fOut);
+                    if (subRes == VK_SUCCESS) {
+                        {
+                            std::lock_guard<std::mutex> flk(sw->slotFenceMtx[cur.cSlot]);
+                            sw->fenceOutSubmitted[cur.cSlot] = true;
+                        }
+                        if (directFifo1to1) {
+                            VkPresentInfoKHR piS0{VK_STRUCTURE_TYPE_PRESENT_INFO_KHR};
+                            piS0.waitSemaphoreCount = 1u;
+                            piS0.pWaitSemaphores = &sw->semSynthDone[cur.cSlot];
+                            piS0.swapchainCount = 1u;
+                            piS0.pSwapchains = &sw->handle;
+                            piS0.pImageIndices = &cur.synthIdx;
+                            spRes = cur.realPresent(cur.queue, &piS0);
+                            if (has2) {
+                                VkPresentInfoKHR piS1{VK_STRUCTURE_TYPE_PRESENT_INFO_KHR};
+                                piS1.waitSemaphoreCount = 1u;
+                                piS1.pWaitSemaphores = &sw->semSynthDone2[cur.cSlot];
+                                piS1.swapchainCount = 1u;
+                                piS1.pSwapchains = &sw->handle;
+                                piS1.pImageIndices = &cur.synthIdx2;
+                                cur.realPresent(cur.queue, &piS1);
+                            }
+                            VkPresentInfoKHR piR{VK_STRUCTURE_TYPE_PRESENT_INFO_KHR};
+                            piR.waitSemaphoreCount = 1u;
+                            piR.pWaitSemaphores = &sw->semRealDone[cur.cSlot];
+                            piR.swapchainCount = 1u;
+                            piR.pSwapchains = &sw->handle;
+                            piR.pImageIndices = &cur.realIdx;
+                            cur.realPresent(cur.queue, &piR);
+                        } else {
+                            VkPresentInfoKHR piS0{VK_STRUCTURE_TYPE_PRESENT_INFO_KHR};
+                            piS0.waitSemaphoreCount = 1u;
+                            piS0.pWaitSemaphores = &sw->semSynthDone[cur.cSlot];
+                            piS0.swapchainCount = 1u;
+                            piS0.pSwapchains = &sw->handle;
+                            piS0.pImageIndices = &cur.synthIdx;
+                            spRes = cur.realPresent(cur.queue, &piS0);
+
+                            VkSwapState::AmdPaceBatch batch{};
+                            batch.queue = cur.queue;
+                            batch.queueMtx = cur.queueMtx;
+                            batch.realPresent = cur.realPresent;
+                            batch.fence = fOut;
+                            batch.stepNs = std::clamp<int64_t>(slotStepNs - 1'500'000LL, 4'500'000LL, 20'000'000LL);
+                            if (has2) {
+                                batch.count = 2u;
+                                batch.imgIdx[0] = cur.synthIdx2;
+                                batch.waitSem[0] = sw->semSynthDone2[cur.cSlot];
+                                batch.imgIdx[1] = cur.realIdx;
+                                batch.waitSem[1] = sw->semRealDone[cur.cSlot];
+                            } else {
+                                batch.count = 1u;
+                                batch.imgIdx[0] = cur.realIdx;
+                                batch.waitSem[0] = sw->semRealDone[cur.cSlot];
+                            }
+                            {
+                                std::lock_guard<std::mutex> plk(sw->amdPaceMtx);
+                                sw->amdPaceQ.push_back(batch);
+                            }
+                            sw->amdPaceCv.notify_one();
+                        }
+                    }
+                }
+                if (stepOk && (spRes == VK_SUCCESS || spRes == VK_SUBOPTIMAL_KHR)) {
+                    outGen = actualCnt;
+                } else if (stepOk) {
+                    why = "pres_fail";
+                }
             } else {
+                // Warmup / threshold bypass: present real frame directly (with split bar / SGSR if enabled)
+                bool realWait = false;
+                if (needRealRender) {
+                    if (sw->fenceRealSubmitted[cur.cSlot]) {
+                        d->waitForFences(d->device, 1, &sw->fenceReal[cur.cSlot], VK_TRUE, 50'000'000ULL);
+                        sw->fenceRealSubmitted[cur.cSlot] = false;
+                    }
+                    VkCommandBuffer cmdReal = sw->cmdRealOut[cur.cSlot];
+                    VkFence fReal = sw->fenceReal[cur.cSlot];
+                    d->resetFences(d->device, 1, &fReal);
+                    d->resetCommandBuffer(cmdReal, 0);
+                    d->beginCommandBuffer(cmdReal, &bi);
+                    VkRenderPassBeginInfo rpbi{VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO};
+                    rpbi.renderPass = sw->directRp;
+                    rpbi.framebuffer = sw->swapFbs[cur.realIdx];
+                    rpbi.renderArea = {{0, 0}, sw->extent};
+                    d->cmdBeginRenderPass(cmdReal, &rpbi, VK_SUBPASS_CONTENTS_INLINE);
+                    VkViewport vp{0.0f, 0.0f, static_cast<float>(sw->extent.width), static_cast<float>(sw->extent.height), 0.0f, 1.0f};
+                    VkRect2D sc{{0, 0}, sw->extent};
+                    d->cmdSetViewport(cmdReal, 0, 1, &vp);
+                    d->cmdSetScissor(cmdReal, 0, 1, &sc);
+                    uint32_t rFlags = FG_FLAG_PASSTHROUGH_T1 | ((g_cfg.upscale == "sgsr1") ? (1u << 3u) : 0u);
+                    if (g_cfg.splitWipe) rFlags |= FG_FLAG_SPLIT_WIPE;
+                    if (sw->directOutSrgb) rFlags |= FG_FLAG_OUT_SRGB;
+                    VkWarpPC rpc{sw->inExtent.width, sw->inExtent.height, sw->extent.width, sw->extent.height,
+                                 sw->npuFlowW, sw->npuFlowH, (g_cfg.upscale == "sgsr1") ? g_cfg.sharpness : 0.0f, rFlags, 1.0f};
+                    d->cmdBindPipeline(cmdReal, VK_PIPELINE_BIND_POINT_GRAPHICS, sw->wpPipe);
+                    d->cmdBindDescriptorSets(cmdReal, VK_PIPELINE_BIND_POINT_GRAPHICS, sw->wpPl, 0, 1, &sw->wpSet[cur.cSlot], 0, nullptr);
+                    d->cmdPushConstants(cmdReal, sw->wpPl, VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof(rpc), &rpc);
+                    d->cmdDraw(cmdReal, 3, 1, 0, 0);
+                    d->cmdEndRenderPass(cmdReal);
+                    d->endCommandBuffer(cmdReal);
+
+                    VkSubmitInfo subReal{VK_STRUCTURE_TYPE_SUBMIT_INFO};
+                    subReal.commandBufferCount = 1u;
+                    subReal.pCommandBuffers = &cmdReal;
+                    subReal.signalSemaphoreCount = 1u;
+                    subReal.pSignalSemaphores = &sw->semRealDone[cur.cSlot];
+                    std::lock_guard<std::mutex> qlk(*cur.queueMtx);
+                    if (d->queueSubmit(cur.queue, 1, &subReal, fReal) == VK_SUCCESS) {
+                        sw->fenceRealSubmitted[cur.cSlot] = true;
+                        realWait = true;
+                    }
+                }
+                VkPresentInfoKHR piR{VK_STRUCTURE_TYPE_PRESENT_INFO_KHR};
+                if (realWait) {
+                    piR.waitSemaphoreCount = 1u;
+                    piR.pWaitSemaphores = &sw->semRealDone[cur.cSlot];
+                }
+                piR.swapchainCount = 1u;
+                piR.pSwapchains = &sw->handle;
+                piR.pImageIndices = &cur.realIdx;
+                std::lock_guard<std::mutex> qlk(*cur.queueMtx);
+                cur.realPresent(cur.queue, &piR);
+            }
+
+            const char* npuEng = (outGen == 2u) ? "NPU-3X" : "NPU-2X";
+            recordTelemetryMulti("Vulkan", outGen, stepMs, sw->extent.width, sw->extent.height,
+                                 outGen > 0u ? "ok" : why, sw->inExtent.width, sw->inExtent.height,
+                                 (g_cfg.upscale == "sgsr1") ? "SGSR1" : "off", npuEng);
+        } else {
+            // Legacy fgmtkd fallback path
+            if (cur.hasSynthSlot && cur.synthIdx < sw->images.size()) {
+                if (sw->lastOutSlot >= 0) waitOutFence(static_cast<uint32_t>(sw->lastOutSlot));
+                waitOutFence(cur.cSlot);
+
+                int64_t tStepStart = nowNs();
+                bool stepOk = g_npu.isReady() && g_npu.step(cur.pSlot, cur.cSlot, &stepMs);
+                if (!stepOk) why = "step_fail";
+
+                VkCommandBuffer cmdOut = sw->cmdCopyOut[cur.cSlot];
+                VkFence fOut = sw->fenceOut[cur.cSlot];
+                VkSemaphore sAcq = sw->semSynthAcq[cur.cSlot];
+                VkSemaphore sDone = sw->semSynthDone[cur.cSlot];
+                uint32_t fSrcQ = d->hasForeignQueue ? VK_QUEUE_FAMILY_FOREIGN_EXT : VK_QUEUE_FAMILY_IGNORED;
+                uint32_t fDstQ = d->hasForeignQueue ? cur.qFam : VK_QUEUE_FAMILY_IGNORED;
                 VkImage srcImg = stepOk ? sw->outImg.image : sw->inImg[cur.cSlot].image;
                 VkImageLayout srcOldL = stepOk ? VK_IMAGE_LAYOUT_GENERAL : VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+
+                d->resetFences(d->device, 1, &fOut);
+                d->resetCommandBuffer(cmdOut, 0);
+                d->beginCommandBuffer(cmdOut, &bi);
                 if (sw->sgsrReady) {
                     VkDescriptorSet srcDs = stepOk ? sw->sgsrDsOut : sw->sgsrDsIn[cur.cSlot];
                     recordSgsrToSwap(d, sw, cmdOut, srcImg, srcOldL, srcDs,
@@ -1104,9 +1284,7 @@ static void vkSwapWorkerLoop(VkSwapState* sw) {
                                   VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
                                   0, VK_ACCESS_TRANSFER_WRITE_BIT,
                                   VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT);
-
                     recordTransfer(d, sw, cmdOut, srcImg, sw->images[cur.synthIdx]);
-
                     recordBarrier(d, cmdOut, sw->images[cur.synthIdx],
                                   VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_PRESENT_SRC_KHR,
                                   VK_ACCESS_TRANSFER_WRITE_BIT, 0,
@@ -1117,186 +1295,122 @@ static void vkSwapWorkerLoop(VkSwapState* sw) {
                                   VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
                                   fDstQ, fSrcQ);
                 }
-            }
-            d->endCommandBuffer(cmdOut);
-            VkSubmitInfo subOut{VK_STRUCTURE_TYPE_SUBMIT_INFO};
-            subOut.waitSemaphoreCount = 1;
-            subOut.pWaitSemaphores = &sAcq;
-            subOut.pWaitDstStageMask = &acqStage;
-            subOut.commandBufferCount = 1;
-            subOut.pCommandBuffers = &cmdOut;
-            subOut.signalSemaphoreCount = 1;
-            subOut.pSignalSemaphores = &sDone;
+                d->endCommandBuffer(cmdOut);
 
-            int64_t desiredSynthNs = 0;
-            int64_t synthIdealNs = 0;
-            if (useTiming && stepOk) {
-                int64_t tPres = monoNowNs();
-                int64_t stepNs = std::clamp<int64_t>(cur.halfDtNs, sw->refreshNs, 20'000'000LL);
-                int64_t marginNs = sw->refreshNs / 2LL;
+                VkPipelineStageFlags acqStage = VK_PIPELINE_STAGE_TRANSFER_BIT;
+                VkSubmitInfo subOut{VK_STRUCTURE_TYPE_SUBMIT_INFO};
+                subOut.waitSemaphoreCount = 1u;
+                subOut.pWaitSemaphores = &sAcq;
+                subOut.pWaitDstStageMask = &acqStage;
+                subOut.commandBufferCount = 1u;
+                subOut.pCommandBuffers = &cmdOut;
+                subOut.signalSemaphoreCount = 1u;
+                subOut.pSignalSemaphores = &sDone;
 
-                synthIdealNs = (sw->paceAnchorNs > 0) ? (sw->paceAnchorNs + stepNs) : tPres;
-                if (synthIdealNs < tPres || synthIdealNs > tPres + stepNs * 2LL) {
-                    synthIdealNs = tPres;
-                } else if (synthIdealNs > tPres + sw->refreshNs) {
-                    synthIdealNs = tPres + sw->refreshNs;
-                }
-
-                desiredSynthNs = (synthIdealNs - marginNs > tPres) ? (synthIdealNs - marginNs) : 0;
-            }
-
-            VkResult subRes = VK_ERROR_DEVICE_LOST;
-            VkResult spRes = VK_ERROR_DEVICE_LOST;
-            {
-                std::lock_guard<std::mutex> qlk(*cur.queueMtx);
-                subRes = d->queueSubmit(cur.queue, 1, &subOut, fOut);
-                if (subRes == VK_SUCCESS) {
-                    {
-                        std::lock_guard<std::mutex> flk(sw->slotFenceMtx[cur.cSlot]);
-                        sw->fenceOutSubmitted[cur.cSlot] = true;
-                    }
-                    sw->lastOutSlot = static_cast<int>(cur.cSlot);
-                    VkPresentTimeGOOGLE synthPt{sw->nextPresentId++, static_cast<uint64_t>(desiredSynthNs)};
-                    VkPresentTimesInfoGOOGLE synthPti{
-                        VK_STRUCTURE_TYPE_PRESENT_TIMES_INFO_GOOGLE, nullptr, 1, &synthPt
-                    };
-                    VkPresentInfoKHR synthPi{VK_STRUCTURE_TYPE_PRESENT_INFO_KHR};
-                    if (useTiming && desiredSynthNs > 0) synthPi.pNext = &synthPti;
-                    synthPi.waitSemaphoreCount = 1;
-                    synthPi.pWaitSemaphores = &sDone;
-                    synthPi.swapchainCount = 1;
-                    synthPi.pSwapchains = &sw->handle;
-                    synthPi.pImageIndices = &cur.synthIdx;
-                    spRes = cur.realPresent(cur.queue, &synthPi);
-                }
-            }
-
-            if (stepOk && (spRes == VK_SUCCESS || spRes == VK_SUBOPTIMAL_KHR)) {
-                didSynth = true;
-                if (useTiming) {
-                    int64_t tReady = monoNowNs();
+                int64_t desiredSynthNs = 0;
+                int64_t synthIdealNs = 0;
+                if (useTiming && stepOk) {
+                    int64_t tPres = monoNowNs();
                     int64_t stepNs = std::clamp<int64_t>(cur.halfDtNs, sw->refreshNs, 20'000'000LL);
                     int64_t marginNs = sw->refreshNs / 2LL;
-                    int64_t effectiveSynthNs = std::max(synthIdealNs, tReady);
-                    int64_t realIdealNs = effectiveSynthNs + stepNs;
-                    sw->paceAnchorNs = realIdealNs;
-                    desiredRealNs = (realIdealNs - marginNs > tReady) ? (realIdealNs - marginNs) : 0;
+                    synthIdealNs = (sw->paceAnchorNs > 0) ? (sw->paceAnchorNs + stepNs) : tPres;
+                    if (synthIdealNs < tPres || synthIdealNs > tPres + stepNs * 2LL) synthIdealNs = tPres;
+                    else if (synthIdealNs > tPres + sw->refreshNs) synthIdealNs = tPres + sw->refreshNs;
+                    desiredSynthNs = (synthIdealNs - marginNs > tPres) ? (synthIdealNs - marginNs) : 0;
                 }
-                if (sw->presentMode != VK_PRESENT_MODE_FIFO_KHR) {
-                    int64_t spent = nowNs() - tStepStart;
-                    if (cur.halfDtNs > spent + 500'000LL) {
-                        int64_t nap = std::min<int64_t>(cur.halfDtNs - spent, 8'000'000LL);
-                        std::this_thread::sleep_for(std::chrono::nanoseconds(nap));
+
+                VkResult subRes = VK_ERROR_DEVICE_LOST;
+                VkResult spRes = VK_ERROR_DEVICE_LOST;
+                {
+                    std::lock_guard<std::mutex> qlk(*cur.queueMtx);
+                    subRes = d->queueSubmit(cur.queue, 1, &subOut, fOut);
+                    if (subRes == VK_SUCCESS) {
+                        {
+                            std::lock_guard<std::mutex> flk(sw->slotFenceMtx[cur.cSlot]);
+                            sw->fenceOutSubmitted[cur.cSlot] = true;
+                        }
+                        sw->lastOutSlot = static_cast<int>(cur.cSlot);
+                        VkPresentTimeGOOGLE synthPt{sw->nextPresentId++, static_cast<uint64_t>(desiredSynthNs)};
+                        VkPresentTimesInfoGOOGLE synthPti{VK_STRUCTURE_TYPE_PRESENT_TIMES_INFO_GOOGLE, nullptr, 1, &synthPt};
+                        VkPresentInfoKHR synthPi{VK_STRUCTURE_TYPE_PRESENT_INFO_KHR};
+                        if (useTiming && desiredSynthNs > 0) synthPi.pNext = &synthPti;
+                        synthPi.waitSemaphoreCount = 1u;
+                        synthPi.pWaitSemaphores = &sDone;
+                        synthPi.swapchainCount = 1u;
+                        synthPi.pSwapchains = &sw->handle;
+                        synthPi.pImageIndices = &cur.synthIdx;
+                        spRes = cur.realPresent(cur.queue, &synthPi);
                     }
                 }
-            } else if (stepOk) {
-                why = "pres_fail";
+                if (stepOk && (spRes == VK_SUCCESS || spRes == VK_SUBOPTIMAL_KHR)) {
+                    didSynth = true;
+                    if (useTiming) {
+                        int64_t tReady = monoNowNs();
+                        int64_t stepNs = std::clamp<int64_t>(cur.halfDtNs, sw->refreshNs, 20'000'000LL);
+                        int64_t marginNs = sw->refreshNs / 2LL;
+                        int64_t realIdealNs = std::max(synthIdealNs, tReady) + stepNs;
+                        sw->paceAnchorNs = realIdealNs;
+                        desiredRealNs = (realIdealNs - marginNs > tReady) ? (realIdealNs - marginNs) : 0;
+                    }
+                    if (sw->presentMode != VK_PRESENT_MODE_FIFO_KHR) {
+                        int64_t spent = nowNs() - tStepStart;
+                        if (cur.halfDtNs > spent + 500'000LL) {
+                            int64_t nap = std::min<int64_t>(cur.halfDtNs - spent, 8'000'000LL);
+                            std::this_thread::sleep_for(std::chrono::nanoseconds(nap));
+                        }
+                    }
+                } else if (stepOk) {
+                    why = "pres_fail";
+                }
             }
-        }
 
-        // Present real frame N strictly after Synth(N-0.5), paced via VK_GOOGLE_display_timing
-        if (!didSynth) sw->paceAnchorNs = 0;
-        bool realHasWait = false;
-        if (sw->directNpuReady && (g_cfg.upscale == "sgsr1" || g_cfg.splitWipe) && cur.realIdx < sw->swapFbs.size()) {
-            if (sw->fenceRealSubmitted[cur.cSlot]) {
-                d->waitForFences(d->device, 1, &sw->fenceReal[cur.cSlot], VK_TRUE, 50'000'000ULL);
-                sw->fenceRealSubmitted[cur.cSlot] = false;
-            }
-            VkCommandBuffer cmdReal = sw->cmdRealOut[cur.cSlot];
-            VkFence fReal = sw->fenceReal[cur.cSlot];
-            VkSemaphore sRealDone = sw->semRealDone[cur.cSlot];
-            d->resetFences(d->device, 1, &fReal);
-            d->resetCommandBuffer(cmdReal, 0);
-            d->beginCommandBuffer(cmdReal, &bi);
-
-            VkRenderPassBeginInfo rpbi{VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO};
-            rpbi.renderPass = sw->directRp;
-            rpbi.framebuffer = sw->swapFbs[cur.realIdx];
-            rpbi.renderArea = {{0, 0}, sw->extent};
-            d->cmdBeginRenderPass(cmdReal, &rpbi, VK_SUBPASS_CONTENTS_INLINE);
-
-            VkViewport vp{0.0f, 0.0f, static_cast<float>(sw->extent.width), static_cast<float>(sw->extent.height), 0.0f, 1.0f};
-            VkRect2D sc{{0, 0}, sw->extent};
-            d->cmdSetViewport(cmdReal, 0, 1, &vp);
-            d->cmdSetScissor(cmdReal, 0, 1, &sc);
-
-            uint32_t rFlags = FG_FLAG_PASSTHROUGH_T1 | ((g_cfg.upscale == "sgsr1") ? (1u << 3u) : 0u);
-            if (g_cfg.splitWipe) rFlags |= FG_FLAG_SPLIT_WIPE;
-            if (sw->directOutSrgb) rFlags |= FG_FLAG_OUT_SRGB;
-            VkWarpPC rpc{sw->inExtent.width, sw->inExtent.height, sw->extent.width, sw->extent.height,
-                         sw->npuFlowW, sw->npuFlowH, g_cfg.sharpness, rFlags};
-            d->cmdBindPipeline(cmdReal, VK_PIPELINE_BIND_POINT_GRAPHICS, sw->wpPipe);
-            d->cmdBindDescriptorSets(cmdReal, VK_PIPELINE_BIND_POINT_GRAPHICS, sw->wpPl, 0, 1, &sw->wpSet[cur.cSlot], 0, nullptr);
-            d->cmdPushConstants(cmdReal, sw->wpPl, VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof(rpc), &rpc);
-            d->cmdDraw(cmdReal, 3, 1, 0, 0);
-            d->cmdEndRenderPass(cmdReal);
-            d->endCommandBuffer(cmdReal);
-
-            VkSubmitInfo subReal{VK_STRUCTURE_TYPE_SUBMIT_INFO};
-            subReal.commandBufferCount = 1;
-            subReal.pCommandBuffers = &cmdReal;
-            subReal.signalSemaphoreCount = 1;
-            subReal.pSignalSemaphores = &sRealDone;
-            {
+            if (!didSynth) sw->paceAnchorNs = 0;
+            bool realHasWait = false;
+            if (sw->sgsrReady) {
+                waitOutFence(cur.cSlot);
+                if (sw->fenceRealSubmitted[cur.cSlot]) {
+                    d->waitForFences(d->device, 1, &sw->fenceReal[cur.cSlot], VK_TRUE, 50'000'000ULL);
+                    sw->fenceRealSubmitted[cur.cSlot] = false;
+                }
+                VkCommandBuffer cmdReal = sw->cmdRealOut[cur.cSlot];
+                VkFence fReal = sw->fenceReal[cur.cSlot];
+                VkSemaphore sRealDone = sw->semRealDone[cur.cSlot];
+                uint32_t fSrcQ = d->hasForeignQueue ? VK_QUEUE_FAMILY_FOREIGN_EXT : VK_QUEUE_FAMILY_IGNORED;
+                uint32_t fDstQ = d->hasForeignQueue ? cur.qFam : VK_QUEUE_FAMILY_IGNORED;
+                d->resetFences(d->device, 1, &fReal);
+                d->resetCommandBuffer(cmdReal, 0);
+                d->beginCommandBuffer(cmdReal, &bi);
+                recordSgsrToSwap(d, sw, cmdReal, sw->inImg[cur.cSlot].image, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+                                 sw->sgsrDsIn[cur.cSlot], sw->images[cur.realIdx], VK_IMAGE_LAYOUT_PRESENT_SRC_KHR, fSrcQ, fDstQ);
+                d->endCommandBuffer(cmdReal);
+                VkSubmitInfo subReal{VK_STRUCTURE_TYPE_SUBMIT_INFO};
+                subReal.commandBufferCount = 1u;
+                subReal.pCommandBuffers = &cmdReal;
+                subReal.signalSemaphoreCount = 1u;
+                subReal.pSignalSemaphores = &sRealDone;
                 std::lock_guard<std::mutex> qlk(*cur.queueMtx);
                 if (d->queueSubmit(cur.queue, 1, &subReal, fReal) == VK_SUCCESS) {
                     sw->fenceRealSubmitted[cur.cSlot] = true;
                     realHasWait = true;
                 }
             }
-        } else if (sw->sgsrReady) {
-            waitOutFence(cur.cSlot);
-            if (sw->fenceRealSubmitted[cur.cSlot]) {
-                d->waitForFences(d->device, 1, &sw->fenceReal[cur.cSlot], VK_TRUE, 50'000'000ULL);
-                sw->fenceRealSubmitted[cur.cSlot] = false;
+            VkPresentTimeGOOGLE realPt{sw->nextPresentId++, static_cast<uint64_t>(desiredRealNs)};
+            VkPresentTimesInfoGOOGLE realPti{VK_STRUCTURE_TYPE_PRESENT_TIMES_INFO_GOOGLE, nullptr, 1, &realPt};
+            VkPresentInfoKHR realPi{VK_STRUCTURE_TYPE_PRESENT_INFO_KHR};
+            if (useTiming && didSynth && desiredRealNs > 0) realPi.pNext = &realPti;
+            if (realHasWait) {
+                realPi.waitSemaphoreCount = 1u;
+                realPi.pWaitSemaphores = &sw->semRealDone[cur.cSlot];
             }
-            VkCommandBuffer cmdReal = sw->cmdRealOut[cur.cSlot];
-            VkFence fReal = sw->fenceReal[cur.cSlot];
-            VkSemaphore sRealDone = sw->semRealDone[cur.cSlot];
-            uint32_t fSrcQ = d->hasForeignQueue ? VK_QUEUE_FAMILY_FOREIGN_EXT : VK_QUEUE_FAMILY_IGNORED;
-            uint32_t fDstQ = d->hasForeignQueue ? cur.qFam : VK_QUEUE_FAMILY_IGNORED;
-
-            d->resetFences(d->device, 1, &fReal);
-            d->resetCommandBuffer(cmdReal, 0);
-            d->beginCommandBuffer(cmdReal, &bi);
-            recordSgsrToSwap(d, sw, cmdReal,
-                             sw->inImg[cur.cSlot].image, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
-                             sw->sgsrDsIn[cur.cSlot],
-                             sw->images[cur.realIdx], VK_IMAGE_LAYOUT_PRESENT_SRC_KHR, fSrcQ, fDstQ);
-            d->endCommandBuffer(cmdReal);
-
-            VkSubmitInfo subReal{VK_STRUCTURE_TYPE_SUBMIT_INFO};
-            subReal.commandBufferCount = 1;
-            subReal.pCommandBuffers = &cmdReal;
-            subReal.signalSemaphoreCount = 1;
-            subReal.pSignalSemaphores = &sRealDone;
+            realPi.swapchainCount = 1u;
+            realPi.pSwapchains = &sw->handle;
+            realPi.pImageIndices = &cur.realIdx;
             {
                 std::lock_guard<std::mutex> qlk(*cur.queueMtx);
-                if (d->queueSubmit(cur.queue, 1, &subReal, fReal) == VK_SUCCESS) {
-                    sw->fenceRealSubmitted[cur.cSlot] = true;
-                    realHasWait = true;
-                }
+                cur.realPresent(cur.queue, &realPi);
             }
+            recordTelemetry("Vulkan", didSynth, stepMs, sw->extent.width, sw->extent.height, didSynth ? "ok" : why, sw->inExtent.width, sw->inExtent.height, sw->sgsrReady ? "SGSR1" : "off");
         }
-        VkPresentTimeGOOGLE realPt{sw->nextPresentId++, static_cast<uint64_t>(desiredRealNs)};
-        VkPresentTimesInfoGOOGLE realPti{
-            VK_STRUCTURE_TYPE_PRESENT_TIMES_INFO_GOOGLE, nullptr, 1, &realPt
-        };
-        VkPresentInfoKHR realPi{VK_STRUCTURE_TYPE_PRESENT_INFO_KHR};
-        if (useTiming && didSynth && desiredRealNs > 0) realPi.pNext = &realPti;
-        if (realHasWait) {
-            realPi.waitSemaphoreCount = 1;
-            realPi.pWaitSemaphores = &sw->semRealDone[cur.cSlot];
-        }
-        realPi.swapchainCount = 1;
-        realPi.pSwapchains = &sw->handle;
-        realPi.pImageIndices = &cur.realIdx;
-        {
-            std::lock_guard<std::mutex> qlk(*cur.queueMtx);
-            cur.realPresent(cur.queue, &realPi);
-        }
-
-        recordTelemetry("Vulkan", didSynth, stepMs, sw->extent.width, sw->extent.height, didSynth ? "ok" : why, sw->inExtent.width, sw->inExtent.height, ((sw->sgsrReady || (sw->directNpuReady && g_cfg.upscale == "sgsr1")) ? "SGSR1" : "off"));
 
         {
             std::lock_guard<std::mutex> lk(sw->workerMtx);
@@ -1415,7 +1529,9 @@ static void destroySwapPipe(VkSwapState* sw) {
     for (uint32_t i = 0; i < VkSwapState::kSlots; ++i) {
         if (sw->fenceIn[i] && d->destroyFence) d->destroyFence(d->device, sw->fenceIn[i], nullptr);
         if (sw->semSynthAcq[i] && d->destroySemaphore) d->destroySemaphore(d->device, sw->semSynthAcq[i], nullptr);
+        if (sw->semSynthAcq2[i] && d->destroySemaphore) d->destroySemaphore(d->device, sw->semSynthAcq2[i], nullptr);
         if (sw->semSynthDone[i] && d->destroySemaphore) d->destroySemaphore(d->device, sw->semSynthDone[i], nullptr);
+        if (sw->semSynthDone2[i] && d->destroySemaphore) d->destroySemaphore(d->device, sw->semSynthDone2[i], nullptr);
         if (sw->fenceOut[i] && d->destroyFence) d->destroyFence(d->device, sw->fenceOut[i], nullptr);
         if (sw->semRealDone[i] && d->destroySemaphore) d->destroySemaphore(d->device, sw->semRealDone[i], nullptr);
         if (sw->fenceReal[i] && d->destroyFence) d->destroyFence(d->device, sw->fenceReal[i], nullptr);
@@ -1423,7 +1539,9 @@ static void destroySwapPipe(VkSwapState* sw) {
         sw->fenceIn[i] = VK_NULL_HANDLE;
         sw->fenceInSubmitted[i].store(false, std::memory_order_relaxed);
         sw->semSynthAcq[i] = VK_NULL_HANDLE;
+        sw->semSynthAcq2[i] = VK_NULL_HANDLE;
         sw->semSynthDone[i] = VK_NULL_HANDLE;
+        sw->semSynthDone2[i] = VK_NULL_HANDLE;
         sw->fenceOut[i] = VK_NULL_HANDLE;
         sw->fenceOutSubmitted[i] = false;
         sw->semRealDone[i] = VK_NULL_HANDLE;
@@ -1648,7 +1766,9 @@ static bool initDirectNpuPipe(VkSwapState* sw, uint32_t qFamily) {
             d->createFence(d->device, &fci, nullptr, &sw->fenceOut[i]) != VK_SUCCESS ||
             d->createFence(d->device, &fci, nullptr, &sw->fenceReal[i]) != VK_SUCCESS ||
             d->createSemaphore(d->device, &sci, nullptr, &sw->semSynthAcq[i]) != VK_SUCCESS ||
+            d->createSemaphore(d->device, &sci, nullptr, &sw->semSynthAcq2[i]) != VK_SUCCESS ||
             d->createSemaphore(d->device, &sci, nullptr, &sw->semSynthDone[i]) != VK_SUCCESS ||
+            d->createSemaphore(d->device, &sci, nullptr, &sw->semSynthDone2[i]) != VK_SUCCESS ||
             d->createSemaphore(d->device, &sci, nullptr, &sw->semRealDone[i]) != VK_SUCCESS) {
             return false;
         }
@@ -1830,11 +1950,16 @@ static bool initDirectNpuPipe(VkSwapState* sw, uint32_t qFamily) {
     sw->currSlot = 0;
     sw->prevSlot = 0;
     sw->lastOutSlot = -1;
+    sw->amdPaceStop = false;
+    sw->amdPaceBusy = false;
+    sw->amdPaceQ.clear();
+    sw->amdPaceThread = std::thread(amdPaceLoop, sw);
+    sw->npuUse3x = (g_cfg.preset == "40to120");
     sw->workerThread = std::thread(vkSwapWorkerLoop, sw);
     sw->pipeReady = true;
-    LOGI("VK Pure-NPU Direct-to-Swapchain FP16 Warp READY (%ux%u -> %ux%u, fmt=%d srgb=%d, imgs=%zu, up=%s)",
+    LOGI("VK Pure-NPU Direct-to-Swapchain FP16 2x/3x READY (%ux%u -> %ux%u, fmt=%d srgb=%d, imgs=%zu, up=%s, preset=%s",
          sw->inExtent.width, sw->inExtent.height, sw->extent.width, sw->extent.height,
-         static_cast<int>(sw->format), sw->directOutSrgb ? 1 : 0, sw->images.size(), g_cfg.upscale.c_str());
+         static_cast<int>(sw->format), sw->directOutSrgb ? 1 : 0, sw->images.size(), g_cfg.upscale.c_str(), g_cfg.preset.c_str());
     return true;
 }
 
@@ -2004,7 +2129,11 @@ static bool initSwapPipe(VkSwapState* sw, uint32_t qFamily) {
         return false;
     }
 
-    // Use proven sync_fd fence-chained fgmtkd path (guarantees real MDLA 5.0 motion vectors + coherent cache)
+    // Prefer Pure-NPU + Direct-to-Swapchain FP16 2x/3x (0% GPU in fgmtkd, CacheFlushHint=1, non-blocking pacer)
+    if (initDirectNpuPipe(sw, qFamily)) {
+        return true;
+    }
+    destroySwapPipe(sw);
     for (uint32_t i = 0; i < VkSwapState::kSlots; ++i) {
         if (!createAhbVkImage(d, sw->inExtent.width, sw->inExtent.height,
                               VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_SAMPLED_BIT, sw->inImg[i])) {
@@ -2591,7 +2720,7 @@ static VKAPI_ATTR VkResult VKAPI_CALL hook_vkCreateSwapchainKHR(
         if (!haveCaps || (caps.supportedUsageFlags & VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT)) {
             modCi.imageUsage |= VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT;
         }
-        uint32_t wantCnt = std::max<uint32_t>(modCi.minImageCount, 8u);
+        uint32_t wantCnt = std::max<uint32_t>(modCi.minImageCount, 9u);
         if (haveCaps && caps.maxImageCount > 0) wantCnt = std::min(wantCnt, caps.maxImageCount);
         modCi.minImageCount = wantCnt;
         if (g_cfg.forcePresentMode) modCi.presentMode = g_cfg.forcedPresentMode;
@@ -2806,12 +2935,12 @@ static VKAPI_ATTR VkResult VKAPI_CALL hook_vkQueuePresentKHR(VkQueue queue, cons
         const char* why = !sw->amdPipe.hasHistory() ? "warmup" : (!withinThresh ? "thresh" : "ok");
 
         if (wantSynth >= 1u) {
-            VkResult a0 = d->acquireNextImage(d->device, sw->handle, 2'500'000ULL, slot.semSynthAcq, VK_NULL_HANDLE, &synthIdx[0]);
+            VkResult a0 = d->acquireNextImage(d->device, sw->handle, 4'500'000ULL, slot.semSynthAcq, VK_NULL_HANDLE, &synthIdx[0]);
             if ((a0 == VK_SUCCESS || a0 == VK_SUBOPTIMAL_KHR) && synthIdx[0] < sw->images.size() && synthIdx[0] != realIdx) {
                 synthImgs[0] = sw->images[synthIdx[0]];
                 synthCnt = 1u;
                 if (wantSynth == 2u) {
-                    VkResult a1 = d->acquireNextImage(d->device, sw->handle, 2'000'000ULL, slot.semSynthAcq2, VK_NULL_HANDLE, &synthIdx[1]);
+                    VkResult a1 = d->acquireNextImage(d->device, sw->handle, 4'000'000ULL, slot.semSynthAcq2, VK_NULL_HANDLE, &synthIdx[1]);
                     if ((a1 == VK_SUCCESS || a1 == VK_SUBOPTIMAL_KHR) && synthIdx[1] < sw->images.size() &&
                         synthIdx[1] != realIdx && synthIdx[1] != synthIdx[0]) {
                         synthImgs[1] = sw->images[synthIdx[1]];
@@ -2939,8 +3068,8 @@ static VKAPI_ATTR VkResult VKAPI_CALL hook_vkQueuePresentKHR(VkQueue queue, cons
         return presRes;
     }
 
-    // Allow 2 frames in flight when swapchain has >= 7 images so game render thread never stalls in lockstep
-    const size_t maxInFlight = (sw->images.size() >= 7u) ? 2u : 1u;
+    // Tight in-flight depth (1 for Pure-NPU 2x/3x -> low touch latency + zero 3x swapchain starvation)
+    const size_t maxInFlight = (!sw->directNpuReady && sw->images.size() >= 7u) ? 2u : 1u;
     {
         std::unique_lock<std::mutex> wlk(sw->workerMtx);
         sw->workerCv.wait(wlk, [&]() {
@@ -2949,15 +3078,16 @@ static VKAPI_ATTR VkResult VKAPI_CALL hook_vkQueuePresentKHR(VkQueue queue, cons
         });
     }
 
-    // Software input cadence cap: skip on 1:1 60->120 FIFO (display VSync already paces 2x with zero timer-slack overshoot)
+    // Drift-free input cadence cap (skip on auto and on native 1:1 60->120 FIFO)
     int64_t tNow = nowNs();
     bool fifoNativeHalf = (sw->presentMode == VK_PRESENT_MODE_FIFO_KHR) &&
                           (g_cfg.targetInputNs > 0) &&
+                          (g_cfg.preset != "40to120") &&
                           (g_cfg.targetInputNs <= (sw->refreshNs * 215LL) / 100LL);
     if (g_cfg.targetInputNs > 0 && !fifoNativeHalf && sw->lastCapNs > 0) {
         int64_t targetNs = sw->lastCapNs + g_cfg.targetInputNs;
         int64_t rem = targetNs - tNow;
-        if (rem > 1'000'000LL && rem < 25'000'000LL) {
+        if (rem > 1'000'000LL && rem < 28'000'000LL) {
             std::this_thread::sleep_for(std::chrono::nanoseconds(rem));
             tNow = nowNs();
             sw->lastCapNs = targetNs;
@@ -2969,7 +3099,7 @@ static VKAPI_ATTR VkResult VKAPI_CALL hook_vkQueuePresentKHR(VkQueue queue, cons
     }
 
     if (sw->lastFrameNs > 0) {
-        int64_t dt = std::clamp<int64_t>(tNow - sw->lastFrameNs, 6'000'000LL, 33'333'333LL);
+        int64_t dt = std::clamp<int64_t>(tNow - sw->lastFrameNs, 6'000'000LL, 45'000'000LL);
         sw->smoothedDtNs = (sw->smoothedDtNs * 4LL + dt) / 5LL;
     }
     sw->lastFrameNs = tNow;
@@ -2977,8 +3107,9 @@ static VKAPI_ATTR VkResult VKAPI_CALL hook_vkQueuePresentKHR(VkQueue queue, cons
     double estInFps = 1e9 / static_cast<double>(std::max<int64_t>(sw->smoothedDtNs, 1'000'000LL));
     bool withinThresh = (g_cfg.targetInputNs > 0) || (estInFps >= g_cfg.minFps && estInFps <= g_cfg.maxFps);
     int64_t halfDtNs = std::clamp<int64_t>(sw->smoothedDtNs / 2LL, 4'000'000LL, 20'000'000LL);
+    int64_t effDtNs = (g_cfg.targetInputNs > 0) ? std::max(sw->smoothedDtNs, g_cfg.targetInputNs) : sw->smoothedDtNs;
 
-    // Submit async GPU copy of Real(N) -> inImg[cSlot] (+ inline 480x270 downscale in Pure-NPU mode) and return immediately!
+    // Submit async GPU copy of Real(N) -> inImg[cSlot] (+ inline downscale in Pure-NPU mode) and return immediately!
     uint32_t cSlot = sw->currSlot;
     uint32_t pSlot = sw->prevSlot;
     VkAhbImage& dstIn = sw->inImg[cSlot];
@@ -2989,6 +3120,19 @@ static VKAPI_ATTR VkResult VKAPI_CALL hook_vkQueuePresentKHR(VkQueue queue, cons
     bool canSynth = sw->hasPrev && withinThresh && npuActive && d->acquireNextImage;
     const char* bypassWhy = !sw->hasPrev ? "warmup" : (!withinThresh ? "thresh" : (!npuActive ? g_lastFailReason : "ok"));
     bool didDownscale = false;
+
+    uint32_t wantSynth = 0u;
+    if (canSynth) {
+        if (sw->directNpuReady && g_cfg.preset == "40to120" && sw->images.size() >= 6u) {
+            wantSynth = 2u;
+        } else if (sw->directNpuReady && g_cfg.preset == "auto" && sw->refreshNs <= 10'500'000LL && sw->images.size() >= 6u) {
+            if (!sw->npuUse3x && sw->smoothedDtNs >= 21'500'000LL) sw->npuUse3x = true;       // <= 46.5 FPS -> 3x
+            else if (sw->npuUse3x && sw->smoothedDtNs <= 19'500'000LL) sw->npuUse3x = false;  // >= 51.3 FPS -> 2x
+            wantSynth = sw->npuUse3x ? 2u : 1u;
+        } else {
+            wantSynth = 1u;
+        }
+    }
 
     if (sw->fenceInSubmitted[cSlot].load(std::memory_order_acquire)) {
         d->waitForFences(d->device, 1, &fIn, VK_TRUE, 50'000'000ULL);
@@ -3020,32 +3164,24 @@ static VKAPI_ATTR VkResult VKAPI_CALL hook_vkQueuePresentKHR(VkQueue queue, cons
                   VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT);
 
     if (sw->directNpuReady) {
-        // Pure DEVICE_LOCAL AFBC texture — zero FOREIGN_EXT flush on full-res frames!
         recordBarrier(d, cmdIn, dstIn.image,
                       VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
                       VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT,
                       VK_PIPELINE_STAGE_TRANSFER_BIT,
                       VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT);
-        if (canSynth) {
-            uint32_t fSrcQ = d->hasForeignQueue ? VK_QUEUE_FAMILY_FOREIGN_EXT : VK_QUEUE_FAMILY_IGNORED;
-            uint32_t fDstQ = d->hasForeignQueue ? qFam : VK_QUEUE_FAMILY_IGNORED;
-            if (d->hasForeignQueue) {
-                recordBufBarrier(d, cmdIn, sw->npuLow[cSlot].buf,
-                                 0, VK_ACCESS_SHADER_WRITE_BIT,
-                                 VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
-                                 fSrcQ, fDstQ);
-            }
+        if (wantSynth > 0u) {
             VkDownscalePC dpc{sw->inExtent.width, sw->inExtent.height, sw->npuLowW, sw->npuLowH};
             d->cmdBindPipeline(cmdIn, VK_PIPELINE_BIND_POINT_COMPUTE, sw->dsPipe);
             d->cmdBindDescriptorSets(cmdIn, VK_PIPELINE_BIND_POINT_COMPUTE, sw->dsPl, 0, 1, &sw->dsSet[cSlot], 0, nullptr);
             d->cmdPushConstants(cmdIn, sw->dsPl, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(dpc), &dpc);
             d->cmdDispatch(cmdIn, (sw->npuLowW + 15u) / 16u, (sw->npuLowH + 15u) / 16u, 1u);
 
+            // Explicit Mali L2 flush to DRAM before MDLA 5.0 reads npuLow[cSlot]
             recordBufBarrier(d, cmdIn, sw->npuLow[cSlot].buf,
-                             VK_ACCESS_SHADER_WRITE_BIT, d->hasForeignQueue ? 0 : VK_ACCESS_MEMORY_READ_BIT,
+                             VK_ACCESS_SHADER_WRITE_BIT,
+                             VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_HOST_READ_BIT,
                              VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
-                             d->hasForeignQueue ? VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT : VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
-                             fDstQ, fSrcQ);
+                             VK_PIPELINE_STAGE_HOST_BIT | VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT);
             didDownscale = true;
         }
     } else {
@@ -3081,9 +3217,11 @@ static VKAPI_ATTR VkResult VKAPI_CALL hook_vkQueuePresentKHR(VkQueue queue, cons
 
     bool hasSynthSlot = false;
     uint32_t synthIdx = UINT32_MAX;
+    uint32_t synthIdx2 = UINT32_MAX;
+    uint32_t synthCnt = 0u;
 
-    // Pre-acquire synth swapchain slot on game render thread (zero WSI thread race)
-    if (canSynth) {
+    // Pre-acquire 1 (2x) or 2 (3x) synth swapchain slots on game render thread
+    if (wantSynth >= 1u) {
         {
             std::lock_guard<std::mutex> flk(sw->slotFenceMtx[cSlot]);
             if (sw->fenceOutSubmitted[cSlot]) {
@@ -3092,10 +3230,19 @@ static VKAPI_ATTR VkResult VKAPI_CALL hook_vkQueuePresentKHR(VkQueue queue, cons
             }
         }
         VkResult acq = d->acquireNextImage(
-            d->device, sw->handle, 4'000'000ULL, sw->semSynthAcq[cSlot], VK_NULL_HANDLE, &synthIdx);
+            d->device, sw->handle, 4'500'000ULL, sw->semSynthAcq[cSlot], VK_NULL_HANDLE, &synthIdx);
         if ((acq == VK_SUCCESS || acq == VK_SUBOPTIMAL_KHR) &&
             synthIdx < sw->images.size() && synthIdx != realIdx) {
             hasSynthSlot = true;
+            synthCnt = 1u;
+            if (wantSynth == 2u) {
+                VkResult acq2 = d->acquireNextImage(
+                    d->device, sw->handle, 4'000'000ULL, sw->semSynthAcq2[cSlot], VK_NULL_HANDLE, &synthIdx2);
+                if ((acq2 == VK_SUCCESS || acq2 == VK_SUBOPTIMAL_KHR) &&
+                    synthIdx2 < sw->images.size() && synthIdx2 != realIdx && synthIdx2 != synthIdx) {
+                    synthCnt = 2u;
+                }
+            }
         } else {
             bypassWhy = "acq_fail";
             if (tNow - sw->lastAcqWarnNs > 2'000'000'000LL) {
@@ -3112,7 +3259,7 @@ static VKAPI_ATTR VkResult VKAPI_CALL hook_vkQueuePresentKHR(VkQueue queue, cons
 
     {
         std::lock_guard<std::mutex> wlk(sw->workerMtx);
-        sw->jobQueue.push_back(VkSwapJob{queue, qMtx, realFn, qFam, realIdx, cSlot, pSlot, hasSynthSlot, synthIdx, halfDtNs, bypassWhy, didDownscale});
+        sw->jobQueue.push_back(VkSwapJob{queue, qMtx, realFn, qFam, realIdx, cSlot, pSlot, hasSynthSlot, synthIdx, halfDtNs, bypassWhy, didDownscale, synthCnt, synthIdx2, effDtNs});
     }
     sw->workerCv.notify_one();
 

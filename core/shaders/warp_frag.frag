@@ -13,6 +13,7 @@ layout(push_constant) uniform Params {
     uint flowH;
     highp float sharpness; // 0.0..1.0
     uint flags;            // bit 0: T1 passthrough, bit 1: split wipe, bit 2: NPU RIFE, bits 3..4: upscaler (0=Off, 1=SGSR1, 2=FSR1), bit 6: out sRGB
+    highp float interpT;   // 0.5 for 2x; 0.3333 & 0.6667 for 3x
 } pc;
 
 layout(binding = 0) uniform mediump sampler2D tex0;
@@ -30,49 +31,70 @@ vec3 srgbToLinear(vec3 c) {
     return mix(lo, hi, step(vec3(0.04045), c));
 }
 
-vec3 sampleSrc(highp vec2 uv, vec2 off0, vec2 off1, float mask, bool passthrough) {
+vec3 sampleSrc(highp vec2 uv, vec2 off0, vec2 off1, float mask, float t, bool passthrough) {
     if (passthrough) {
         return texture(tex1, clamp(uv, vec2(0.0), vec2(1.0))).rgb;
     }
-    highp vec2 o0 = off0;
-    highp vec2 o1 = off1;
-    highp vec2 u0 = clamp(uv + o0, vec2(0.0), vec2(1.0));
-    highp vec2 u1 = clamp(uv - o1, vec2(0.0), vec2(1.0));
+
+    // Scale RIFE half-step offsets (off0: 0.5->0, -off1: 0.5->1) cleanly to arbitrary t in (0, 1)
+    highp float s0 = 2.0 * t;
+    highp float s1 = 2.0 * (1.0 - t);
+    highp vec2 u0 = clamp(uv + highp vec2(off0) * s0, vec2(0.0), vec2(1.0));
+    highp vec2 u1 = clamp(uv - highp vec2(off1) * s1, vec2(0.0), vec2(1.0));
     vec3 c0 = texture(tex0, u0).rgb;
     vec3 c1 = texture(tex1, u1).rgb;
-    vec3 warped = mix(c0, c1, mask);
+
+    // Logit-shifted occlusion blend (exact identity at t=0.5, preserves disocclusion mask at t=1/3, 2/3)
+    float w0 = (1.0 - t) * (1.0 - mask);
+    float w1 = t * mask;
+    float blendT = w1 / max(w0 + w1, 1e-3);
+    vec3 warped = mix(c0, c1, blendT);
 
     bool isNpuRife = (pc.flags & 4u) != 0u;
     float warpDiff = dot(abs(c0 - c1), vec3(0.3333));
+
     if (isNpuRife) {
-        if (warpDiff > 0.26) {
-            float t = smoothstep(0.26, 0.48, warpDiff);
-            warped = mix(warped, c1, t * 0.65);
+        if (warpDiff > 0.075) {
+            highp vec2 uClamp = clamp(uv, vec2(0.0), vec2(1.0));
+            vec3 r0 = texture(tex0, uClamp).rgb;
+            vec3 r1 = texture(tex1, uClamp).rgb;
+            float staticDiff = dot(abs(r0 - r1), vec3(0.3333));
+            vec3 closerRaw = (t < 0.5) ? r0 : r1;
+            if (staticDiff < warpDiff * 0.65 && staticDiff < 0.06) {
+                // Static HUD / UI or foreground locked over moving background (zero 60fps smooth-surface break)
+                float w = smoothstep(0.075, 0.18, warpDiff);
+                warped = mix(warped, closerRaw, w);
+            } else if (warpDiff > 0.14) {
+                // Revealed disocclusion: prefer temporally closer warped sample to kill silhouette halos
+                vec3 closerWarp = (t < 0.5) ? c0 : c1;
+                float w = smoothstep(0.14, 0.30, warpDiff) * 0.80;
+                warped = mix(warped, closerWarp, w);
+            }
         }
     } else if (warpDiff > 0.065) {
         highp vec2 uClamp = clamp(uv, vec2(0.0), vec2(1.0));
         vec3 r0 = texture(tex0, uClamp).rgb;
         vec3 r1 = texture(tex1, uClamp).rgb;
         float staticDiff = dot(abs(r0 - r1), vec3(0.3333));
-        if (staticDiff < warpDiff * 0.92) {
-            float t = smoothstep(0.065, 0.16, warpDiff);
-            warped = mix(warped, mix(r0, r1, 0.5), t);
+        if (staticDiff < warpDiff * 0.90) {
+            float w = smoothstep(0.065, 0.16, warpDiff);
+            warped = mix(warped, (t < 0.5) ? r0 : r1, w);
         } else {
-            float t = smoothstep(0.08, 0.24, warpDiff);
-            warped = mix(warped, c1, t * 0.78);
+            float w = smoothstep(0.08, 0.24, warpDiff);
+            warped = mix(warped, (t < 0.5) ? c0 : c1, w * 0.78);
         }
     }
     return warped;
 }
 
 // Fast mobile 5-tap SGSR v1 edge-directed reconstruction + fused RCAS (FP16)
-vec3 sgsr1Fast(highp vec2 uv, vec2 off0, vec2 off1, float mask, bool passthrough) {
+vec3 sgsr1Fast(highp vec2 uv, vec2 off0, vec2 off1, float mask, float t, bool passthrough) {
     highp vec2 stepUv = vec2(1.0) / vec2(float(max(pc.inW, 1u)), float(max(pc.inH, 1u)));
-    vec3 c = sampleSrc(uv, off0, off1, mask, passthrough);
-    vec3 n = sampleSrc(uv + vec2(0.0, -stepUv.y), off0, off1, mask, passthrough);
-    vec3 s = sampleSrc(uv + vec2(0.0,  stepUv.y), off0, off1, mask, passthrough);
-    vec3 e = sampleSrc(uv + vec2( stepUv.x, 0.0), off0, off1, mask, passthrough);
-    vec3 w = sampleSrc(uv + vec2(-stepUv.x, 0.0), off0, off1, mask, passthrough);
+    vec3 c = sampleSrc(uv, off0, off1, mask, t, passthrough);
+    vec3 n = sampleSrc(uv + vec2(0.0, -stepUv.y), off0, off1, mask, t, passthrough);
+    vec3 s = sampleSrc(uv + vec2(0.0,  stepUv.y), off0, off1, mask, t, passthrough);
+    vec3 e = sampleSrc(uv + vec2( stepUv.x, 0.0), off0, off1, mask, t, passthrough);
+    vec3 w = sampleSrc(uv + vec2(-stepUv.x, 0.0), off0, off1, mask, t, passthrough);
 
     float lC = luma(c), lN = luma(n), lS = luma(s), lE = luma(e), lW = luma(w);
     float gH = abs(lW - lE);
@@ -133,8 +155,7 @@ void easuTap(inout vec3 aC, inout float aW, vec2 off, vec2 dir, vec2 len2, float
     aW += w;
 }
 
-// 12-tap AMD FSR 1 EASU with zero-extra-tap fused RCAS sharpening (FP16)
-vec3 fsr1EasuFused(highp vec2 uv, vec2 off0, vec2 off1, float mask, bool passthrough) {
+vec3 fsr1EasuFused(highp vec2 uv, vec2 off0, vec2 off1, float mask, float t, bool passthrough) {
     highp vec2 inSize = vec2(float(max(pc.inW, 1u)), float(max(pc.inH, 1u)));
     highp vec2 invIn = vec2(1.0) / inSize;
     highp vec2 pp = uv * inSize - vec2(0.5);
@@ -142,18 +163,18 @@ vec3 fsr1EasuFused(highp vec2 uv, vec2 off0, vec2 off1, float mask, bool passthr
     vec2 f = vec2(pp - fp);
     highp vec2 p0 = (fp + vec2(0.5)) * invIn;
 
-    vec3 b  = sampleSrc(p0 + vec2( 0.0, -1.0) * invIn, off0, off1, mask, passthrough);
-    vec3 c  = sampleSrc(p0 + vec2( 1.0, -1.0) * invIn, off0, off1, mask, passthrough);
-    vec3 e  = sampleSrc(p0 + vec2(-1.0,  0.0) * invIn, off0, off1, mask, passthrough);
-    vec3 fC = sampleSrc(p0 + vec2( 0.0,  0.0) * invIn, off0, off1, mask, passthrough);
-    vec3 g  = sampleSrc(p0 + vec2( 1.0,  0.0) * invIn, off0, off1, mask, passthrough);
-    vec3 h  = sampleSrc(p0 + vec2( 2.0,  0.0) * invIn, off0, off1, mask, passthrough);
-    vec3 i  = sampleSrc(p0 + vec2(-1.0,  1.0) * invIn, off0, off1, mask, passthrough);
-    vec3 j  = sampleSrc(p0 + vec2( 0.0,  1.0) * invIn, off0, off1, mask, passthrough);
-    vec3 k  = sampleSrc(p0 + vec2( 1.0,  1.0) * invIn, off0, off1, mask, passthrough);
-    vec3 l  = sampleSrc(p0 + vec2( 2.0,  1.0) * invIn, off0, off1, mask, passthrough);
-    vec3 n  = sampleSrc(p0 + vec2( 0.0,  2.0) * invIn, off0, off1, mask, passthrough);
-    vec3 o  = sampleSrc(p0 + vec2( 1.0,  2.0) * invIn, off0, off1, mask, passthrough);
+    vec3 b  = sampleSrc(p0 + vec2( 0.0, -1.0) * invIn, off0, off1, mask, t, passthrough);
+    vec3 c  = sampleSrc(p0 + vec2( 1.0, -1.0) * invIn, off0, off1, mask, t, passthrough);
+    vec3 e  = sampleSrc(p0 + vec2(-1.0,  0.0) * invIn, off0, off1, mask, t, passthrough);
+    vec3 fC = sampleSrc(p0 + vec2( 0.0,  0.0) * invIn, off0, off1, mask, t, passthrough);
+    vec3 g  = sampleSrc(p0 + vec2( 1.0,  0.0) * invIn, off0, off1, mask, t, passthrough);
+    vec3 h  = sampleSrc(p0 + vec2( 2.0,  0.0) * invIn, off0, off1, mask, t, passthrough);
+    vec3 i  = sampleSrc(p0 + vec2(-1.0,  1.0) * invIn, off0, off1, mask, t, passthrough);
+    vec3 j  = sampleSrc(p0 + vec2( 0.0,  1.0) * invIn, off0, off1, mask, t, passthrough);
+    vec3 k  = sampleSrc(p0 + vec2( 1.0,  1.0) * invIn, off0, off1, mask, t, passthrough);
+    vec3 l  = sampleSrc(p0 + vec2( 2.0,  1.0) * invIn, off0, off1, mask, t, passthrough);
+    vec3 n  = sampleSrc(p0 + vec2( 0.0,  2.0) * invIn, off0, off1, mask, t, passthrough);
+    vec3 o  = sampleSrc(p0 + vec2( 1.0,  2.0) * invIn, off0, off1, mask, t, passthrough);
 
     float lb = luma(b), lc = luma(c), le = luma(e), lf = luma(fC);
     float lg = luma(g), lh = luma(h), li = luma(i), lj = luma(j);
@@ -209,10 +230,11 @@ void main() {
     bool passthrough = (pc.flags & 1u) != 0u;
     bool splitPreview = (pc.flags & 2u) != 0u;
     uint upscaleMode = (pc.flags >> 3u) & 3u;
+    float t = (pc.interpT > 0.02 && pc.interpT < 0.98) ? float(pc.interpT) : 0.5;
 
     vec2 off0 = vec2(0.0);
     vec2 off1 = vec2(0.0);
-    float mask = 1.0;
+    float mask = 0.5;
 
     if (!passthrough) {
         vec4 offs = texture(flowMvTex, vUv);
@@ -223,15 +245,14 @@ void main() {
 
     vec3 color;
     if (splitPreview && vUv.x < 0.5) {
-        // Left half = true FG OFF (repeat previous real frame T0 on synth frames, raw T1 on real frames)
         highp vec2 uvC = clamp(vUv, vec2(0.0), vec2(1.0));
         color = passthrough ? texture(tex1, uvC).rgb : texture(tex0, uvC).rgb;
     } else if (upscaleMode == 1u) {
-        color = sgsr1Fast(vUv, off0, off1, mask, passthrough);
+        color = sgsr1Fast(vUv, off0, off1, mask, t, passthrough);
     } else if (upscaleMode == 2u) {
-        color = fsr1EasuFused(vUv, off0, off1, mask, passthrough);
+        color = fsr1EasuFused(vUv, off0, off1, mask, t, passthrough);
     } else {
-        color = sampleSrc(vUv, off0, off1, mask, passthrough);
+        color = sampleSrc(vUv, off0, off1, mask, t, passthrough);
     }
 
     if (splitPreview && abs(float(vUv.x) - 0.5) < 0.0018) {

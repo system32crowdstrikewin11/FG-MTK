@@ -160,7 +160,8 @@ public:
             return false;
         }
         napi_.execSetBoostHint(s.exec, 100);
-        if (napi_.execSetCacheFlushHint) napi_.execSetCacheFlushHint(s.exec, 0);
+        // Enable DMA-BUF cache flush/invalidate for cross-process Pure-NPU AHB BLOBs
+        if (napi_.execSetCacheFlushHint) napi_.execSetCacheFlushHint(s.exec, 1);
         int rcIn = napi_.execSetInputFromMemory(s.exec, 0, nullptr, s.inMem, 0, lowAllocBytes());
         int rcOut = napi_.execSetOutputFromMemory(s.exec, 0, nullptr, s.outMem, 0, flowAllocBytes());
         if (rcIn != NEURON_NO_ERROR || rcOut != NEURON_NO_ERROR) {
@@ -168,6 +169,7 @@ public:
             destroyNpuSlot(slot);
             return false;
         }
+        s.flowAhwb = flowAhwb;
         s.ready = true;
         return true;
     }
@@ -178,6 +180,9 @@ public:
         int rc = napi_.execCompute(npuSlots_[slot].exec);
         auto t1 = std::chrono::steady_clock::now();
         if (outMs) *outMs = std::chrono::duration<double, std::milli>(t1 - t0).count();
+        if (rc == NEURON_NO_ERROR && ++npuRunCount_ == 60u && npuSlots_[slot].flowAhwb) {
+            logAbsFlowSanity(npuSlots_[slot].flowAhwb);
+        }
         return rc == NEURON_NO_ERROR;
     }
 
@@ -528,7 +533,7 @@ private:
     struct DownscalePC { uint32_t fullW, fullH, lowW, lowH; };
     struct FlowPC      { uint32_t coarseW, coarseH, flowW, flowH; };
     struct UnpackPC    { uint32_t flowW, flowH; };
-    struct WarpPC      { uint32_t inW, inH, outW, outH, flowW, flowH; float sharpness; uint32_t flags; };
+    struct WarpPC      { uint32_t inW, inH, outW, outH, flowW, flowH; float sharpness; uint32_t flags; float interpT; };
 
     uint32_t inW_ = 0, inH_ = 0, outW_ = 0, outH_ = 0;
     uint32_t lowW_ = 0, lowH_ = 0, flowW_ = 0, flowH_ = 0, coarseW_ = 0, coarseH_ = 0;
@@ -545,9 +550,41 @@ private:
         NeuronMemory* inMem = nullptr;
         NeuronMemory* outMem = nullptr;
         NeuronExecution* exec = nullptr;
+        const AHardwareBuffer* flowAhwb = nullptr;
         bool ready = false;
     };
     NpuSlot npuSlots_[16]{};
+    uint64_t npuRunCount_ = 0;
+
+    void logAbsFlowSanity(const AHardwareBuffer* ahwb) const {
+        void* ptr = nullptr;
+        void* alib = dlopen("libandroid.so", RTLD_NOW | RTLD_LOCAL);
+        auto pLock = alib ? (int(*)(AHardwareBuffer*, uint64_t, int32_t, const ARect*, void**))dlsym(alib, "AHardwareBuffer_lock") : nullptr;
+        auto pUnlock = alib ? (int(*)(AHardwareBuffer*, int32_t*))dlsym(alib, "AHardwareBuffer_unlock") : nullptr;
+        if (!pLock || !pUnlock || pLock(const_cast<AHardwareBuffer*>(ahwb), AHARDWAREBUFFER_USAGE_CPU_READ_OFTEN, -1, nullptr, &ptr) != 0 || !ptr) return;
+        auto h2f = [](uint16_t h) -> float {
+            uint32_t s = (h >> 15) & 1u, e = (h >> 10) & 31u, m = h & 1023u;
+            uint32_t f = (e == 0) ? 0u : ((s << 31) | ((e + 112u) << 23) | (m << 13));
+            float v = 0.0f; std::memcpy(&v, &f, 4); return v;
+        };
+        const uint16_t* p = static_cast<const uint16_t*>(ptr);
+        double absSum[4] = {}, maskSum = 0.0;
+        uint64_t cnt = 0;
+        for (uint32_t y = flowH_ / 4; y < (flowH_ * 3) / 4; ++y) {
+            for (uint32_t x = flowW_ / 4; x < (flowW_ * 3) / 4; ++x) {
+                size_t idx = (size_t(y) * flowW_ + x) * 8;
+                for (int c = 0; c < 4; ++c) absSum[c] += std::abs(h2f(p[idx + c]));
+                maskSum += h2f(p[idx + 4]);
+                ++cnt;
+            }
+        }
+        pUnlock(const_cast<AHardwareBuffer*>(ahwb), nullptr);
+        if (cnt > 0) {
+            std::fprintf(stderr, "[fgmtk] Pure-NPU flow sanity (frame 60): mean |mv0|=(%.3f, %.3f) |mv1|=(%.3f, %.3f) maskLogit=%.3f\n",
+                         absSum[0] / cnt, absSum[1] / cnt, absSum[2] / cnt, absSum[3] / cnt, maskSum / cnt);
+            std::fflush(stderr);
+        }
+    }
 
     void* vkLib_ = nullptr;
     VkInstance instance_ = VK_NULL_HANDLE;
@@ -1251,7 +1288,7 @@ private:
         VkRect2D sc{{0, 0}, {out.width, out.height}};
         vkCmdSetViewport_(cmd, 0, 1, &vp);
         vkCmdSetScissor_(cmd, 0, 1, &sc);
-        WarpPC wpPC{inW_, inH_, out.width, out.height, flowW_, flowH_, sharpness, shaderFlags};
+        WarpPC wpPC{inW_, inH_, out.width, out.height, flowW_, flowH_, sharpness, shaderFlags, 0.5f};
         vkCmdBindPipeline_(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, wpGfxPipe_);
         vkCmdBindDescriptorSets_(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, wpPL_, 0, 1, &dsets_[1], 0, nullptr);
         vkCmdPushConstants_(cmd, wpPL_, VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof(wpPC), &wpPC);

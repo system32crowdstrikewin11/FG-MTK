@@ -57,11 +57,7 @@ vec3 evalInterp(vec2 uv, float t, bool sceneCut) {
     vec2 mvPx = fv.xy;
     float mvVar = fv.z;
 
-    // Static HUD / UI lock: pixels identical between T0 and T1 stay locked (zero minimap/text wobble)
     float staticDiff = dot(abs(r0 - r1), vec3(0.3333));
-    float uiMask = smoothstep(0.008, 0.028, staticDiff);
-    mvPx *= uiMask;
-
     vec2 invOut = 1.0 / vec2(max(pc.outW, 1u), max(pc.outH, 1u));
     vec2 mvUv = clamp(mvPx * invOut, vec2(-0.14), vec2(0.14));
 
@@ -71,18 +67,18 @@ vec3 evalInterp(vec2 uv, float t, bool sceneCut) {
     vec3 c1 = texture(texCurr, clamp(uv - mvUv * (1.0 - t), vec2(0.0), vec2(1.0))).rgb;
     vec3 warped = mix(c0, c1, t);
 
-    // Edge-aware disocclusion & anti-ghosting refining pass
+    // Non-destructive UI lock + disocclusion refining (never kills smooth 60fps surface motion)
     float warpDiff = dot(abs(c0 - c1), vec3(0.3333));
-    float edgeBoost = smoothstep(2.5, 10.0, mvVar) * 0.035;
-    float thresh = max(0.055, 0.095 - edgeBoost);
+    float edgeBoost = smoothstep(2.5, 10.0, mvVar) * 0.030;
+    float thresh = max(0.060, 0.095 - edgeBoost);
 
     if (warpDiff > thresh) {
-        if (staticDiff < warpDiff * 0.85) {
-            // Unwarped pixel is more consistent (foreground silhouette / UI over moving bg)
+        if (staticDiff < warpDiff * 0.72) {
+            // Static HUD / UI or silhouette over moving bg -> crisp closer frame (no double-exposure)
             float w = smoothstep(thresh, thresh + 0.12, warpDiff);
-            warped = mix(warped, mix(r0, r1, t), w);
+            warped = mix(warped, (t < 0.5) ? r0 : r1, w);
         } else {
-            // Disocclusion revealed between T0 and T1: favor the temporally closer warped sample
+            // Disocclusion revealed between T0 and T1 -> temporally closer warped sample
             vec3 closer = (t < 0.5) ? c0 : c1;
             float w = smoothstep(thresh, thresh + 0.16, warpDiff) * 0.85;
             warped = mix(warped, closer, w);
