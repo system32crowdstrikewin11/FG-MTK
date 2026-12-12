@@ -9,10 +9,13 @@ constexpr uint32_t FGMTK_IPC_MAGIC = 0x4B544D46; // "FMTK"
 constexpr uint32_t FGMTK_MAX_SLOTS = 16;
 
 enum FgIpcOp : uint32_t {
-    FG_OP_INIT    = 1,
-    FG_OP_REG_BUF = 2, // Followed by AHardwareBuffer_sendHandleToUnixSocket
-    FG_OP_STEP    = 3,
-    FG_OP_STOP    = 4,
+    FG_OP_INIT         = 1,
+    FG_OP_REG_BUF      = 2, // Followed by AHardwareBuffer_sendHandleToUnixSocket
+    FG_OP_STEP         = 3,
+    FG_OP_STOP         = 4,
+    FG_OP_INIT_NPU     = 5, // Pure MDLA 5.0 NPU session (zero Vulkan device in fgmtkd)
+    FG_OP_REG_NPU_SLOT = 6, // Followed by 2 AHardwareBuffers (lowTensor, flowTensor)
+    FG_OP_RUN_NPU      = 7, // Execute MDLA 5.0 NPU on slot (0% GPU usage in fgmtkd)
 };
 
 enum FgSlotKind : uint32_t {
@@ -59,6 +62,30 @@ struct FgStepResp {
     int32_t status;       // 0 = OK
     float frameMs;
     uint32_t usedFences;
+};
+
+struct FgInitNpuResp {
+    int32_t  status;         // 0 = OK
+    float    compileMs;
+    uint32_t lowW;
+    uint32_t lowH;
+    uint32_t flowW;
+    uint32_t flowH;
+    uint32_t lowAllocBytes;
+    uint32_t flowAllocBytes;
+};
+
+struct FgRegNpuSlotReq {
+    uint32_t slotIdx;        // 0 .. FGMTK_MAX_SLOTS - 1
+};
+
+struct FgRunNpuReq {
+    uint32_t slotIdx;        // 0 .. FGMTK_MAX_SLOTS - 1
+};
+
+struct FgRunNpuResp {
+    int32_t status;          // 0 = OK
+    float   npuMs;
 };
 #pragma pack(pop)
 

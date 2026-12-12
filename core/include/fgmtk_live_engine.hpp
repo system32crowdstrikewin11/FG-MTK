@@ -55,6 +55,7 @@ constexpr uint32_t FG_FLAG_PASSTHROUGH_T1 = 1u << 0; // Skip flow/NPU; run AFBC 
 constexpr uint32_t FG_FLAG_SPLIT_WIPE     = 1u << 1; // Left = Raw Bilinear, Right = FSR1 EASU+RCAS
 constexpr uint32_t FG_FLAG_USE_NPU_FLOW   = 1u << 2;
 constexpr uint32_t FG_FLAG_NO_FENCE       = 1u << 5; // 0 = Real 2-Level Pyramid Optical Flow, 1 = MDLA 5.0 NPU
+constexpr uint32_t FG_FLAG_OUT_SRGB       = 1u << 6; // Apply sRGB->Linear before writing to _SRGB swapchain
 
 struct NeuronModel;
 struct NeuronCompilation;
@@ -122,6 +123,70 @@ public:
         }
         return true;
     }
+
+    // Pure MDLA 5.0 NPU mode: zero Vulkan instance/device creation (0% GPU usage in fgmtkd)
+    bool initNpuOnly(const FgModelSpec& spec, const std::string& cacheDir = "/data/local/tmp/fgmtk_cache") {
+        lowW_ = spec.inW;
+        lowH_ = spec.inH;
+        if (!initNeuron(spec, cacheDir)) {
+            std::fprintf(stderr, "[fgmtk] initNpuOnly: initNeuron failed\n");
+            return false;
+        }
+        return true;
+    }
+
+    void destroyNpuSlot(uint32_t slot) {
+        if (slot >= 16u) return;
+        auto& s = npuSlots_[slot];
+        if (s.exec && napi_.execFree) napi_.execFree(s.exec);
+        if (napi_.memFree) {
+            if (s.inMem) napi_.memFree(s.inMem);
+            if (s.outMem) napi_.memFree(s.outMem);
+        }
+        s = {};
+    }
+
+    bool registerNpuSlot(uint32_t slot, const AHardwareBuffer* lowAhwb, const AHardwareBuffer* flowAhwb) {
+        if (slot >= 16u || !comp_ || !lowAhwb || !flowAhwb) return false;
+        destroyNpuSlot(slot);
+        auto& s = npuSlots_[slot];
+        if (napi_.memCreateFromAHWB(lowAhwb, &s.inMem) != NEURON_NO_ERROR || !s.inMem ||
+            napi_.memCreateFromAHWB(flowAhwb, &s.outMem) != NEURON_NO_ERROR || !s.outMem) {
+            destroyNpuSlot(slot);
+            return false;
+        }
+        if (napi_.execCreate(comp_, &s.exec) != NEURON_NO_ERROR || !s.exec) {
+            destroyNpuSlot(slot);
+            return false;
+        }
+        napi_.execSetBoostHint(s.exec, 100);
+        if (napi_.execSetCacheFlushHint) napi_.execSetCacheFlushHint(s.exec, 0);
+        int rcIn = napi_.execSetInputFromMemory(s.exec, 0, nullptr, s.inMem, 0, lowAllocBytes());
+        int rcOut = napi_.execSetOutputFromMemory(s.exec, 0, nullptr, s.outMem, 0, flowAllocBytes());
+        if (rcIn != NEURON_NO_ERROR || rcOut != NEURON_NO_ERROR) {
+            std::fprintf(stderr, "[fgmtk] registerNpuSlot(%u) failed rcIn=%d rcOut=%d\n", slot, rcIn, rcOut);
+            destroyNpuSlot(slot);
+            return false;
+        }
+        s.ready = true;
+        return true;
+    }
+
+    bool runNpuSlot(uint32_t slot, double* outMs = nullptr) {
+        if (slot >= 16u || !npuSlots_[slot].ready || !npuSlots_[slot].exec) return false;
+        auto t0 = std::chrono::steady_clock::now();
+        int rc = napi_.execCompute(npuSlots_[slot].exec);
+        auto t1 = std::chrono::steady_clock::now();
+        if (outMs) *outMs = std::chrono::duration<double, std::milli>(t1 - t0).count();
+        return rc == NEURON_NO_ERROR;
+    }
+
+    uint32_t lowWidth() const { return lowW_; }
+    uint32_t lowHeight() const { return lowH_; }
+    uint32_t flowWidth() const { return flowW_; }
+    uint32_t flowHeight() const { return flowH_; }
+    size_t lowAllocBytes() const { return std::max(lowBytes_, lowPad_); }
+    size_t flowAllocBytes() const { return std::max(flowBytes_, flowPad_); }
 
     bool importAHardwareBufferImage(AHardwareBuffer* ahwb, uint32_t w, uint32_t h,
                                     VkImageUsageFlags usage, ImportedFrame& out) {
@@ -374,6 +439,7 @@ public:
     bool hardwareFenceSupported() const { return canFenceChain_; }
 
     ~FgMtkLiveEngine() {
+        for (uint32_t i = 0; i < 16u; ++i) destroyNpuSlot(i);
         if (exec_ && napi_.execFree) napi_.execFree(exec_);
         if (napi_.memFree) {
             if (sharedLow_.nmem) napi_.memFree(sharedLow_.nmem);
@@ -475,6 +541,13 @@ private:
     NeuronModel* model_ = nullptr;
     NeuronCompilation* comp_ = nullptr;
     NeuronExecution* exec_ = nullptr;
+    struct NpuSlot {
+        NeuronMemory* inMem = nullptr;
+        NeuronMemory* outMem = nullptr;
+        NeuronExecution* exec = nullptr;
+        bool ready = false;
+    };
+    NpuSlot npuSlots_[16]{};
 
     void* vkLib_ = nullptr;
     VkInstance instance_ = VK_NULL_HANDLE;

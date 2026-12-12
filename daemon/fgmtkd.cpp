@@ -59,15 +59,20 @@ static void handleClient(int cfd, const FgModelSpec& spec) {
     std::unique_ptr<FgMtkLiveEngine> engine;
     SlotEntry inSlots[FGMTK_MAX_SLOTS]{};
     SlotEntry outSlots[FGMTK_MAX_SLOTS]{};
+    AHardwareBuffer* npuLowAhwb[FGMTK_MAX_SLOTS]{};
+    AHardwareBuffer* npuFlowAhwb[FGMTK_MAX_SLOTS]{};
 
     auto cleanupSlots = [&]() {
         for (uint32_t i = 0; i < FGMTK_MAX_SLOTS; ++i) {
             if (engine) {
                 engine->destroyImportedImage(inSlots[i].frame);
                 engine->destroyImportedImage(outSlots[i].frame);
+                engine->destroyNpuSlot(i);
             }
             if (inSlots[i].ahwb)  { AHardwareBuffer_release(inSlots[i].ahwb);  inSlots[i].ahwb = nullptr; }
             if (outSlots[i].ahwb) { AHardwareBuffer_release(outSlots[i].ahwb); outSlots[i].ahwb = nullptr; }
+            if (npuLowAhwb[i])    { AHardwareBuffer_release(npuLowAhwb[i]);    npuLowAhwb[i] = nullptr; }
+            if (npuFlowAhwb[i])   { AHardwareBuffer_release(npuFlowAhwb[i]);   npuFlowAhwb[i] = nullptr; }
         }
     };
 
@@ -126,6 +131,59 @@ static void handleClient(int cfd, const FgModelSpec& spec) {
                         resp.frameMs = float(st.totalSubmitToPresentMs);
                         resp.usedFences = st.usedHardwareFences ? 1u : 0u;
                     }
+                }
+            }
+            if (!fgSendAll(cfd, &resp, sizeof(resp))) break;
+        } else if (hdr.op == FG_OP_INIT_NPU && hdr.payloadBytes == 0) {
+            cleanupSlots();
+            engine.reset();
+            engine = std::make_unique<FgMtkLiveEngine>();
+            bool ok = engine->initNpuOnly(spec);
+            FgInitNpuResp resp{};
+            resp.status = ok ? 0 : -1;
+            if (ok) {
+                resp.compileMs = float(engine->compileTimeMs());
+                resp.lowW = engine->lowWidth();
+                resp.lowH = engine->lowHeight();
+                resp.flowW = engine->flowWidth();
+                resp.flowH = engine->flowHeight();
+                resp.lowAllocBytes = uint32_t(engine->lowAllocBytes());
+                resp.flowAllocBytes = uint32_t(engine->flowAllocBytes());
+            }
+            if (!fgSendAll(cfd, &resp, sizeof(resp))) break;
+            if (!ok) { engine.reset(); break; }
+            std::printf("[fgmtkd] Pure-NPU session init (0%% GPU) | low=%ux%u flow=%ux%u | MDLA load: %.2f ms\n",
+                        resp.lowW, resp.lowH, resp.flowW, resp.flowH, resp.compileMs);
+            std::fflush(stdout);
+        } else if (hdr.op == FG_OP_REG_NPU_SLOT && hdr.payloadBytes == sizeof(FgRegNpuSlotReq)) {
+            FgRegNpuSlotReq req{};
+            if (!fgRecvAll(cfd, &req, sizeof(req))) break;
+            AHardwareBuffer* lowBuf = nullptr;
+            AHardwareBuffer* flowBuf = nullptr;
+            int rcL = AHardwareBuffer_recvHandleFromUnixSocket(cfd, &lowBuf);
+            int rcF = AHardwareBuffer_recvHandleFromUnixSocket(cfd, &flowBuf);
+            int32_t status = -1;
+            if (rcL == 0 && rcF == 0 && lowBuf && flowBuf && engine && req.slotIdx < FGMTK_MAX_SLOTS) {
+                engine->destroyNpuSlot(req.slotIdx);
+                if (npuLowAhwb[req.slotIdx])  AHardwareBuffer_release(npuLowAhwb[req.slotIdx]);
+                if (npuFlowAhwb[req.slotIdx]) AHardwareBuffer_release(npuFlowAhwb[req.slotIdx]);
+                npuLowAhwb[req.slotIdx]  = lowBuf;
+                npuFlowAhwb[req.slotIdx] = flowBuf;
+                if (engine->registerNpuSlot(req.slotIdx, lowBuf, flowBuf)) status = 0;
+            } else {
+                if (lowBuf)  AHardwareBuffer_release(lowBuf);
+                if (flowBuf) AHardwareBuffer_release(flowBuf);
+            }
+            if (!fgSendAll(cfd, &status, sizeof(status))) break;
+        } else if (hdr.op == FG_OP_RUN_NPU && hdr.payloadBytes == sizeof(FgRunNpuReq)) {
+            FgRunNpuReq req{};
+            if (!fgRecvAll(cfd, &req, sizeof(req))) break;
+            FgRunNpuResp resp{-1, 0.0f};
+            if (engine && req.slotIdx < FGMTK_MAX_SLOTS) {
+                double ms = 0.0;
+                if (engine->runNpuSlot(req.slotIdx, &ms)) {
+                    resp.status = 0;
+                    resp.npuMs = float(ms);
                 }
             }
             if (!fgSendAll(cfd, &resp, sizeof(resp))) break;
