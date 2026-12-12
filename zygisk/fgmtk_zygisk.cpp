@@ -44,12 +44,6 @@
 #include "flow_unpack.spv.h"
 #include "fullscreen_vert.spv.h"
 #include "warp_frag.spv.h"
-#ifndef FG_FLAG_PASSTHROUGH_T1
-#define FG_FLAG_PASSTHROUGH_T1 (1u << 0)
-#endif
-#ifndef FG_FLAG_OUT_SRGB
-#define FG_FLAG_OUT_SRGB (1u << 6)
-#endif
 
 #include "fgmtk_flags.h"
 #include "sgsr1.spv.h"
