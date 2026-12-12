@@ -6,8 +6,6 @@ import androidx.compose.foundation.layout.heightIn
 import android.content.Context
 import android.content.Intent
 import android.hardware.HardwareBuffer
-import android.media.projection.MediaProjectionConfig
-import android.media.projection.MediaProjectionManager
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
@@ -16,7 +14,6 @@ import androidx.activity.ComponentActivity
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
-import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.animateColorAsState
@@ -106,20 +103,7 @@ private data class ActiveMenu(
 
 class MainActivity : ComponentActivity() {
 
-    // 0 = FG + Upscale, 1 = FG Only, 2 = Upscale Only
-    private var runMode by mutableIntStateOf(0)
-    // 0 = Official, 1 = Super Res, 2 = FG Only, 3 = Quality, 4 = Custom
-    private var presetIdx by mutableIntStateOf(0)
-    private var useNpuFlow by mutableStateOf(true)
-    private var upscaleAlgo by mutableIntStateOf(1) // 1 = SGSR v1, 2 = FSR 1
-    private var superRes by mutableStateOf(false)   // true = Game Base Res -> Target Display Res
-    private var outCapDim by mutableIntStateOf(-1)  // -1 = Auto Game Res, 0 = Native, 1920 = 1080p, 1600 = 900p
-    private var captureScale by mutableFloatStateOf(0.75f)
-    private var sharpness by mutableFloatStateOf(0.55f)
-    private var splitFsr by mutableStateOf(false)
-
     private var selfTesting by mutableStateOf(false)
-    private var overlayRunning by mutableStateOf(FgOverlayService.isRunning)
     private var zygiskHudRunning by mutableStateOf(ZygiskFpsOverlayService.isRunning)
     private var moduleStatus by mutableStateOf(ModuleStatus(false, false, false))
     private var scannedApps by mutableStateOf<List<ScannedAppInfo>>(emptyList())
@@ -129,39 +113,8 @@ class MainActivity : ComponentActivity() {
     private var scanningApps by mutableStateOf(false)
 
     private val logs = mutableStateListOf(
-        "Official: FG + Upscale (MDLA 5.0 RIFE v4.17L + SGSR v1 · Auto Game Res)."
+        "FG-MTK ReZygisk ready · MDLA 5.0 NPU + SGSR v1."
     )
-
-    private val projectionLauncher = registerForActivityResult(
-        ActivityResultContracts.StartActivityForResult()
-    ) { res ->
-        if (res.resultCode == RESULT_OK && res.data != null) {
-            val svcTargetMode = if (runMode == 2) 1 else 0
-            val svcUpscaleMode = if (runMode == 1) 0 else upscaleAlgo
-            val svcScale = if (runMode == 1) 1.0f else captureScale
-            val svcSharp = if (runMode == 1) 0f else sharpness
-            val svcSplit = if (runMode == 1) false else splitFsr
-            val svcSuperRes = if (runMode == 1) false else superRes
-
-            val svc = Intent(this, FgOverlayService::class.java).apply {
-                putExtra(FgOverlayService.EXTRA_RESULT_CODE, res.resultCode)
-                putExtra(FgOverlayService.EXTRA_DATA, res.data)
-                putExtra(FgOverlayService.EXTRA_SHARPNESS, svcSharp)
-                putExtra(FgOverlayService.EXTRA_CAPTURE_SCALE, svcScale)
-                putExtra(FgOverlayService.EXTRA_OUT_CAP, outCapDim)
-                putExtra(FgOverlayService.EXTRA_UPSCALE_MODE, svcUpscaleMode)
-                putExtra(FgOverlayService.EXTRA_TARGET_MODE, svcTargetMode)
-                putExtra(FgOverlayService.EXTRA_SPLIT_FSR, svcSplit)
-                putExtra(FgOverlayService.EXTRA_USE_NPU, useNpuFlow)
-                putExtra(FgOverlayService.EXTRA_SUPER_RES, svcSuperRes)
-            }
-            startForegroundService(svc)
-            overlayRunning = true
-            appendLog("Started ${modeLabel(runMode)} · ${pipelineTag()}")
-        } else {
-            appendLog("Screen capture cancelled")
-        }
-    }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -179,7 +132,6 @@ class MainActivity : ComponentActivity() {
 
     override fun onResume() {
         super.onResume()
-        overlayRunning = FgOverlayService.isRunning
         zygiskHudRunning = ZygiskFpsOverlayService.isRunning
         refreshZygiskManager(rescanApps = scannedApps.isEmpty())
     }
@@ -208,56 +160,6 @@ class MainActivity : ComponentActivity() {
         }
     }
 
-    private fun modeLabel(mode: Int): String = when (mode) {
-        1 -> "FG Only"
-        2 -> if (superRes) "Super Resolution" else "Upscale Only"
-        else -> if (superRes) "FG + Super Res" else "FG + Upscale"
-    }
-
-    private fun capLabel(cap: Int): String = when (cap) {
-        -1 -> if (superRes) "Native Panel" else "Auto (Game Res)"
-        0 -> "Native Panel"
-        1920 -> "1080p Cap"
-        else -> "900p Cap"
-    }
-
-    private fun pipelineTag(): String {
-        val fg = if (useNpuFlow) "MDLA 5.0" else "GPU Flow"
-        val up = if (upscaleAlgo == 1) "SGSR v1" else "FSR 1"
-        val scaleInfo = if (superRes) "Game -> ${capLabel(outCapDim)}" else "${(captureScale * 100f).roundToInt()}% scale"
-        return when (runMode) {
-            1 -> "$fg · 100% Native"
-            2 -> "$up · $scaleInfo"
-            else -> "$fg + $up · $scaleInfo"
-        }
-    }
-
-    private fun applyPreset(idx: Int) {
-        presetIdx = idx
-        when (idx) {
-            0 -> { // Official
-                runMode = 0; useNpuFlow = true; upscaleAlgo = 1; superRes = false
-                outCapDim = -1; captureScale = 0.75f; sharpness = 0.55f; splitFsr = false
-                appendLog("Profile: Official (MDLA 5.0 + SGSR v1 · Auto Game Res)")
-            }
-            1 -> { // Super Res (Game Base -> Full Native Panel)
-                runMode = 0; useNpuFlow = true; upscaleAlgo = 1; superRes = true
-                outCapDim = 0; captureScale = 0.70f; sharpness = 0.60f; splitFsr = false
-                appendLog("Profile: Super Res (Game Base Res -> Native Display · SGSR v1)")
-            }
-            2 -> { // FG Only
-                runMode = 1; useNpuFlow = true; upscaleAlgo = 1; superRes = false
-                outCapDim = -1; captureScale = 1.0f; sharpness = 0f; splitFsr = false
-                appendLog("Profile: FG Only (MDLA 5.0 · 100% Native)")
-            }
-            3 -> { // Quality
-                runMode = 0; useNpuFlow = true; upscaleAlgo = 2; superRes = true
-                outCapDim = 0; captureScale = 0.75f; sharpness = 0.65f; splitFsr = false
-                appendLog("Profile: Quality (MDLA 5.0 + FSR 1 Super Res -> Native)")
-            }
-        }
-    }
-
     private fun appendLog(line: String) {
         runOnUiThread {
             logs.add(line)
@@ -268,9 +170,6 @@ class MainActivity : ComponentActivity() {
     @Composable
     private fun FgMtkScreen(isDark: Boolean) {
         val context = LocalContext.current
-        val hasFg = runMode != 2
-        val hasUpscale = runMode != 1
-
         var activeMenu by remember { mutableStateOf<ActiveMenu?>(null) }
         var renderMenu by remember { mutableStateOf<ActiveMenu?>(null) }
 
@@ -284,64 +183,6 @@ class MainActivity : ComponentActivity() {
             activeMenu = null
         }
 
-        val modeOptions = remember {
-            listOf(
-                DropdownOption("FG + Upscale", "2x frame gen with spatial upscaling"),
-                DropdownOption("FG Only", "Pure 2x frame gen · 100% native scale"),
-                DropdownOption("Upscale Only", "Spatial upscaling · 0 ms FG latency")
-            )
-        }
-        val presetOptions = remember {
-            listOf(
-                DropdownOption("Official", "MDLA 5.0 + SGSR v1 · Auto Game Res"),
-                DropdownOption("Super Res", "Upscale game base res -> Native display"),
-                DropdownOption("FG Only", "MDLA 5.0 · 100% native, zero upscaler"),
-                DropdownOption("Quality", "MDLA 5.0 + FSR 1 Super Res -> Native"),
-                DropdownOption("Custom", "Manual engine configuration")
-            )
-        }
-        val flowOptions = remember {
-            listOf(
-                DropdownOption("MDLA 5.0 (NPU)", "RIFE v4.17L · clean motion, zero GPU load"),
-                DropdownOption("GPU Flow", "Mali-G615 block flow · low latency")
-            )
-        }
-        val capOptions = remember(superRes) {
-            listOf(
-                DropdownOption(
-                    if (superRes) "Auto (Native)" else "Auto (Game Res)",
-                    if (superRes) "Target full display resolution" else "Matches active game buffer resolution"
-                ),
-                DropdownOption("Native Panel", "Full display resolution (e.g. 2712x1220)"),
-                DropdownOption("1080p Cap", "1920px long edge target"),
-                DropdownOption("900p Cap", "1600px long edge target")
-            )
-        }
-        val scalingModeOptions = remember {
-            listOf(
-                DropdownOption("Dynamic Scale", "Capture at % below target to save GPU load"),
-                DropdownOption("Super Resolution", "Capture game base res & upscale up to screen res")
-            )
-        }
-        val algoOptions = remember {
-            listOf(
-                DropdownOption("SGSR v1", "Fast 5-tap edge upscaler (~1.0-1.6 ms)"),
-                DropdownOption("FSR 1", "12-tap EASU + RCAS (sharper, heavier)")
-            )
-        }
-
-        val capIdx = when (outCapDim) {
-            -1 -> 0
-            0 -> 1
-            1920 -> 2
-            else -> 3
-        }
-
-        val cardSpring = spring<androidx.compose.ui.unit.IntSize>(
-            dampingRatio = 0.86f,
-            stiffness = 420f
-        )
-
         Box(modifier = Modifier.fillMaxSize()) {
             Scaffold(
                 topBar = { TopAppBar(title = "FG-MTK") }
@@ -353,189 +194,53 @@ class MainActivity : ComponentActivity() {
                     contentPadding = PaddingValues(bottom = 28.dp)
                 ) {
                     item(key = "hero") {
+                        val globalOnHero = targetConfigs["*"]?.enabled == true
+                        val armedCount = targetConfigs.values.count { it.packageName != "*" && it.enabled }
+                        val hasRoot = moduleStatus.rootGranted
+                        val heroValue = when {
+                            !hasRoot -> "NO ROOT"
+                            !moduleStatus.moduleInstalled -> "OFF"
+                            !moduleStatus.layerMounted -> "REBOOT"
+                            else -> "120"
+                        }
+                        val heroUnit = when {
+                            !hasRoot -> "Superuser"
+                            !moduleStatus.moduleInstalled -> "Not Flashed"
+                            !moduleStatus.layerMounted -> "Pending"
+                            else -> "Hz  2x FG"
+                        }
+                        val heroSub = when {
+                            !hasRoot -> "Grant Superuser to FG-MTK in KernelSU / Magisk"
+                            !moduleStatus.moduleInstalled -> "Flash fgmtk-zygisk-arm64.zip in KernelSU / Magisk"
+                            !moduleStatus.layerMounted -> "Module installed · reboot device to activate"
+                            globalOnHero -> "ReZygisk Active · Global Mode ON ($armedCount custom)"
+                            armedCount > 0 -> "ReZygisk Active · $armedCount app(s) armed"
+                            else -> "ReZygisk Active · Select a game below"
+                        }
+                        val heroBtn = when {
+                            !hasRoot || !moduleStatus.layerMounted -> "Refresh Status"
+                            zygiskHudRunning -> "Stop Live FPS Monitor"
+                            else -> "Start Live FPS Monitor"
+                        }
                         HyperHeroBanner(
-                            runMode = runMode,
-                            superRes = superRes,
-                            overlayRunning = overlayRunning,
-                            headlineValue = if (runMode == 2) "60" else "120",
-                            headlineUnit = when {
-                                runMode == 2 && superRes -> "Hz  Super Res"
-                                runMode == 2 -> "Hz  Upscale"
-                                superRes -> "Hz  2x + SR"
-                                else -> "Hz  2x FG"
-                            },
-                            subtitle = when {
-                                overlayRunning -> FgOverlayService.lastTelemetry
-                                targetConfigs.values.any { it.enabled } -> "ReZygisk Armed (${targetConfigs.values.count { it.enabled }} active)"
-                                else -> "${modeLabel(runMode)} | ${pipelineTag()}"
-                            },
+                            hasRoot = hasRoot,
+                            moduleInstalled = moduleStatus.moduleInstalled,
+                            layerMounted = moduleStatus.layerMounted,
+                            hudRunning = zygiskHudRunning,
+                            headlineValue = heroValue,
+                            headlineUnit = heroUnit,
+                            subtitle = heroSub,
+                            buttonLabel = heroBtn,
                             onAction = {
-                                if (overlayRunning) {
-                                    context.stopService(Intent(context, FgOverlayService::class.java))
-                                    overlayRunning = false
-                                    appendLog("Stopped. Last: ${FgOverlayService.lastTelemetry}")
+                                if (!hasRoot || !moduleStatus.layerMounted) {
+                                    refreshZygiskManager(rescanApps = true)
                                 } else {
-                                    startLiveOverlay(context)
+                                    toggleZygiskHud(context)
                                 }
                             }
                         )
                     }
 
-                    item(key = "mode_card") {
-                        Card(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .padding(horizontal = 12.dp, vertical = 6.dp)
-                                .animateContentSize(animationSpec = cardSpring)
-                        ) {
-                            HyperDropdownRow(
-                                title = "Current mode",
-                                value = modeOptions[runMode].title,
-                                onClick = {
-                                    openMenu(modeOptions, runMode) { idx ->
-                                        runMode = idx
-                                        presetIdx = 4
-                                    }
-                                }
-                            )
-                            HyperDropdownRow(
-                                title = "Profile",
-                                value = presetOptions[presetIdx].title,
-                                onClick = {
-                                    openMenu(presetOptions, presetIdx) { idx ->
-                                        if (idx < 4) applyPreset(idx) else presetIdx = 4
-                                    }
-                                }
-                            )
-                            AnimatedVisibility(
-                                visible = hasFg,
-                                enter = expandVertically(spring(dampingRatio = 0.85f, stiffness = 420f)) + fadeIn(tween(200)),
-                                exit = shrinkVertically(spring(dampingRatio = 0.90f, stiffness = 450f)) + fadeOut(tween(150))
-                            ) {
-                                HyperDropdownRow(
-                                    title = "Flow engine",
-                                    value = flowOptions[if (useNpuFlow) 0 else 1].title,
-                                    onClick = {
-                                        openMenu(flowOptions, if (useNpuFlow) 0 else 1) { idx ->
-                                            useNpuFlow = (idx == 0)
-                                            presetIdx = 4
-                                        }
-                                    }
-                                )
-                            }
-                            HyperDropdownRow(
-                                title = if (superRes && hasUpscale) "Target resolution" else "Output resolution",
-                                value = capOptions[capIdx].title,
-                                onClick = {
-                                    openMenu(capOptions, capIdx) { idx ->
-                                        outCapDim = when (idx) {
-                                            0 -> -1
-                                            1 -> 0
-                                            2 -> 1920
-                                            else -> 1600
-                                        }
-                                        presetIdx = 4
-                                    }
-                                }
-                            )
-                        }
-                    }
-
-                    item(key = "upscaling_section") {
-                        AnimatedVisibility(
-                            visible = hasUpscale,
-                            enter = expandVertically(spring(dampingRatio = 0.85f, stiffness = 380f)) + fadeIn(tween(220)),
-                            exit = shrinkVertically(spring(dampingRatio = 0.90f, stiffness = 420f)) + fadeOut(tween(160))
-                        ) {
-                            Column {
-                                SmallTitle(text = "Upscaling")
-                                Card(
-                                    modifier = Modifier
-                                        .fillMaxWidth()
-                                        .padding(horizontal = 12.dp)
-                                        .animateContentSize(animationSpec = cardSpring)
-                                ) {
-                                    HyperDropdownRow(
-                                        title = "Scaling mode",
-                                        value = scalingModeOptions[if (superRes) 1 else 0].title,
-                                        summary = if (superRes) "Game base res -> ${capLabel(outCapDim)}" else "Downscale to ${(captureScale * 100f).roundToInt()}% then reconstruct",
-                                        onClick = {
-                                            openMenu(scalingModeOptions, if (superRes) 1 else 0) { idx ->
-                                                superRes = (idx == 1)
-                                                if (superRes && outCapDim == -1) outCapDim = 0
-                                                presetIdx = 4
-                                            }
-                                        }
-                                    )
-                                    HyperDropdownRow(
-                                        title = "Upscaler",
-                                        value = algoOptions[if (upscaleAlgo == 1) 0 else 1].title,
-                                        onClick = {
-                                            openMenu(algoOptions, if (upscaleAlgo == 1) 0 else 1) { idx ->
-                                                if (idx == 0 || idx == 1) {
-                                                    upscaleAlgo = idx + 1
-                                                    presetIdx = 4
-                                                }
-                                            }
-                                        }
-                                    )
-
-                                    AnimatedVisibility(
-                                        visible = !superRes,
-                                        enter = expandVertically(spring(dampingRatio = 0.85f, stiffness = 420f)) + fadeIn(tween(200)),
-                                        exit = shrinkVertically(spring(dampingRatio = 0.90f, stiffness = 450f)) + fadeOut(tween(140))
-                                    ) {
-                                        HyperSliderRow(
-                                            title = "Render scale",
-                                            summary = "Input capture scale before spatial upscaling",
-                                            valueText = "${(captureScale * 100f).roundToInt()}%",
-                                            progress = ((captureScale - 0.50f) / 0.50f).coerceIn(0f, 1f),
-                                            onProgressChange = { p ->
-                                                captureScale = (0.50f + p * 0.50f).coerceIn(0.50f, 1.0f)
-                                                presetIdx = 4
-                                            }
-                                        )
-                                    }
-
-                                    HyperSliderRow(
-                                        title = "RCAS sharpness",
-                                        summary = "Contrast-adaptive edge sharpening pass",
-                                        valueText = if (sharpness <= 0.005f) "Off" else "${(sharpness * 100f).roundToInt()}%",
-                                        progress = sharpness,
-                                        onProgressChange = { p ->
-                                            sharpness = p.coerceIn(0f, 1f)
-                                            presetIdx = 4
-                                        }
-                                    )
-
-                                    Box(
-                                        modifier = Modifier
-                                            .fillMaxWidth()
-                                            .clickable {
-                                                splitFsr = !splitFsr
-                                                presetIdx = 4
-                                            }
-                                    ) {
-                                        BasicComponent(
-                                            title = "Split A/B wipe",
-                                            summary = "Left = Raw capture · Right = Upscaled",
-                                            rightActions = {
-                                                Switch(
-                                                    checked = splitFsr,
-                                                    onCheckedChange = { checked ->
-                                                        splitFsr = checked
-                                                        presetIdx = 4
-                                                    }
-                                                )
-                                            }
-                                        )
-                                    }
-                                }
-                            }
-                        }
-                    }
-
-                    
                     item(key = "zygisk_mgr") {
                         val globalCfg = targetConfigs["*"]
                         val globalOn = globalCfg?.enabled == true
@@ -543,12 +248,15 @@ class MainActivity : ComponentActivity() {
                         val selApp = scannedApps.firstOrNull { it.packageName == selectedTargetPkg }
                         val isSaved = targetConfigs.containsKey(selectedTargetPkg)
 
+                        val hasRoot = moduleStatus.rootGranted
                         val statusText = when {
+                            !hasRoot -> "No Root"
                             moduleStatus.layerMounted -> "Active"
                             moduleStatus.moduleInstalled -> "Reboot"
                             else -> "Not Flashed"
                         }
                         val statusColor = when {
+                            !hasRoot -> Color(0xFFFF453A)
                             moduleStatus.layerMounted -> Color(0xFF30D158)
                             moduleStatus.moduleInstalled -> Color(0xFFFF9F0A)
                             else -> Color(0xFFFF453A)
@@ -700,7 +408,11 @@ class MainActivity : ComponentActivity() {
                             ) {
                                 BasicComponent(
                                     title = "ReZygisk Module",
-                                    summary = if (scanningApps) "Scanning installed apps & .so libs..." else "$configuredCount app(s) enabled · Global: ${if (globalOn) "ON" else "OFF"} · Tap to refresh",
+                                    summary = when {
+                                        !hasRoot -> "Grant Superuser in KernelSU / Magisk · Tap to refresh"
+                                        scanningApps -> "Scanning installed apps & .so libs..."
+                                        else -> "$configuredCount app(s) enabled · Global: ${if (globalOn) "ON" else "OFF"} · Tap to refresh"
+                                    },
                                     rightActions = {
                                         Text(
                                             text = statusText,
@@ -1134,18 +846,6 @@ class MainActivity : ComponentActivity() {
         appendLog("Started ReZygisk FPS monitor overlay")
     }
 
-    private fun startLiveOverlay(context: Context) {
-        if (!Settings.canDrawOverlays(context)) {
-            appendLog("Grant 'Display over other apps' permission first.")
-            context.startActivity(
-                Intent(Settings.ACTION_MANAGE_OVERLAY_PERMISSION, Uri.parse("package:${context.packageName}"))
-            )
-            return
-        }
-        val mpm = context.getSystemService(Context.MEDIA_PROJECTION_SERVICE) as MediaProjectionManager
-        projectionLauncher.launch(mpm.createScreenCaptureIntent())
-    }
-
     private fun runSelfTest() {
         selfTesting = true
         appendLog("Running 1440x810 -> 1080p benchmark...")
@@ -1168,16 +868,15 @@ class MainActivity : ComponentActivity() {
                 val b1 = HardwareBuffer.create(inW, inH, HardwareBuffer.RGBA_8888, 1, usage)
                 val bO = HardwareBuffer.create(outW, outH, HardwareBuffer.RGBA_8888, 1, usage)
 
-                val stepMode = if (runMode == 1) 0 else upscaleAlgo
-                val stepFlags = (if (useNpuFlow && runMode != 2) FgOverlayService.FLAG_USE_NPU_FLOW else 0) or
-                    FgOverlayService.packUpscaleBits(stepMode)
-                repeat(15) { FgNative.nativeStepBuffers(handle, b0, b1, bO, sharpness, stepFlags) }
+                val benchSharp = editorCfg.sharpen
+                val stepFlags = if (editorCfg.backend != "gpu") 4 else 0
+                repeat(15) { FgNative.nativeStepBuffers(handle, b0, b1, bO, benchSharp, stepFlags) }
 
                 val eng = DoubleArray(100)
                 val rtt = DoubleArray(100)
                 for (i in 0 until 100) {
                     val t0 = System.nanoTime()
-                    val res = FgNative.nativeStepBuffers(handle, b0, b1, bO, sharpness, stepFlags)
+                    val res = FgNative.nativeStepBuffers(handle, b0, b1, bO, benchSharp, stepFlags)
                     val t1 = System.nanoTime()
                     if (res[0] != 0f) break
                     eng[i] = res[1].toDouble()
@@ -1197,32 +896,32 @@ class MainActivity : ComponentActivity() {
 
 @Composable
 private fun HyperHeroBanner(
-    runMode: Int,
-    superRes: Boolean,
-    overlayRunning: Boolean,
+    hasRoot: Boolean,
+    moduleInstalled: Boolean,
+    layerMounted: Boolean,
+    hudRunning: Boolean,
     headlineValue: String,
     headlineUnit: String,
     subtitle: String,
+    buttonLabel: String,
     onAction: () -> Unit
 ) {
     val targetFill = when {
-        runMode == 1 -> Color(0xFF2574F5)
-        runMode == 2 -> Color(0xFFE59B1A)
-        superRes -> Color(0xFF0EA5E9)
+        !hasRoot || !moduleInstalled -> Color(0xFFFF453A)
+        !layerMounted -> Color(0xFFE59B1A)
         else -> Color(0xFF1DB954)
     }
     val targetTrack = when {
-        runMode == 1 -> Color(0xFF0E2954)
-        runMode == 2 -> Color(0xFF472D06)
-        superRes -> Color(0xFF0A3248)
+        !hasRoot || !moduleInstalled -> Color(0xFF471210)
+        !layerMounted -> Color(0xFF472D06)
         else -> Color(0xFF0A3B1B)
     }
     val targetFraction = when {
-        overlayRunning -> 1.0f
-        runMode == 1 -> 0.72f
-        runMode == 2 -> 0.58f
-        superRes -> 0.90f
-        else -> 0.80f
+        !hasRoot -> 0.28f
+        !moduleInstalled -> 0.35f
+        !layerMounted -> 0.62f
+        hudRunning -> 1.0f
+        else -> 0.82f
     }
 
     val fillColor by animateColorAsState(
@@ -1305,7 +1004,7 @@ private fun HyperHeroBanner(
         }
 
         val btnBg by animateColorAsState(
-            targetValue = if (overlayRunning) Color(0xFFFF453A) else fillColor,
+            targetValue = if (layerMounted && hudRunning) Color(0xFFFF453A) else fillColor,
             animationSpec = tween(320, easing = FastOutSlowInEasing),
             label = "btnColor"
         )
@@ -1319,7 +1018,7 @@ private fun HyperHeroBanner(
                 .padding(vertical = 13.dp)
         ) {
             Text(
-                text = if (overlayRunning) "Stop 120Hz Overlay" else "Start 120Hz Overlay",
+                text = buttonLabel,
                 fontSize = 15.sp,
                 fontWeight = FontWeight.Medium,
                 color = Color.White

@@ -153,9 +153,6 @@ jobs:
             exit 1
           fi
 
-          mkdir -p app/src/main/assets
-          cp build_ci/fgmtkd app/src/main/assets/fgmtkd
-          cp models/ifnet_lite_480x270.fgbin app/src/main/assets/ifnet_lite_480x270.fgbin
           FFX_FLAGS=(-V --target-env vulkan1.2 -S comp -DFFX_GPU=1 -DFFX_GLSL=1 -DFFX_OPTICALFLOW_OPTION_HDR_COLOR_INPUT=0 -Ithird_party/amd_ffx/gpu -Ithird_party/amd_ffx/gpu/opticalflow)
           glslangValidator "${FFX_FLAGS[@]}" --vn ffx_of_prepare_luma_spv third_party/amd_ffx/shaders/opticalflow/ffx_opticalflow_prepare_luma_pass.glsl -o layer/ffx_of_prepare_luma.spv.h
           glslangValidator "${FFX_FLAGS[@]}" --vn ffx_of_luma_pyramid_spv third_party/amd_ffx/shaders/opticalflow/ffx_opticalflow_compute_luminance_pyramid_pass.glsl -o layer/ffx_of_luma_pyramid.spv.h
@@ -172,9 +169,6 @@ jobs:
             echo "ERROR: libVkLayer_FGMTK_fsr3.so has forbidden dynamic deps!"
             exit 1
           fi
-          mkdir -p app/src/main/jniLibs/arm64-v8a
-          cp build_ci/libVkLayer_FGMTK_fsr3.so app/src/main/jniLibs/arm64-v8a/libVkLayer_FGMTK_fsr3.so
-          cp layer/VkLayer_FGMTK_fsr3.json app/src/main/assets/VkLayer_FGMTK_fsr3.json
           mkdir -p build_ci/zygisk_mod/zygisk build_ci/zygisk_mod/bin build_ci/zygisk_mod/system/lib64/fgmtk
           "$CXX" -shared -fPIC -O3 -std=c++17 -static-libstdc++ -fvisibility=hidden -Wl,-z,max-page-size=16384 -Wl,--exclude-libs,ALL \
             -Izygisk -Icore/include zygisk/fgmtk_zygisk.cpp -o build_ci/zygisk_mod/zygisk/arm64-v8a.so -llog -ldl
