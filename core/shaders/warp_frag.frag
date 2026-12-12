@@ -39,8 +39,10 @@ vec3 sampleSrc(highp vec2 uv, vec2 off0, vec2 off1, float mask, float t, bool pa
     // Scale RIFE half-step offsets (off0: 0.5->0, -off1: 0.5->1) cleanly to arbitrary t in (0, 1)
     highp float s0 = 2.0 * t;
     highp float s1 = 2.0 * (1.0 - t);
-    highp vec2 u0 = clamp(uv + highp vec2(off0) * s0, vec2(0.0), vec2(1.0));
-    highp vec2 u1 = clamp(uv - highp vec2(off1) * s1, vec2(0.0), vec2(1.0));
+    highp vec2 o0 = off0;
+    highp vec2 o1 = off1;
+    highp vec2 u0 = clamp(uv + o0 * s0, vec2(0.0), vec2(1.0));
+    highp vec2 u1 = clamp(uv - o1 * s1, vec2(0.0), vec2(1.0));
     vec3 c0 = texture(tex0, u0).rgb;
     vec3 c1 = texture(tex1, u1).rgb;
 
