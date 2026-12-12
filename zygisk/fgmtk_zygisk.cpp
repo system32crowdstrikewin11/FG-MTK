@@ -1138,15 +1138,12 @@ static void vkSwapWorkerLoop(VkSwapState* sw) {
             if (stepOk && (spRes == VK_SUCCESS || spRes == VK_SUBOPTIMAL_KHR)) {
                 didSynth = true;
                 if (useTiming) {
-                    // Wait until synth GPU render actually finishes so desiredRealNs never expires early
+                    // Wait until synth GPU copy finishes, then pace Real(N) one half-frame later so SurfaceFlinger never drops synthPi
                     waitOutFence(cur.cSlot);
-                    int64_t tReady = monoNowNs();
                     int64_t stepNs = std::clamp<int64_t>(cur.halfDtNs, sw->refreshNs, 20'000'000LL);
-                    int64_t marginNs = sw->refreshNs / 2LL;
-                    int64_t effectiveSynthNs = std::max(synthIdealNs, tReady);
-                    int64_t realIdealNs = effectiveSynthNs + stepNs;
-                    sw->paceAnchorNs = realIdealNs;
-                    desiredRealNs = (realIdealNs - marginNs > tReady) ? (realIdealNs - marginNs) : 0;
+                    int64_t napNs = std::max<int64_t>(stepNs - (sw->refreshNs / 2LL), 4'000'000LL);
+                    std::this_thread::sleep_for(std::chrono::nanoseconds(napNs));
+                    desiredRealNs = 0;
                 }
                 if (sw->presentMode != VK_PRESENT_MODE_FIFO_KHR) {
                     int64_t spent = nowNs() - tStepStart;
@@ -1801,11 +1798,7 @@ static bool initSwapPipe(VkSwapState* sw, uint32_t qFamily) {
         return false;
     }
 
-    // Prefer Pure-NPU + Direct-to-Swapchain FP16 Warp (0% GPU in fgmtkd, no outImg copy, GED-visible)
-    if (initDirectNpuPipe(sw, qFamily)) {
-        return true;
-    }
-    destroySwapPipe(sw);
+    // Use proven sync_fd fence-chained fgmtkd path (guarantees real MDLA 5.0 motion vectors + coherent cache)
     for (uint32_t i = 0; i < VkSwapState::kSlots; ++i) {
         if (!createAhbVkImage(d, sw->inExtent.width, sw->inExtent.height,
                               VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_SAMPLED_BIT, sw->inImg[i])) {
@@ -2389,7 +2382,7 @@ static VKAPI_ATTR VkResult VKAPI_CALL hook_vkCreateSwapchainKHR(
         if (!haveCaps || (caps.supportedUsageFlags & VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT)) {
             modCi.imageUsage |= VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT;
         }
-        uint32_t wantCnt = std::max<uint32_t>(modCi.minImageCount, 8u);
+        uint32_t wantCnt = std::max<uint32_t>(modCi.minImageCount, 6u);
         if (haveCaps && caps.maxImageCount > 0) wantCnt = std::min(wantCnt, caps.maxImageCount);
         modCi.minImageCount = wantCnt;
         if (g_cfg.forcePresentMode) modCi.presentMode = g_cfg.forcedPresentMode;
