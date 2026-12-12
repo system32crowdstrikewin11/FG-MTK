@@ -34,9 +34,13 @@ object FgNative {
         val serverFd = nativeListen(sockName)
         if (serverFd < 0) return 0L to "Failed to bind @$sockName"
 
+        val tmpBin = "/data/local/tmp/fgmtkd"
         val launchCmd = """
             mkdir -p /data/local/tmp/fgmtk_cache
-            "$modBin" --connect "$sockName" "$modModel" >/data/local/tmp/fgmtkd.log 2>&1 &
+            rm -f "$tmpBin"
+            cp "$modBin" "$tmpBin"
+            chmod 755 "$tmpBin"
+            "$tmpBin" --connect "$sockName" "$modModel" >/data/local/tmp/fgmtkd.log 2>&1 &
         """.trimIndent()
         Runtime.getRuntime().exec(arrayOf("su", "-c", launchCmd)).waitFor()
 
