@@ -125,7 +125,7 @@ public:
         return true;
     }
 
-    // Pure MDLA 5.0 NPU mode: zero Vulkan instance/device creation (0% GPU usage in fgmtkd)
+    // Pure MDLA 5.0 NPU mode: single NeuronExecution* rebound per slot (avoids MTK NeuronCompilation shared-binding clobber)
     bool initNpuOnly(const FgModelSpec& spec, const std::string& cacheDir = "/data/local/tmp/fgmtk_cache") {
         lowW_ = spec.inW;
         lowH_ = spec.inH;
@@ -133,13 +133,18 @@ public:
             std::fprintf(stderr, "[fgmtk] initNpuOnly: initNeuron failed\n");
             return false;
         }
+        if (napi_.execCreate(comp_, &exec_) != NEURON_NO_ERROR || !exec_) {
+            std::fprintf(stderr, "[fgmtk] initNpuOnly: execCreate failed\n");
+            return false;
+        }
+        napi_.execSetBoostHint(exec_, 100);
+        if (napi_.execSetCacheFlushHint) napi_.execSetCacheFlushHint(exec_, 1);
         return true;
     }
 
     void destroyNpuSlot(uint32_t slot) {
         if (slot >= 16u) return;
         auto& s = npuSlots_[slot];
-        if (s.exec && napi_.execFree) napi_.execFree(s.exec);
         if (napi_.memFree) {
             if (s.inMem) napi_.memFree(s.inMem);
             if (s.outMem) napi_.memFree(s.outMem);
@@ -148,25 +153,11 @@ public:
     }
 
     bool registerNpuSlot(uint32_t slot, const AHardwareBuffer* lowAhwb, const AHardwareBuffer* flowAhwb) {
-        if (slot >= 16u || !comp_ || !lowAhwb || !flowAhwb) return false;
+        if (slot >= 16u || !comp_ || !exec_ || !lowAhwb || !flowAhwb) return false;
         destroyNpuSlot(slot);
         auto& s = npuSlots_[slot];
         if (napi_.memCreateFromAHWB(lowAhwb, &s.inMem) != NEURON_NO_ERROR || !s.inMem ||
             napi_.memCreateFromAHWB(flowAhwb, &s.outMem) != NEURON_NO_ERROR || !s.outMem) {
-            destroyNpuSlot(slot);
-            return false;
-        }
-        if (napi_.execCreate(comp_, &s.exec) != NEURON_NO_ERROR || !s.exec) {
-            destroyNpuSlot(slot);
-            return false;
-        }
-        napi_.execSetBoostHint(s.exec, 100);
-        // Enable DMA-BUF cache flush/invalidate for cross-process Pure-NPU AHB BLOBs
-        if (napi_.execSetCacheFlushHint) napi_.execSetCacheFlushHint(s.exec, 1);
-        int rcIn = napi_.execSetInputFromMemory(s.exec, 0, nullptr, s.inMem, 0, lowAllocBytes());
-        int rcOut = napi_.execSetOutputFromMemory(s.exec, 0, nullptr, s.outMem, 0, flowAllocBytes());
-        if (rcIn != NEURON_NO_ERROR || rcOut != NEURON_NO_ERROR) {
-            std::fprintf(stderr, "[fgmtk] registerNpuSlot(%u) failed rcIn=%d rcOut=%d\n", slot, rcIn, rcOut);
             destroyNpuSlot(slot);
             return false;
         }
@@ -177,14 +168,17 @@ public:
     }
 
     bool runNpuSlot(uint32_t slot, double* outMs = nullptr) {
-        if (slot >= 16u || !npuSlots_[slot].ready || !npuSlots_[slot].exec) return false;
+        if (slot >= 16u || !exec_ || !npuSlots_[slot].ready) return false;
+        auto& s = npuSlots_[slot];
         auto t0 = std::chrono::steady_clock::now();
-        int rc = napi_.execCompute(npuSlots_[slot].exec);
+        int rcIn  = napi_.execSetInputFromMemory(exec_, 0, nullptr, s.inMem, 0, lowAllocBytes());
+        int rcOut = napi_.execSetOutputFromMemory(exec_, 0, nullptr, s.outMem, 0, flowAllocBytes());
+        int rc = (rcIn == NEURON_NO_ERROR && rcOut == NEURON_NO_ERROR) ? napi_.execCompute(exec_) : -1;
         auto t1 = std::chrono::steady_clock::now();
         if (outMs) *outMs = std::chrono::duration<double, std::milli>(t1 - t0).count();
         ++npuRunCount_;
-        if (rc == NEURON_NO_ERROR && (npuRunCount_ == 60u || npuRunCount_ == 180u || (npuRunCount_ % 300u == 0u))) {
-            logAbsFlowSanity(npuSlots_[slot].lowAhwb, npuSlots_[slot].flowAhwb, npuRunCount_);
+        if (rc == NEURON_NO_ERROR && (npuRunCount_ == 60u || npuRunCount_ == 61u || npuRunCount_ == 62u || (npuRunCount_ % 300u == 0u))) {
+            logAbsFlowSanity(s.lowAhwb, s.flowAhwb, npuRunCount_);
         }
         return rc == NEURON_NO_ERROR;
     }

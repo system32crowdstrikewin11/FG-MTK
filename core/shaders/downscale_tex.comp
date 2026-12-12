@@ -4,12 +4,29 @@ layout(push_constant) uniform PC { uint fullW, fullH, lowW, lowH; } pc;
 layout(binding = 0) uniform sampler2D tex0;
 layout(binding = 1) uniform sampler2D tex1;
 layout(std430, binding = 2) writeonly buffer LowTensor { uint lowFp16[]; };
+
 void main() {
     uint gx = gl_GlobalInvocationID.x, gy = gl_GlobalInvocationID.y;
     if (gx >= pc.lowW || gy >= pc.lowH) return;
-    vec2 uv = (vec2(gx, gy) + 0.5) / vec2(pc.lowW, pc.lowH);
-    vec3 c0 = textureLod(tex0, uv, 0.0).rgb;
-    vec3 c1 = textureLod(tex1, uv, 0.0).rgb;
+
+    vec2 invLow = 1.0 / vec2(pc.lowW, pc.lowH);
+    vec2 uv = (vec2(gx, gy) + 0.5) * invLow;
+    vec2 q = invLow * 0.25;
+
+    // 4-tap bilinear box filter suppresses 12x spatial aliasing before MDLA 5.0 RIFE optical flow
+    vec3 c0 = 0.25 * (
+        textureLod(tex0, uv + vec2(-q.x, -q.y), 0.0).rgb +
+        textureLod(tex0, uv + vec2( q.x, -q.y), 0.0).rgb +
+        textureLod(tex0, uv + vec2(-q.x,  q.y), 0.0).rgb +
+        textureLod(tex0, uv + vec2( q.x,  q.y), 0.0).rgb
+    );
+    vec3 c1 = 0.25 * (
+        textureLod(tex1, uv + vec2(-q.x, -q.y), 0.0).rgb +
+        textureLod(tex1, uv + vec2( q.x, -q.y), 0.0).rgb +
+        textureLod(tex1, uv + vec2(-q.x,  q.y), 0.0).rgb +
+        textureLod(tex1, uv + vec2( q.x,  q.y), 0.0).rgb
+    );
+
     uint base = (gy * pc.lowW + gx) * 4u;
     lowFp16[base + 0u] = packHalf2x16(vec2(c0.r, c0.g));
     lowFp16[base + 1u] = packHalf2x16(vec2(c0.b, c1.r));
