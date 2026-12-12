@@ -413,6 +413,7 @@ VKAPI_ATTR VkResult VKAPI_CALL hook_vkCreateDevice(
     LOAD_DEV_FN(waitForFences, vkWaitForFences);
     LOAD_DEV_FN(resetFences, vkResetFences);
     LOAD_DEV_FN(cmdPipelineBarrier, vkCmdPipelineBarrier);
+    LOAD_DEV_FN(cmdCopyImage, vkCmdCopyImage);
     LOAD_DEV_FN(cmdBlitImage, vkCmdBlitImage);
     LOAD_DEV_FN(cmdBindPipeline, vkCmdBindPipeline);
     LOAD_DEV_FN(cmdBindDescriptorSets, vkCmdBindDescriptorSets);

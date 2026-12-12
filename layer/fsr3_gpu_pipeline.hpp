@@ -75,6 +75,7 @@ struct DevFns {
     PFN_vkWaitForFences               waitForFences = nullptr;
     PFN_vkResetFences                 resetFences = nullptr;
     PFN_vkCmdPipelineBarrier          cmdPipelineBarrier = nullptr;
+    PFN_vkCmdCopyImage                cmdCopyImage = nullptr;
     PFN_vkCmdBlitImage                cmdBlitImage = nullptr;
     PFN_vkCmdBindPipeline             cmdBindPipeline = nullptr;
     PFN_vkCmdBindDescriptorSets       cmdBindDescriptorSets = nullptr;
@@ -111,6 +112,8 @@ struct InterpPC {
     uint32_t outW, outH;
     float    sharpness;
     uint32_t flags;
+    float    interpT;
+    uint32_t pad0, pad1, pad2;
 };
 
 static constexpr uint32_t kMaxPyrLevels = 7;
@@ -118,9 +121,11 @@ static constexpr uint32_t kMaxPyrLevels = 7;
 struct FrameSlot {
     VkCommandBuffer cmd         = VK_NULL_HANDLE;
     VkFence         fence       = VK_NULL_HANDLE;
-    VkSemaphore     semSynthAcq = VK_NULL_HANDLE;
-    VkSemaphore     semSynthOut = VK_NULL_HANDLE;
-    VkSemaphore     semRealOut  = VK_NULL_HANDLE;
+    VkSemaphore     semSynthAcq  = VK_NULL_HANDLE;
+    VkSemaphore     semSynthAcq2 = VK_NULL_HANDLE;
+    VkSemaphore     semSynthOut  = VK_NULL_HANDLE;
+    VkSemaphore     semSynthOut2 = VK_NULL_HANDLE;
+    VkSemaphore     semRealOut   = VK_NULL_HANDLE;
 
     VkDescriptorSet dsPrep      = VK_NULL_HANDLE;
     VkDescriptorSet dsLumaPyr   = VK_NULL_HANDLE;
@@ -250,7 +255,9 @@ public:
             s.cmd = cmds[i];
             if (fn_->createFence(dev_, &fci, nullptr, &s.fence) != VK_SUCCESS) return false;
             if (fn_->createSemaphore(dev_, &smci, nullptr, &s.semSynthAcq) != VK_SUCCESS) return false;
+            if (fn_->createSemaphore(dev_, &smci, nullptr, &s.semSynthAcq2) != VK_SUCCESS) return false;
             if (fn_->createSemaphore(dev_, &smci, nullptr, &s.semSynthOut) != VK_SUCCESS) return false;
+            if (fn_->createSemaphore(dev_, &smci, nullptr, &s.semSynthOut2) != VK_SUCCESS) return false;
             if (fn_->createSemaphore(dev_, &smci, nullptr, &s.semRealOut) != VK_SUCCESS) return false;
             if (!createImg(w_, h_, VK_FORMAT_R8G8B8A8_UNORM,
                            VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT, s.synthImg))
@@ -275,7 +282,9 @@ public:
             auto& s = slots_[i];
             if (s.fence) fn_->destroyFence(dev_, s.fence, nullptr);
             if (s.semSynthAcq) fn_->destroySemaphore(dev_, s.semSynthAcq, nullptr);
+            if (s.semSynthAcq2) fn_->destroySemaphore(dev_, s.semSynthAcq2, nullptr);
             if (s.semSynthOut) fn_->destroySemaphore(dev_, s.semSynthOut, nullptr);
+            if (s.semSynthOut2) fn_->destroySemaphore(dev_, s.semSynthOut2, nullptr);
             if (s.semRealOut) fn_->destroySemaphore(dev_, s.semRealOut, nullptr);
             destroyImg(s.synthImg);
             destroyImg(hist_[i]);
@@ -320,14 +329,24 @@ public:
         return s;
     }
 
+    uint32_t pyrLevels() const { return pyrLevels_; }
+
     void recordFrame(FrameSlot& s, uint32_t slotIdx, VkImage realSwapImg,
                      VkImage synthSwapImg, bool doSynth, float sharpness, uint32_t interpFlags) {
+        float t = 0.5f;
+        recordMultiFrame(s, slotIdx, realSwapImg, &synthSwapImg, &t,
+                         (doSynth && synthSwapImg != VK_NULL_HANDLE) ? 1u : 0u,
+                         sharpness, interpFlags, false);
+    }
+
+    void recordMultiFrame(FrameSlot& s, uint32_t slotIdx, VkImage realSwapImg,
+                          const VkImage* synthSwapImgs, const float* synthTs, uint32_t synthCount,
+                          float sharpness, uint32_t interpFlags, bool useCopy = false) {
         GpuImg& currH = hist_[slotIdx];
         GpuImg& prevH = hist_[lastHistIdx_];
         uint32_t currP = frameIndex_ & 1u;
         uint32_t prevP = currP ^ 1u;
 
-        // Fill persistently mapped UBOs for this slot
         uint32_t spdWgX = (w_ + 63u) / 64u;
         uint32_t spdWgY = (h_ + 63u) / 64u;
         uint32_t spdNumWg = spdWgX * spdWgY;
@@ -344,13 +363,31 @@ public:
         VkCommandBufferBeginInfo bi{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO, nullptr, VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT, nullptr};
         fn_->beginCommandBuffer(s.cmd, &bi);
 
-        // 0) First-frame clear of temporal AMD Optical Flow / SCD textures
+        auto transferImg = [&](VkImage src, VkImage dst) {
+            if (useCopy && fn_->cmdCopyImage) {
+                VkImageCopy cp{};
+                cp.srcSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+                cp.dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+                cp.extent = {w_, h_, 1};
+                fn_->cmdCopyImage(s.cmd, src, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                                  dst, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &cp);
+            } else {
+                VkImageBlit blit{};
+                blit.srcSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+                blit.srcOffsets[1] = {static_cast<int32_t>(w_), static_cast<int32_t>(h_), 1};
+                blit.dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+                blit.dstOffsets[1] = {static_cast<int32_t>(w_), static_cast<int32_t>(h_), 1};
+                fn_->cmdBlitImage(s.cmd, src, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                                  dst, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &blit, VK_FILTER_NEAREST);
+            }
+        };
+
         if (!ofInited_) {
             clearTemporalResources(s.cmd);
             ofInited_ = true;
         }
 
-        // 1) Blit realSwapImg -> currH
+        // 1) Copy/Blit realSwapImg -> currH
         VkImageMemoryBarrier b1[2] = {
             imgBarrier(realSwapImg, VK_ACCESS_MEMORY_READ_BIT, VK_ACCESS_TRANSFER_READ_BIT,
                        VK_IMAGE_LAYOUT_PRESENT_SRC_KHR, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL),
@@ -360,13 +397,7 @@ public:
         };
         fn_->cmdPipelineBarrier(s.cmd, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, nullptr, 0, nullptr, 2, b1);
 
-        VkImageBlit blit{};
-        blit.srcSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
-        blit.srcOffsets[1] = {static_cast<int32_t>(w_), static_cast<int32_t>(h_), 1};
-        blit.dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
-        blit.dstOffsets[1] = {static_cast<int32_t>(w_), static_cast<int32_t>(h_), 1};
-        fn_->cmdBlitImage(s.cmd, realSwapImg, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
-                          currH.img, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &blit, VK_FILTER_NEAREST);
+        transferImg(realSwapImg, currH.img);
 
         VkImageMemoryBarrier b2[2] = {
             imgBarrier(realSwapImg, VK_ACCESS_TRANSFER_READ_BIT, VK_ACCESS_MEMORY_READ_BIT,
@@ -379,7 +410,7 @@ public:
                                 0, 0, nullptr, 0, nullptr, 2, b2);
         currH.inited = true;
 
-        // 2) AMD Pass 1: PrepareLuma (always runs so temporal luma pyramid stays in sync)
+        // 2) AMD Pass 1: PrepareLuma
         VkImageMemoryBarrier bPrepL[kMaxPyrLevels];
         for (uint32_t l = 0; l < kMaxPyrLevels; ++l) {
             bPrepL[l] = imgBarrier(luma_[currP][l].img, VK_ACCESS_SHADER_READ_BIT, VK_ACCESS_SHADER_WRITE_BIT,
@@ -395,7 +426,7 @@ public:
         fn_->cmdPipelineBarrier(s.cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
                                 0, 0, nullptr, 0, nullptr, 1, &bL0);
 
-        // 3) AMD Pass 2: ComputeLuminancePyramid (SPD 6 mips in 1 pass)
+        // 3) AMD Pass 2: ComputeLuminancePyramid (SPD 6 mips)
         dispatchPass(s.cmd, pipeLumaPyr_, plLumaPyr_, s.dsLumaPyr, spdWgX, spdWgY, 1u);
 
         VkImageMemoryBarrier bLumaRO[kMaxPyrLevels];
@@ -406,9 +437,9 @@ public:
         fn_->cmdPipelineBarrier(s.cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
                                 0, 0, nullptr, 0, nullptr, kMaxPyrLevels, bLumaRO);
 
-        // 4) AMD Passes 3-7 + Interpolation (only when synthSwapImg is ready and we have history)
-        if (doSynth && hasHistory_ && synthSwapImg != VK_NULL_HANDLE) {
-            // Clear SCD histogram for current frame
+        // 4) AMD Passes 3-7 + Multi-Frame Interpolation (1 flow pass -> 1 or 2 synth frames)
+        bool synthUsed = false;
+        if (synthCount > 0 && hasHistory_ && synthSwapImgs && synthTs) {
             VkImageMemoryBarrier bHistClr = imgBarrier(scdHist_.img, VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT,
                                                        VK_ACCESS_TRANSFER_WRITE_BIT, VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
             fn_->cmdPipelineBarrier(s.cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, nullptr, 0, nullptr, 1, &bHistClr);
@@ -420,7 +451,6 @@ public:
                                                        VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_GENERAL);
             fn_->cmdPipelineBarrier(s.cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 0, nullptr, 0, nullptr, 1, &bHistGen);
 
-            // AMD Pass 3: GenerateSCDHistogram
             uint32_t strataW = std::max(1u, (w_ / 4u) / 3u);
             dispatchPass(s.cmd, pipeScdHist_, plScdHist_, s.dsScdHist, (strataW + 31u) / 32u, 16u, 9u);
 
@@ -429,7 +459,6 @@ public:
                                                     VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_GENERAL);
             fn_->cmdPipelineBarrier(s.cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 0, nullptr, 0, nullptr, 1, &bScd1);
 
-            // AMD Pass 4: ComputeSCDDivergence
             dispatchPass(s.cmd, pipeScdDiv_, plScdDiv_, s.dsScdDiv, 9u, 3u, 1u);
 
             VkImageMemoryBarrier bScd2[2] = {
@@ -440,7 +469,6 @@ public:
             };
             fn_->cmdPipelineBarrier(s.cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 0, nullptr, 0, nullptr, 2, bScd2);
 
-            // AMD Passes 5, 6, 7: Coarse-to-fine Optical Flow pyramid (Compute -> Filter -> Scale)
             for (int level = static_cast<int>(pyrLevels_) - 1; level >= 0; --level) {
                 uint32_t L = static_cast<uint32_t>(level);
                 uint32_t lw = std::max(1u, w_ >> L);
@@ -475,36 +503,76 @@ public:
                                                             VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_GENERAL);
                     fn_->cmdPipelineBarrier(s.cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 0, nullptr, 0, nullptr, 1, &bNext);
                 } else {
-                    VkImageMemoryBarrier bEnd[2] = {
-                        imgBarrier(ofFilt_[0].img, VK_ACCESS_SHADER_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT,
-                                   VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL),
-                        imgBarrier(s.synthImg.img, 0, VK_ACCESS_SHADER_WRITE_BIT,
-                                   VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_GENERAL),
-                    };
-                    fn_->cmdPipelineBarrier(s.cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 0, nullptr, 0, nullptr, 2, bEnd);
+                    VkImageMemoryBarrier bEnd = imgBarrier(ofFilt_[0].img, VK_ACCESS_SHADER_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT,
+                                                           VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+                    fn_->cmdPipelineBarrier(s.cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 0, nullptr, 0, nullptr, 1, &bEnd);
                 }
             }
 
-            // Interpolation + optional RCAS using AMD's rg16i flow + SCD
-            InterpPC ipc{w_, h_, sharpness, interpFlags};
+            for (uint32_t si = 0; si < synthCount; ++si) {
+                VkImage dstSwap = synthSwapImgs[si];
+                if (dstSwap == VK_NULL_HANDLE) continue;
+
+                VkImageMemoryBarrier bPrepS = imgBarrier(
+                    s.synthImg.img,
+                    synthUsed ? VK_ACCESS_TRANSFER_READ_BIT : 0,
+                    VK_ACCESS_SHADER_WRITE_BIT,
+                    synthUsed ? VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL : VK_IMAGE_LAYOUT_UNDEFINED,
+                    VK_IMAGE_LAYOUT_GENERAL);
+                fn_->cmdPipelineBarrier(s.cmd,
+                                        synthUsed ? VK_PIPELINE_STAGE_TRANSFER_BIT : VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,
+                                        VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 0, nullptr, 0, nullptr, 1, &bPrepS);
+
+                InterpPC ipc{w_, h_, sharpness, interpFlags, synthTs[si], 0u, 0u, 0u};
+                fn_->cmdBindPipeline(s.cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pipeInterp_);
+                fn_->cmdBindDescriptorSets(s.cmd, VK_PIPELINE_BIND_POINT_COMPUTE, plInterp_, 0, 1, &s.dsInterp, 0, nullptr);
+                fn_->cmdPushConstants(s.cmd, plInterp_, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(ipc), &ipc);
+                fn_->cmdDispatch(s.cmd, (w_ + 7u) / 8u, (h_ + 7u) / 8u, 1u);
+
+                VkImageMemoryBarrier bOut1[2] = {
+                    imgBarrier(s.synthImg.img, VK_ACCESS_SHADER_WRITE_BIT, VK_ACCESS_TRANSFER_READ_BIT,
+                               VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL),
+                    imgBarrier(dstSwap, 0, VK_ACCESS_TRANSFER_WRITE_BIT,
+                               VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL),
+                };
+                fn_->cmdPipelineBarrier(s.cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, nullptr, 0, nullptr, 2, bOut1);
+                transferImg(s.synthImg.img, dstSwap);
+                VkImageMemoryBarrier bOut2 = imgBarrier(dstSwap, VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_MEMORY_READ_BIT,
+                                                        VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_PRESENT_SRC_KHR);
+                fn_->cmdPipelineBarrier(s.cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, 0, 0, nullptr, 0, nullptr, 1, &bOut2);
+                synthUsed = true;
+            }
+        }
+
+        // Solid split-screen bar on Real frame too when Split Wipe debug mode is enabled
+        if ((interpFlags & 2u) != 0u && realSwapImg != VK_NULL_HANDLE) {
+            VkImageMemoryBarrier bPrepR = imgBarrier(
+                s.synthImg.img,
+                synthUsed ? VK_ACCESS_TRANSFER_READ_BIT : 0,
+                VK_ACCESS_SHADER_WRITE_BIT,
+                synthUsed ? VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL : VK_IMAGE_LAYOUT_UNDEFINED,
+                VK_IMAGE_LAYOUT_GENERAL);
+            fn_->cmdPipelineBarrier(s.cmd,
+                                    synthUsed ? VK_PIPELINE_STAGE_TRANSFER_BIT : VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,
+                                    VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 0, nullptr, 0, nullptr, 1, &bPrepR);
+
+            InterpPC rpc{w_, h_, 0.0f, (interpFlags | 4u) & ~1u, 1.0f, 0u, 0u, 0u};
             fn_->cmdBindPipeline(s.cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pipeInterp_);
             fn_->cmdBindDescriptorSets(s.cmd, VK_PIPELINE_BIND_POINT_COMPUTE, plInterp_, 0, 1, &s.dsInterp, 0, nullptr);
-            fn_->cmdPushConstants(s.cmd, plInterp_, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(ipc), &ipc);
+            fn_->cmdPushConstants(s.cmd, plInterp_, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(rpc), &rpc);
             fn_->cmdDispatch(s.cmd, (w_ + 7u) / 8u, (h_ + 7u) / 8u, 1u);
 
-            // Blit synthImg -> synthSwapImg
-            VkImageMemoryBarrier bOut1[2] = {
+            VkImageMemoryBarrier bR1[2] = {
                 imgBarrier(s.synthImg.img, VK_ACCESS_SHADER_WRITE_BIT, VK_ACCESS_TRANSFER_READ_BIT,
                            VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL),
-                imgBarrier(synthSwapImg, 0, VK_ACCESS_TRANSFER_WRITE_BIT,
-                           VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL),
+                imgBarrier(realSwapImg, VK_ACCESS_MEMORY_READ_BIT, VK_ACCESS_TRANSFER_WRITE_BIT,
+                           VK_IMAGE_LAYOUT_PRESENT_SRC_KHR, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL),
             };
-            fn_->cmdPipelineBarrier(s.cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, nullptr, 0, nullptr, 2, bOut1);
-            fn_->cmdBlitImage(s.cmd, s.synthImg.img, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
-                              synthSwapImg, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &blit, VK_FILTER_NEAREST);
-            VkImageMemoryBarrier bOut2 = imgBarrier(synthSwapImg, VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_MEMORY_READ_BIT,
-                                                    VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_PRESENT_SRC_KHR);
-            fn_->cmdPipelineBarrier(s.cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, 0, 0, nullptr, 0, nullptr, 1, &bOut2);
+            fn_->cmdPipelineBarrier(s.cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, nullptr, 0, nullptr, 2, bR1);
+            transferImg(s.synthImg.img, realSwapImg);
+            VkImageMemoryBarrier bR2 = imgBarrier(realSwapImg, VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_MEMORY_READ_BIT,
+                                                  VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_PRESENT_SRC_KHR);
+            fn_->cmdPipelineBarrier(s.cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, 0, 0, nullptr, 0, nullptr, 1, &bR2);
         }
 
         fn_->endCommandBuffer(s.cmd);

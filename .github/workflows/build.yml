@@ -171,7 +171,7 @@ jobs:
           fi
           mkdir -p build_ci/zygisk_mod/zygisk build_ci/zygisk_mod/bin build_ci/zygisk_mod/system/lib64/fgmtk
           "$CXX" -shared -fPIC -O3 -std=c++17 -static-libstdc++ -fvisibility=hidden -Wl,-z,max-page-size=16384 -Wl,--exclude-libs,ALL \
-            -Izygisk -Icore/include zygisk/fgmtk_zygisk.cpp -o build_ci/zygisk_mod/zygisk/arm64-v8a.so -llog -ldl
+            -Izygisk -Icore/include -Ilayer zygisk/fgmtk_zygisk.cpp -o build_ci/zygisk_mod/zygisk/arm64-v8a.so -llog -ldl
           cp build_ci/fgmtkd build_ci/zygisk_mod/bin/fgmtkd
           cp models/ifnet_lite_480x270.fgbin build_ci/zygisk_mod/bin/ifnet_lite_480x270.fgbin
           cp build_ci/libVkLayer_FGMTK_fsr3.so build_ci/zygisk_mod/system/lib64/fgmtk/libVkLayer_FGMTK_fsr3.so

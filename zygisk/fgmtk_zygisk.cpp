@@ -44,6 +44,7 @@
 #include "flow_unpack.spv.h"
 #include "fullscreen_vert.spv.h"
 #include "warp_frag.spv.h"
+#include "fsr3_gpu_pipeline.hpp"
 
 #include "fgmtk_flags.h"
 #include "sgsr1.spv.h"
@@ -83,6 +84,7 @@ struct FgConfig {
     bool enabled = true;
     std::string api = "auto";
     std::string backend = "npu";
+    std::string preset = "60to120";
     int64_t targetInputNs = 16'666'667LL;
     bool forcePresentMode = true;
     VkPresentModeKHR forcedPresentMode = VK_PRESENT_MODE_FIFO_KHR;
@@ -111,6 +113,7 @@ static void parseConfigString(const std::string& raw, FgConfig& c) {
         else if (k == "api") c.api = v;
         else if (k == "backend") c.backend = v;
         else if (k == "preset") {
+            c.preset = v;
             if (v == "60to120")      c.targetInputNs = 16'666'667LL;
             else if (v == "45to90")  c.targetInputNs = 22'222'222LL;
             else if (v == "40to120") c.targetInputNs = 25'000'000LL;
@@ -166,7 +169,9 @@ struct AhbApi {
 static AhbApi g_ahb;
 
 // ---------- Telemetry Emitter (500ms -> FGMTK_STAT) ----------
-static void recordTelemetry(const char* apiName, bool didSynth, float stepMs, uint32_t w, uint32_t h, const char* why = "ok", uint32_t inW = 0, uint32_t inH = 0, const char* upTag = "off") {
+static void recordTelemetryMulti(const char* apiName, uint32_t genCount, float stepMs, uint32_t w, uint32_t h,
+                                 const char* why = "ok", uint32_t inW = 0, uint32_t inH = 0,
+                                 const char* upTag = "off", const char* engOverride = nullptr) {
     static std::mutex s_mtx;
     static int64_t s_lastEmitNs = 0;
     static uint32_t s_base = 0;
@@ -179,8 +184,8 @@ static void recordTelemetry(const char* apiName, bool didSynth, float stepMs, ui
     int64_t now = nowNs();
     if (s_lastEmitNs == 0) s_lastEmitNs = now;
     s_base++;
-    if (didSynth) {
-        s_gen++;
+    if (genCount > 0u) {
+        s_gen += genCount;
         if (stepMs > 0.0f) { s_msSum += stepMs; s_msCnt++; }
         s_lastWhy = "ok";
     } else if (why && *why) {
@@ -192,11 +197,12 @@ static void recordTelemetry(const char* apiName, bool didSynth, float stepMs, ui
         double baseFps = static_cast<double>(s_base) / sec;
         double genFps  = static_cast<double>(s_gen) / sec;
         double outFps  = baseFps + genFps;
+        double mult = (g_cfg.preset == "40to120") ? 3.0 : 2.0;
         double targetFps = (g_cfg.targetInputNs > 0)
-            ? (2e9 / static_cast<double>(g_cfg.targetInputNs))
-            : std::min(baseFps * 2.0, 120.0);
+            ? ((mult * 1e9) / static_cast<double>(g_cfg.targetInputNs))
+            : 120.0;
         double avgMs = (s_msCnt > 0) ? (s_msSum / s_msCnt) : 0.0;
-        const char* eng = (g_cfg.backend == "gpu") ? "GPU" : "NPU";
+        const char* eng = (engOverride && *engOverride) ? engOverride : ((g_cfg.backend == "gpu") ? "AMD-OF" : "NPU");
         uint32_t effInW = (inW > 0) ? inW : w;
         uint32_t effInH = (inH > 0) ? inH : h;
         const char* effUp = (upTag && *upTag) ? upTag : "off";
@@ -212,6 +218,11 @@ static void recordTelemetry(const char* apiName, bool didSynth, float stepMs, ui
         s_msCnt = 0;
         s_lastEmitNs = now;
     }
+}
+
+static void recordTelemetry(const char* apiName, bool didSynth, float stepMs, uint32_t w, uint32_t h,
+                            const char* why = "ok", uint32_t inW = 0, uint32_t inH = 0, const char* upTag = "off") {
+    recordTelemetryMulti(apiName, didSynth ? 1u : 0u, stepMs, w, h, why, inW, inH, upTag, nullptr);
 }
 
 // ---------- Zero-Copy AHardwareBuffer IPC Client to root fgmtkd (MDLA 5.0 NPU) ----------
@@ -491,6 +502,9 @@ struct VkDevState {
     PFN_vkCmdSetViewport cmdSetViewport = nullptr;
     PFN_vkCmdSetScissor cmdSetScissor = nullptr;
     PFN_vkCmdDraw cmdDraw = nullptr;
+    PFN_vkMapMemory mapMemory = nullptr;
+    PFN_vkUnmapMemory unmapMemory = nullptr;
+    PFN_vkCmdClearColorImage cmdClearColorImage = nullptr;
 
     std::unordered_map<VkQueue, uint32_t> queueFamilies;
     std::unordered_map<VkQueue, std::unique_ptr<std::mutex>> queueMtxs;
@@ -771,6 +785,28 @@ struct VkSwapState {
     bool workerStop = false;
     bool workerBusy = false;
     std::deque<VkSwapJob> jobQueue;
+
+    // In-process 7-level AMD FidelityFX Optical Flow v1.1.4 + Adaptive 2x/3x Pacer (0% fgmtkd IPC)
+    struct AmdPaceBatch {
+        VkQueue queue = VK_NULL_HANDLE;
+        std::mutex* queueMtx = nullptr;
+        PFN_vkQueuePresentKHR realPresent = nullptr;
+        VkFence fence = VK_NULL_HANDLE;
+        uint32_t count = 0;
+        uint32_t imgIdx[2]{0, 0};
+        VkSemaphore waitSem[2]{VK_NULL_HANDLE, VK_NULL_HANDLE};
+        int64_t stepNs = 0;
+    };
+    bool amdReady = false;
+    bool amdUse3x = false;
+    fgmtk_fsr3::DevFns amdFns{};
+    fgmtk_fsr3::Fsr3GpuPipeline amdPipe;
+    std::mutex amdPaceMtx;
+    std::condition_variable amdPaceCv;
+    std::deque<AmdPaceBatch> amdPaceQ;
+    bool amdPaceStop = false;
+    bool amdPaceBusy = false;
+    std::thread amdPaceThread;
 };
 
 static std::unordered_map<VkDevice, std::unique_ptr<VkDevState>> g_vkDevs;
@@ -1138,12 +1174,13 @@ static void vkSwapWorkerLoop(VkSwapState* sw) {
             if (stepOk && (spRes == VK_SUCCESS || spRes == VK_SUBOPTIMAL_KHR)) {
                 didSynth = true;
                 if (useTiming) {
-                    // Wait until synth GPU copy finishes, then pace Real(N) one half-frame later so SurfaceFlinger never drops synthPi
-                    waitOutFence(cur.cSlot);
+                    int64_t tReady = monoNowNs();
                     int64_t stepNs = std::clamp<int64_t>(cur.halfDtNs, sw->refreshNs, 20'000'000LL);
-                    int64_t napNs = std::max<int64_t>(stepNs - (sw->refreshNs / 2LL), 4'000'000LL);
-                    std::this_thread::sleep_for(std::chrono::nanoseconds(napNs));
-                    desiredRealNs = 0;
+                    int64_t marginNs = sw->refreshNs / 2LL;
+                    int64_t effectiveSynthNs = std::max(synthIdealNs, tReady);
+                    int64_t realIdealNs = effectiveSynthNs + stepNs;
+                    sw->paceAnchorNs = realIdealNs;
+                    desiredRealNs = (realIdealNs - marginNs > tReady) ? (realIdealNs - marginNs) : 0;
                 }
                 if (sw->presentMode != VK_PRESENT_MODE_FIFO_KHR) {
                     int64_t spent = nowNs() - tStepStart;
@@ -1351,6 +1388,15 @@ static bool createAhbVkImage(VkDevState* d, uint32_t w, uint32_t h, VkImageUsage
 
 static void destroySwapPipe(VkSwapState* sw) {
     if (!sw) return;
+    if (sw->amdPaceThread.joinable()) {
+        {
+            std::lock_guard<std::mutex> lk(sw->amdPaceMtx);
+            sw->amdPaceStop = true;
+            sw->amdPaceQ.clear();
+        }
+        sw->amdPaceCv.notify_all();
+        sw->amdPaceThread.join();
+    }
     if (sw->workerThread.joinable()) {
         {
             std::lock_guard<std::mutex> lk(sw->workerMtx);
@@ -1362,6 +1408,10 @@ static void destroySwapPipe(VkSwapState* sw) {
     if (!sw->dev) return;
     VkDevState* d = sw->dev;
     if (d->deviceWaitIdle) d->deviceWaitIdle(d->device);
+    if (sw->amdReady) {
+        sw->amdPipe.destroy();
+        sw->amdReady = false;
+    }
     for (uint32_t i = 0; i < VkSwapState::kSlots; ++i) {
         if (sw->fenceIn[i] && d->destroyFence) d->destroyFence(d->device, sw->fenceIn[i], nullptr);
         if (sw->semSynthAcq[i] && d->destroySemaphore) d->destroySemaphore(d->device, sw->semSynthAcq[i], nullptr);
@@ -1788,9 +1838,165 @@ static bool initDirectNpuPipe(VkSwapState* sw, uint32_t qFamily) {
     return true;
 }
 
+static void amdPaceLoop(VkSwapState* sw) {
+    setpriority(PRIO_PROCESS, 0, -10);
+    VkDevState* d = sw->dev;
+    while (true) {
+        VkSwapState::AmdPaceBatch batch{};
+        {
+            std::unique_lock<std::mutex> lk(sw->amdPaceMtx);
+            sw->amdPaceCv.wait(lk, [&]() { return !sw->amdPaceQ.empty() || sw->amdPaceStop; });
+            if (sw->amdPaceStop && sw->amdPaceQ.empty()) break;
+            batch = sw->amdPaceQ.front();
+            sw->amdPaceQ.pop_front();
+            sw->amdPaceBusy = true;
+        }
+
+        // Wait until the GPU actually finishes rendering Synth0 so pacing never collapses onto 1 VSync
+        if (batch.fence && d && d->waitForFences) {
+            d->waitForFences(d->device, 1, &batch.fence, VK_TRUE, 60'000'000ULL);
+        }
+        int64_t baseNs = nowNs();
+
+        for (uint32_t i = 0; i < batch.count; ++i) {
+            int64_t dueNs = baseNs + batch.stepNs * static_cast<int64_t>(i + 1);
+            {
+                std::unique_lock<std::mutex> lk(sw->amdPaceMtx);
+                while (!sw->amdPaceStop && sw->amdPaceQ.empty()) {
+                    int64_t rem = dueNs - nowNs();
+                    if (rem <= 600'000LL) break;
+                    sw->amdPaceCv.wait_for(lk, std::chrono::nanoseconds(rem));
+                }
+            }
+            VkPresentInfoKHR pi{VK_STRUCTURE_TYPE_PRESENT_INFO_KHR};
+            if (batch.waitSem[i] != VK_NULL_HANDLE) {
+                pi.waitSemaphoreCount = 1u;
+                pi.pWaitSemaphores = &batch.waitSem[i];
+            }
+            pi.swapchainCount = 1u;
+            pi.pSwapchains = &sw->handle;
+            pi.pImageIndices = &batch.imgIdx[i];
+            std::lock_guard<std::mutex> qlk(*batch.queueMtx);
+            batch.realPresent(batch.queue, &pi);
+        }
+
+        {
+            std::lock_guard<std::mutex> lk(sw->amdPaceMtx);
+            sw->amdPaceBusy = false;
+        }
+        sw->amdPaceCv.notify_all();
+    }
+}
+
+static void flushAmdPacer(VkSwapState* sw) {
+    if (!sw || !sw->amdReady) return;
+    std::unique_lock<std::mutex> lk(sw->amdPaceMtx);
+    if (!sw->amdPaceQ.empty() || sw->amdPaceBusy) {
+        sw->amdPaceCv.notify_all();
+        sw->amdPaceCv.wait(lk, [&]() { return (sw->amdPaceQ.empty() && !sw->amdPaceBusy) || sw->amdPaceStop; });
+    }
+}
+
+static bool initAmdGpuPipe(VkSwapState* sw, uint32_t qFamily) {
+    VkDevState* d = sw->dev;
+    if (!d || !sw->canTransfer || sw->extent.width < 64 || sw->extent.height < 64) return false;
+    if (!d->createBuffer || !d->destroyBuffer || !d->getBufferMemoryRequirements || !d->bindBufferMemory ||
+        !d->mapMemory || !d->unmapMemory || !d->cmdClearColorImage ||
+        !d->createImage || !d->destroyImage || !d->getImageMemoryRequirements ||
+        !d->allocateMemory || !d->freeMemory || !d->bindImageMemory ||
+        !d->createImageView || !d->destroyImageView || !d->createSampler || !d->destroySampler ||
+        !d->createShaderModule || !d->destroyShaderModule ||
+        !d->createDescriptorSetLayout || !d->destroyDescriptorSetLayout ||
+        !d->createPipelineLayout || !d->destroyPipelineLayout ||
+        !d->createComputePipelines || !d->destroyPipeline ||
+        !d->createDescriptorPool || !d->destroyDescriptorPool ||
+        !d->allocateDescriptorSets || !d->updateDescriptorSets ||
+        !d->createCommandPool || !d->destroyCommandPool ||
+        !d->allocateCommandBuffers || !d->beginCommandBuffer || !d->endCommandBuffer || !d->resetCommandBuffer ||
+        !d->createSemaphore || !d->destroySemaphore ||
+        !d->createFence || !d->destroyFence || !d->waitForFences || !d->resetFences ||
+        !d->cmdPipelineBarrier || !d->cmdBlitImage ||
+        !d->cmdBindPipeline || !d->cmdBindDescriptorSets || !d->cmdPushConstants || !d->cmdDispatch) {
+        LOGW("Skip in-process AMD OF pipe: missing required VkDevice function pointers");
+        return false;
+    }
+
+    auto& f = sw->amdFns;
+    f = {};
+    f.createBuffer = d->createBuffer;
+    f.destroyBuffer = d->destroyBuffer;
+    f.getBufferMemoryRequirements = d->getBufferMemoryRequirements;
+    f.bindBufferMemory = d->bindBufferMemory;
+    f.mapMemory = d->mapMemory;
+    f.unmapMemory = d->unmapMemory;
+    f.cmdClearColorImage = d->cmdClearColorImage;
+    f.createImage = d->createImage;
+    f.destroyImage = d->destroyImage;
+    f.getImageMemoryRequirements = d->getImageMemoryRequirements;
+    f.allocateMemory = d->allocateMemory;
+    f.freeMemory = d->freeMemory;
+    f.bindImageMemory = d->bindImageMemory;
+    f.createImageView = d->createImageView;
+    f.destroyImageView = d->destroyImageView;
+    f.createSampler = d->createSampler;
+    f.destroySampler = d->destroySampler;
+    f.createShaderModule = d->createShaderModule;
+    f.destroyShaderModule = d->destroyShaderModule;
+    f.createDescriptorSetLayout = d->createDescriptorSetLayout;
+    f.destroyDescriptorSetLayout = d->destroyDescriptorSetLayout;
+    f.createPipelineLayout = d->createPipelineLayout;
+    f.destroyPipelineLayout = d->destroyPipelineLayout;
+    f.createComputePipelines = d->createComputePipelines;
+    f.destroyPipeline = d->destroyPipeline;
+    f.createDescriptorPool = d->createDescriptorPool;
+    f.destroyDescriptorPool = d->destroyDescriptorPool;
+    f.allocateDescriptorSets = d->allocateDescriptorSets;
+    f.updateDescriptorSets = d->updateDescriptorSets;
+    f.createCommandPool = d->createCommandPool;
+    f.destroyCommandPool = d->destroyCommandPool;
+    f.allocateCommandBuffers = d->allocateCommandBuffers;
+    f.beginCommandBuffer = d->beginCommandBuffer;
+    f.endCommandBuffer = d->endCommandBuffer;
+    f.resetCommandBuffer = d->resetCommandBuffer;
+    f.createSemaphore = d->createSemaphore;
+    f.destroySemaphore = d->destroySemaphore;
+    f.createFence = d->createFence;
+    f.destroyFence = d->destroyFence;
+    f.waitForFences = d->waitForFences;
+    f.resetFences = d->resetFences;
+    f.cmdPipelineBarrier = d->cmdPipelineBarrier;
+    f.cmdCopyImage = d->cmdCopyImage;
+    f.cmdBlitImage = d->cmdBlitImage;
+    f.cmdBindPipeline = d->cmdBindPipeline;
+    f.cmdBindDescriptorSets = d->cmdBindDescriptorSets;
+    f.cmdPushConstants = d->cmdPushConstants;
+    f.cmdDispatch = d->cmdDispatch;
+
+    if (!sw->amdPipe.init(d->device, sw->amdFns, d->memProps, qFamily, sw->extent.width, sw->extent.height)) {
+        sw->amdPipe.destroy();
+        LOGW("In-process AMD FidelityFX Optical Flow init failed");
+        return false;
+    }
+
+    sw->amdPaceStop = false;
+    sw->amdPaceBusy = false;
+    sw->amdPaceQ.clear();
+    sw->amdPaceThread = std::thread(amdPaceLoop, sw);
+    sw->amdReady = true;
+    sw->amdUse3x = (g_cfg.preset == "40to120");
+    sw->pipeReady = true;
+    LOGI("VK In-Process AMD FidelityFX Optical Flow v1.1.4 (%u-level) + Adaptive 2x/3x READY (%ux%u, imgs=%zu, copy=%d, present=%d, preset=%s)",
+         sw->amdPipe.pyrLevels(), sw->extent.width, sw->extent.height,
+         sw->images.size(), sw->useCopy ? 1 : 0, static_cast<int>(sw->presentMode), g_cfg.preset.c_str());
+    return true;
+}
+
 static bool initSwapPipe(VkSwapState* sw, uint32_t qFamily) {
     sw->pipeTried = true;
     VkDevState* d = sw->dev;
+    if (g_cfg.backend == "gpu") {
+        if (initAmdGpuPipe(sw, qFamily)) return true;
+    }
     if (!d || !d->canImportAhb || !sw->canTransfer || sw->extent.width < 64 || sw->extent.height < 64) {
         g_lastFailReason = (!d || !d->canImportAhb) ? "no_ahb" : (!sw->canTransfer ? "no_xfer" : "small");
         LOGW("Skip VK NPU pipe init: canImportAhb=%d canTransfer=%d ext=%ux%u why=%s",
@@ -2184,6 +2390,9 @@ static VKAPI_ATTR VkResult VKAPI_CALL hook_vkCreateDevice(
     loadD(st->cmdSetViewport, "vkCmdSetViewport");
     loadD(st->cmdSetScissor, "vkCmdSetScissor");
     loadD(st->cmdDraw, "vkCmdDraw");
+    loadD(st->mapMemory, "vkMapMemory");
+    loadD(st->unmapMemory, "vkUnmapMemory");
+    loadD(st->cmdClearColorImage, "vkCmdClearColorImage");
     loadD(st->cmdBlitImage, "vkCmdBlitImage");
     loadD(st->createFence, "vkCreateFence");
     loadD(st->destroyFence, "vkDestroyFence");
@@ -2382,7 +2591,7 @@ static VKAPI_ATTR VkResult VKAPI_CALL hook_vkCreateSwapchainKHR(
         if (!haveCaps || (caps.supportedUsageFlags & VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT)) {
             modCi.imageUsage |= VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT;
         }
-        uint32_t wantCnt = std::max<uint32_t>(modCi.minImageCount, 6u);
+        uint32_t wantCnt = std::max<uint32_t>(modCi.minImageCount, 8u);
         if (haveCaps && caps.maxImageCount > 0) wantCnt = std::min(wantCnt, caps.maxImageCount);
         modCi.minImageCount = wantCnt;
         if (g_cfg.forcePresentMode) modCi.presentMode = g_cfg.forcedPresentMode;
@@ -2521,6 +2730,213 @@ static VKAPI_ATTR VkResult VKAPI_CALL hook_vkQueuePresentKHR(VkQueue queue, cons
     if (!sw->pipeReady) {
         recordTelemetry("Vulkan", false, 0.0f, sw->extent.width, sw->extent.height, g_lastFailReason, sw->inExtent.width, sw->inExtent.height, ((sw->sgsrReady || (sw->directNpuReady && g_cfg.upscale == "sgsr1")) ? "SGSR1" : "off"));
         return passthrough();
+    }
+
+    // =========================================================================
+    // FAST PATH: In-Process 7-Level AMD FidelityFX Optical Flow v1.1.4 + Adaptive 2x/3x FG
+    // =========================================================================
+    if (sw->amdReady) {
+        flushAmdPacer(sw);
+
+        {
+            int64_t tChk = monoNowNs();
+            if (tChk - sw->lastRefreshQueryNs > 2'000'000'000LL) {
+                sw->lastRefreshQueryNs = tChk;
+                if (d->hasDisplayTiming && d->getRefreshCycleDuration) {
+                    VkRefreshCycleDurationGOOGLE rcd{};
+                    if (d->getRefreshCycleDuration(d->device, sw->handle, &rcd) == VK_SUCCESS &&
+                        rcd.refreshDuration >= 4'000'000ULL && rcd.refreshDuration <= 35'000'000ULL) {
+                        sw->refreshNs = static_cast<int64_t>(rcd.refreshDuration);
+                    }
+                }
+                boostSurfaceFrameRate(sw->surface, sw->refreshNs);
+            }
+        }
+
+        // Drift-free input cadence cap (skip on auto and on native 1:1 60->120 FIFO)
+        int64_t tNow = nowNs();
+        bool fifoNativeHalf = (sw->presentMode == VK_PRESENT_MODE_FIFO_KHR) &&
+                              (g_cfg.targetInputNs > 0) &&
+                              (g_cfg.preset != "40to120") &&
+                              (g_cfg.targetInputNs <= (sw->refreshNs * 215LL) / 100LL);
+        if (g_cfg.targetInputNs > 0 && !fifoNativeHalf && sw->lastCapNs > 0) {
+            int64_t targetNs = sw->lastCapNs + g_cfg.targetInputNs;
+            int64_t rem = targetNs - tNow;
+            if (rem > 1'000'000LL && rem < 28'000'000LL) {
+                std::this_thread::sleep_for(std::chrono::nanoseconds(rem));
+                tNow = nowNs();
+                sw->lastCapNs = targetNs;
+            } else {
+                sw->lastCapNs = tNow;
+            }
+        } else {
+            sw->lastCapNs = tNow;
+        }
+
+        if (sw->lastFrameNs > 0) {
+            int64_t dt = std::clamp<int64_t>(tNow - sw->lastFrameNs, 6'000'000LL, 45'000'000LL);
+            sw->smoothedDtNs = (sw->smoothedDtNs * 4LL + dt) / 5LL;
+        }
+        sw->lastFrameNs = tNow;
+
+        double estInFps = 1e9 / static_cast<double>(std::max<int64_t>(sw->smoothedDtNs, 1'000'000LL));
+        bool withinThresh = (g_cfg.targetInputNs > 0) || (estInFps >= g_cfg.minFps && estInFps <= g_cfg.maxFps);
+
+        // Adaptive 2x / 3x multiplier selection with hysteresis
+        uint32_t wantSynth = 0u;
+        if (sw->amdPipe.hasHistory() && withinThresh && d->acquireNextImage) {
+            if (g_cfg.preset == "40to120") {
+                wantSynth = (sw->images.size() >= 6u) ? 2u : 1u;
+            } else if (g_cfg.preset == "auto" && sw->refreshNs <= 10'500'000LL && sw->images.size() >= 6u) {
+                if (!sw->amdUse3x && sw->smoothedDtNs >= 21'500'000LL) sw->amdUse3x = true;       // <= 46.5 FPS -> 3x (fills 120Hz)
+                else if (sw->amdUse3x && sw->smoothedDtNs <= 19'500'000LL) sw->amdUse3x = false;  // >= 51.3 FPS -> 2x
+                wantSynth = sw->amdUse3x ? 2u : 1u;
+            } else {
+                wantSynth = 1u;
+            }
+        }
+
+        uint32_t slotIdx = 0;
+        fgmtk_fsr3::FrameSlot& slot = sw->amdPipe.acquireSlot(slotIdx);
+
+        uint32_t synthIdx[2]{UINT32_MAX, UINT32_MAX};
+        VkImage synthImgs[2]{VK_NULL_HANDLE, VK_NULL_HANDLE};
+        float synthTs[2]{0.5f, 0.5f};
+        uint32_t synthCnt = 0u;
+        const char* why = !sw->amdPipe.hasHistory() ? "warmup" : (!withinThresh ? "thresh" : "ok");
+
+        if (wantSynth >= 1u) {
+            VkResult a0 = d->acquireNextImage(d->device, sw->handle, 2'500'000ULL, slot.semSynthAcq, VK_NULL_HANDLE, &synthIdx[0]);
+            if ((a0 == VK_SUCCESS || a0 == VK_SUBOPTIMAL_KHR) && synthIdx[0] < sw->images.size() && synthIdx[0] != realIdx) {
+                synthImgs[0] = sw->images[synthIdx[0]];
+                synthCnt = 1u;
+                if (wantSynth == 2u) {
+                    VkResult a1 = d->acquireNextImage(d->device, sw->handle, 2'000'000ULL, slot.semSynthAcq2, VK_NULL_HANDLE, &synthIdx[1]);
+                    if ((a1 == VK_SUCCESS || a1 == VK_SUBOPTIMAL_KHR) && synthIdx[1] < sw->images.size() &&
+                        synthIdx[1] != realIdx && synthIdx[1] != synthIdx[0]) {
+                        synthImgs[1] = sw->images[synthIdx[1]];
+                        synthCnt = 2u;
+                    }
+                }
+            } else {
+                why = "acq_fail";
+            }
+        }
+        if (synthCnt == 2u) {
+            synthTs[0] = 1.0f / 3.0f;
+            synthTs[1] = 2.0f / 3.0f;
+        } else {
+            synthTs[0] = 0.5f;
+        }
+
+        uint32_t interpFlags = ((g_cfg.sharpness > 0.01f) ? 1u : 0u) | (g_cfg.splitWipe ? 2u : 0u);
+        sw->amdPipe.recordMultiFrame(slot, slotIdx, sw->images[realIdx], synthImgs, synthTs, synthCnt,
+                                     g_cfg.sharpness, interpFlags, sw->useCopy);
+
+        std::vector<VkSemaphore> waits(pPresentInfo->pWaitSemaphores,
+                                       pPresentInfo->pWaitSemaphores + pPresentInfo->waitSemaphoreCount);
+        std::vector<VkPipelineStageFlags> stages(waits.size(), VK_PIPELINE_STAGE_TRANSFER_BIT);
+        if (synthCnt >= 1u) {
+            waits.push_back(slot.semSynthAcq);
+            stages.push_back(VK_PIPELINE_STAGE_TRANSFER_BIT);
+        }
+        if (synthCnt >= 2u) {
+            waits.push_back(slot.semSynthAcq2);
+            stages.push_back(VK_PIPELINE_STAGE_TRANSFER_BIT);
+        }
+
+        VkSemaphore sigs[3] = {slot.semRealOut, slot.semSynthOut, slot.semSynthOut2};
+        VkSubmitInfo sub{VK_STRUCTURE_TYPE_SUBMIT_INFO};
+        sub.waitSemaphoreCount = static_cast<uint32_t>(waits.size());
+        sub.pWaitSemaphores = waits.empty() ? nullptr : waits.data();
+        sub.pWaitDstStageMask = stages.empty() ? nullptr : stages.data();
+        sub.commandBufferCount = 1u;
+        sub.pCommandBuffers = &slot.cmd;
+        sub.signalSemaphoreCount = 1u + synthCnt;
+        sub.pSignalSemaphores = sigs;
+
+        int64_t effDtNs = (g_cfg.targetInputNs > 0) ? std::max(sw->smoothedDtNs, g_cfg.targetInputNs) : sw->smoothedDtNs;
+        int64_t slotStepNs = effDtNs / static_cast<int64_t>(synthCnt + 1u);
+        bool directFifo1to1 = (sw->presentMode == VK_PRESENT_MODE_FIFO_KHR) &&
+                              (slotStepNs <= (sw->refreshNs * 118LL) / 100LL);
+
+        VkResult presRes = VK_SUCCESS;
+        {
+            std::lock_guard<std::mutex> qlk(*qMtx);
+            VkResult sr = d->queueSubmit(queue, 1, &sub, slot.fence);
+            if (sr != VK_SUCCESS) {
+                recordTelemetryMulti("Vulkan", 0u, 0.0f, sw->extent.width, sw->extent.height, "sub_fail",
+                                     sw->extent.width, sw->extent.height, "off", "AMD-OF");
+                return realFn(queue, pPresentInfo);
+            }
+
+            if (synthCnt == 0u) {
+                VkPresentInfoKHR piReal{VK_STRUCTURE_TYPE_PRESENT_INFO_KHR};
+                piReal.waitSemaphoreCount = 1u;
+                piReal.pWaitSemaphores = &slot.semRealOut;
+                piReal.swapchainCount = 1u;
+                piReal.pSwapchains = &sw->handle;
+                piReal.pImageIndices = &realIdx;
+                presRes = realFn(queue, &piReal);
+            } else if (directFifo1to1) {
+                // 1 frame per VSync (60->120 2x or 38-44->114-120 3x): direct FIFO order = zero drops, exact 8.33ms scanout
+                for (uint32_t i = 0; i < synthCnt; ++i) {
+                    VkSemaphore sW = (i == 0u) ? slot.semSynthOut : slot.semSynthOut2;
+                    VkPresentInfoKHR piS{VK_STRUCTURE_TYPE_PRESENT_INFO_KHR};
+                    piS.waitSemaphoreCount = 1u;
+                    piS.pWaitSemaphores = &sW;
+                    piS.swapchainCount = 1u;
+                    piS.pSwapchains = &sw->handle;
+                    piS.pImageIndices = &synthIdx[i];
+                    realFn(queue, &piS);
+                }
+                VkPresentInfoKHR piReal{VK_STRUCTURE_TYPE_PRESENT_INFO_KHR};
+                piReal.waitSemaphoreCount = 1u;
+                piReal.pWaitSemaphores = &slot.semRealOut;
+                piReal.swapchainCount = 1u;
+                piReal.pSwapchains = &sw->handle;
+                piReal.pImageIndices = &realIdx;
+                presRes = realFn(queue, &piReal);
+            } else {
+                // Spaced cadence (30->60, 45->90, or low-FPS 3x): present Synth0 now, pace Synth1 + Real on background thread
+                VkPresentInfoKHR piS0{VK_STRUCTURE_TYPE_PRESENT_INFO_KHR};
+                piS0.waitSemaphoreCount = 1u;
+                piS0.pWaitSemaphores = &slot.semSynthOut;
+                piS0.swapchainCount = 1u;
+                piS0.pSwapchains = &sw->handle;
+                piS0.pImageIndices = &synthIdx[0];
+                presRes = realFn(queue, &piS0);
+
+                VkSwapState::AmdPaceBatch batch{};
+                batch.queue = queue;
+                batch.queueMtx = qMtx;
+                batch.realPresent = realFn;
+                batch.fence = slot.fence;
+                batch.stepNs = std::clamp<int64_t>(slotStepNs - 1'500'000LL, 4'500'000LL, 20'000'000LL);
+                if (synthCnt == 2u) {
+                    batch.count = 2u;
+                    batch.imgIdx[0] = synthIdx[1];
+                    batch.waitSem[0] = slot.semSynthOut2;
+                    batch.imgIdx[1] = realIdx;
+                    batch.waitSem[1] = slot.semRealOut;
+                } else {
+                    batch.count = 1u;
+                    batch.imgIdx[0] = realIdx;
+                    batch.waitSem[0] = slot.semRealOut;
+                }
+                {
+                    std::lock_guard<std::mutex> plk(sw->amdPaceMtx);
+                    sw->amdPaceQ.push_back(batch);
+                }
+                sw->amdPaceCv.notify_one();
+            }
+        }
+
+        const char* engLabel = (synthCnt == 2u) ? "AMD-3X" : "AMD-2X";
+        recordTelemetryMulti("Vulkan", synthCnt, 0.0f, sw->extent.width, sw->extent.height,
+                             synthCnt > 0u ? "ok" : why, sw->extent.width, sw->extent.height, "off", engLabel);
+        if (pPresentInfo->pResults) pPresentInfo->pResults[0] = presRes;
+        return presRes;
     }
 
     // Allow 2 frames in flight when swapchain has >= 7 images so game render thread never stalls in lockstep

@@ -321,11 +321,11 @@ class MainActivity : ComponentActivity() {
                         }
                         val curApiIdx = apiValues.indexOf(editorCfg.api).coerceAtLeast(0)
 
-                        val backendValues = listOf("npu", "gpu")
+                        val backendValues = listOf("gpu", "npu")
                         val backendOptions = remember {
                             listOf(
-                                DropdownOption("MDLA 5.0 NPU (Recommended)", "Zero-copy AHardwareBuffer IPC to fgmtkd (IFNet)"),
-                                DropdownOption("Mali-G615 GPU Flow", "2-level pyramid optical flow + AFBC warp")
+                                DropdownOption("GPU AMD OF v1.1.4 (Recommended)", "In-process 7-level optical flow + adaptive 2x/3x FG"),
+                                DropdownOption("MDLA 5.0 NPU", "Zero-copy AHardwareBuffer IPC to fgmtkd (RIFE 2x)")
                             )
                         }
                         val curBackendIdx = backendValues.indexOf(editorCfg.backend).coerceAtLeast(0)
