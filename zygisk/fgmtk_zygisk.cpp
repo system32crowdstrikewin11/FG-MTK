@@ -945,6 +945,7 @@ static void recordSgsrToSwap(VkDevState* d, VkSwapState* sw, VkCommandBuffer cmd
                   fDstQ, fSrcQ);
 }
 
+static void amdPaceLoop(VkSwapState* sw);
 static void flushAmdPacer(VkSwapState* sw);
 
 static void vkSwapWorkerLoop(VkSwapState* sw) {
@@ -2014,7 +2015,7 @@ static void amdPaceLoop(VkSwapState* sw) {
 }
 
 static void flushAmdPacer(VkSwapState* sw) {
-    if (!sw || !sw->amdReady) return;
+    if (!sw || (!sw->amdReady && !sw->directNpuReady)) return;
     std::unique_lock<std::mutex> lk(sw->amdPaceMtx);
     if (!sw->amdPaceQ.empty() || sw->amdPaceBusy) {
         sw->amdPaceCv.notify_all();
