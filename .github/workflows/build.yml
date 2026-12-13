@@ -28,6 +28,9 @@ jobs:
     steps:
       - name: Checkout repository
         uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+          fetch-tags: true
 
       - name: Resolve release metadata
         id: release_meta
@@ -261,18 +264,15 @@ jobs:
             sha256sum "${APK_ASSET}" "${ZIP_ASSET}" > SHA256SUMS.txt
           )
 
-          sed 's/^          //' > build_ci/release/NOTES.md <<EOF
-          ### Assets
-          - **Companion App:** \`${APK_ASSET}\` (Signed, R8-optimized, Java 11 bytecode, Android 16 / SDK 36)
-          - **ReZygisk Module:** \`${ZIP_ASSET}\` (Includes \`fgmtkd\`, NPU model, and \`libVkLayer_FGMTK_fsr3.so\`)
-          - **Checksums:** \`SHA256SUMS.txt\`
-
-          ### Install
-          1. Flash \`${ZIP_ASSET}\` in **KernelSU Next** or **Magisk** (with **ReZygisk** active) and reboot.
-          2. Install \`${APK_ASSET}\`, grant root and overlay permissions, enable your target games, and tap **Save & Apply**.
-          EOF
+          python3 tools/gen_release_notes.py \
+            --tag "${RELEASE_TAG}" \
+            --apk "${APK_ASSET}" \
+            --zip "${ZIP_ASSET}" \
+            --repo "${GITHUB_REPOSITORY}" \
+            --out build_ci/release/NOTES.md
 
           if gh release view "${RELEASE_TAG}" >/dev/null 2>&1; then
+            gh release edit "${RELEASE_TAG}" --notes-file build_ci/release/NOTES.md
             gh release upload "${RELEASE_TAG}" \
               "build_ci/release/${APK_ASSET}" \
               "build_ci/release/${ZIP_ASSET}" \
@@ -283,7 +283,6 @@ jobs:
               --title "FG-MTK ${RELEASE_TAG}"
               --target "${TARGET_SHA}"
               --notes-file build_ci/release/NOTES.md
-              --generate-notes
             )
             if [ "${IS_PRERELEASE}" = "true" ]; then
               ARGS+=(--prerelease)
