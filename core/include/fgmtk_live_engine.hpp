@@ -176,10 +176,6 @@ public:
         int rc = (rcIn == NEURON_NO_ERROR && rcOut == NEURON_NO_ERROR) ? napi_.execCompute(exec_) : -1;
         auto t1 = std::chrono::steady_clock::now();
         if (outMs) *outMs = std::chrono::duration<double, std::milli>(t1 - t0).count();
-        ++npuRunCount_;
-        if (rc == NEURON_NO_ERROR && (npuRunCount_ == 60u || npuRunCount_ == 61u || npuRunCount_ == 62u || (npuRunCount_ % 300u == 0u))) {
-            logAbsFlowSanity(s.lowAhwb, s.flowAhwb, npuRunCount_);
-        }
         return rc == NEURON_NO_ERROR;
     }
 

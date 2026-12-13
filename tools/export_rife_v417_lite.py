@@ -113,8 +113,8 @@ ap = argparse.ArgumentParser()
 ap.add_argument("--param", default="models/rife_src/rife-v4.17_lite/flownet.param")
 ap.add_argument("--bin", default="models/rife_src/rife-v4.17_lite/flownet.bin")
 ap.add_argument("--out", default="models/ifnet_lite_480x270.fgbin")
-ap.add_argument("--in-w", type=int, default=160)
-ap.add_argument("--in-h", type=int, default=96)
+ap.add_argument("--in-w", type=int, default=256)
+ap.add_argument("--in-h", type=int, default=144)
 a = ap.parse_args()
 
 mem_data, convs = {}, {}
