@@ -1,5 +1,7 @@
 #include "fgmtk_ipc.hpp"
 #include "fgmtk_live_engine.hpp"
+#include "fgmtk_fsr4_engine.hpp"
+#include "fsr412_lite_zc_s8_wpack.h"
 
 #include <algorithm>
 #include <atomic>
@@ -61,6 +63,8 @@ static void handleClient(int cfd, const FgModelSpec& spec) {
     SlotEntry outSlots[FGMTK_MAX_SLOTS]{};
     AHardwareBuffer* npuLowAhwb[FGMTK_MAX_SLOTS]{};
     AHardwareBuffer* npuFlowAhwb[FGMTK_MAX_SLOTS]{};
+    std::unique_ptr<fgmtk_fsr4::FgMtkFsr4Engine> fsr4Engine;
+    AHardwareBuffer* fsr4Ahwb[fgmtk_fsr4::kMaxSlots]{};
 
     auto cleanupSlots = [&]() {
         for (uint32_t i = 0; i < FGMTK_MAX_SLOTS; ++i) {
@@ -73,6 +77,10 @@ static void handleClient(int cfd, const FgModelSpec& spec) {
             if (outSlots[i].ahwb) { AHardwareBuffer_release(outSlots[i].ahwb); outSlots[i].ahwb = nullptr; }
             if (npuLowAhwb[i])    { AHardwareBuffer_release(npuLowAhwb[i]);    npuLowAhwb[i] = nullptr; }
             if (npuFlowAhwb[i])   { AHardwareBuffer_release(npuFlowAhwb[i]);   npuFlowAhwb[i] = nullptr; }
+        }
+        for (uint32_t i = 0; i < fgmtk_fsr4::kMaxSlots; ++i) {
+            if (fsr4Engine) fsr4Engine->destroySlot(i);
+            if (fsr4Ahwb[i]) { AHardwareBuffer_release(fsr4Ahwb[i]); fsr4Ahwb[i] = nullptr; }
         }
     };
 
@@ -182,6 +190,59 @@ static void handleClient(int cfd, const FgModelSpec& spec) {
             if (engine && req.slotIdx < FGMTK_MAX_SLOTS) {
                 double ms = 0.0;
                 if (engine->runNpuSlot(req.slotIdx, &ms)) {
+                    resp.status = 0;
+                    resp.npuMs = float(ms);
+                }
+            }
+            if (!fgSendAll(cfd, &resp, sizeof(resp))) break;
+        } else if (hdr.op == FG_OP_INIT_FSR4 && hdr.payloadBytes == 0) {
+            for (uint32_t i = 0; i < fgmtk_fsr4::kMaxSlots; ++i) {
+                if (fsr4Engine) fsr4Engine->destroySlot(i);
+                if (fsr4Ahwb[i]) { AHardwareBuffer_release(fsr4Ahwb[i]); fsr4Ahwb[i] = nullptr; }
+            }
+            fsr4Engine = std::make_unique<fgmtk_fsr4::FgMtkFsr4Engine>();
+            bool ok = fsr4Engine->init(kFsr412LiteS8Wpack, sizeof(kFsr412LiteS8Wpack));
+            FgInitFsr4Resp resp{};
+            resp.status = ok ? 0 : -1;
+            if (ok) {
+                resp.compileMs     = float(fsr4Engine->compileTimeMs());
+                resp.inW           = fsr4Engine->inWidth();
+                resp.inH           = fsr4Engine->inHeight();
+                resp.inAllocBytes  = uint32_t(fsr4Engine->inAllocBytes());
+                resp.outAllocBytes = uint32_t(fsr4Engine->outAllocBytes());
+                resp.outOffset     = fgmtk_fsr4::kScratchOutOffset;
+                resp.slotBytes     = fgmtk_fsr4::kScratchSlotBytes;
+            } else {
+                fsr4Engine.reset();
+            }
+            if (!fgSendAll(cfd, &resp, sizeof(resp))) break;
+            if (ok) {
+                std::printf("[fgmtkd] FSR 4.1.2 Lite S8 MDLA init OK | %ux%ux16 | compile=%.2fms\n",
+                            resp.inW, resp.inH, resp.compileMs);
+                std::fflush(stdout);
+            }
+        } else if (hdr.op == FG_OP_REG_FSR4_SLOT && hdr.payloadBytes == sizeof(FgRegFsr4SlotReq)) {
+            FgRegFsr4SlotReq req{};
+            if (!fgRecvAll(cfd, &req, sizeof(req))) break;
+            AHardwareBuffer* buf = nullptr;
+            int rcB = AHardwareBuffer_recvHandleFromUnixSocket(cfd, &buf);
+            int32_t status = -1;
+            if (rcB == 0 && buf && fsr4Engine && req.slotIdx < fgmtk_fsr4::kMaxSlots) {
+                fsr4Engine->destroySlot(req.slotIdx);
+                if (fsr4Ahwb[req.slotIdx]) AHardwareBuffer_release(fsr4Ahwb[req.slotIdx]);
+                fsr4Ahwb[req.slotIdx] = buf;
+                if (fsr4Engine->registerSlot(req.slotIdx, buf, req.inOffset, req.outOffset)) status = 0;
+            } else if (buf) {
+                AHardwareBuffer_release(buf);
+            }
+            if (!fgSendAll(cfd, &status, sizeof(status))) break;
+        } else if (hdr.op == FG_OP_RUN_FSR4 && hdr.payloadBytes == sizeof(FgRunNpuReq)) {
+            FgRunNpuReq req{};
+            if (!fgRecvAll(cfd, &req, sizeof(req))) break;
+            FgRunNpuResp resp{-1, 0.0f};
+            if (fsr4Engine && req.slotIdx < fgmtk_fsr4::kMaxSlots) {
+                double ms = 0.0;
+                if (fsr4Engine->runSlot(req.slotIdx, &ms)) {
                     resp.status = 0;
                     resp.npuMs = float(ms);
                 }

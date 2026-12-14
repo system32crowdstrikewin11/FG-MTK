@@ -2,7 +2,7 @@ name: Build FG-MTK Engine & Signed Android 16 APK
 
 on:
   push:
-    branches: [ main ]
+    branches: [ main, fsr4.1 ]
     tags: [ 'v*' ]
   pull_request:
     branches: [ main ]

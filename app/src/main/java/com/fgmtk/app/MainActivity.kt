@@ -105,6 +105,7 @@ class MainActivity : ComponentActivity() {
 
     private var selfTesting by mutableStateOf(false)
     private var zygiskHudRunning by mutableStateOf(ZygiskFpsOverlayService.isRunning)
+    private var hudShowResScale by mutableStateOf(true)
     private var moduleStatus by mutableStateOf(ModuleStatus(false, false, false))
     private var scannedApps by mutableStateOf<List<ScannedAppInfo>>(emptyList())
     private var targetConfigs: Map<String, AppTargetConfig> by mutableStateOf(emptyMap())
@@ -133,6 +134,8 @@ class MainActivity : ComponentActivity() {
     override fun onResume() {
         super.onResume()
         zygiskHudRunning = ZygiskFpsOverlayService.isRunning
+        hudShowResScale = getSharedPreferences(ZygiskFpsOverlayService.PREFS_NAME, MODE_PRIVATE)
+            .getBoolean(ZygiskFpsOverlayService.KEY_SHOW_RES_SCALE, true)
         refreshZygiskManager(rescanApps = scannedApps.isEmpty())
     }
 
@@ -375,11 +378,12 @@ class MainActivity : ComponentActivity() {
                         }
                         val curSharpIdx = sharpVals.indices.minByOrNull { kotlin.math.abs(sharpVals[it] - editorCfg.sharpen) } ?: 1
 
-                        val upscaleValues = listOf("off", "sgsr1")
+                        val upscaleValues = listOf("off", "sgsr1", "fsr4lite")
                         val upscaleOptions = remember {
                             listOf(
                                 DropdownOption("Off", "Direct swapchain copy + RCAS"),
-                                DropdownOption("SGSR v1", "Qualcomm 12-tap edge-directed upscale")
+                                DropdownOption("SGSR v1", "Qualcomm 12-tap edge-directed upscale"),
+                                DropdownOption("FSR 4.1 Lite (NPU)", "AMD FidelityFX INT8 neural upscaler on MDLA 5.0")
                             )
                         }
                         val curUpscaleIdx = upscaleValues.indexOf(editorCfg.upscale).coerceAtLeast(0)
@@ -482,6 +486,37 @@ class MainActivity : ComponentActivity() {
                                             fontSize = 13.5.sp,
                                             fontWeight = FontWeight.SemiBold,
                                             color = if (zygiskHudRunning) MiuixTheme.colorScheme.primary else MiuixTheme.colorScheme.onSurfaceVariantSummary
+                                        )
+                                    }
+                                )
+                            }
+                            Box(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .clickable {
+                                        val next = !hudShowResScale
+                                        hudShowResScale = next
+                                        context.getSharedPreferences(ZygiskFpsOverlayService.PREFS_NAME, MODE_PRIVATE)
+                                            .edit()
+                                            .putBoolean(ZygiskFpsOverlayService.KEY_SHOW_RES_SCALE, next)
+                                            .apply()
+                                        if (zygiskHudRunning) {
+                                            context.startService(
+                                                Intent(context, ZygiskFpsOverlayService::class.java)
+                                                    .setAction(ZygiskFpsOverlayService.ACTION_REFRESH_PREFS)
+                                            )
+                                        }
+                                    }
+                            ) {
+                                BasicComponent(
+                                    title = "Overlay Base --> Output Resolution",
+                                    summary = "Shows upscaler input --> output resolution & quality tier",
+                                    rightActions = {
+                                        Text(
+                                            text = if (hudShowResScale) "ON" else "OFF",
+                                            fontSize = 13.5.sp,
+                                            fontWeight = FontWeight.SemiBold,
+                                            color = if (hudShowResScale) MiuixTheme.colorScheme.primary else MiuixTheme.colorScheme.onSurfaceVariantSummary
                                         )
                                     }
                                 )

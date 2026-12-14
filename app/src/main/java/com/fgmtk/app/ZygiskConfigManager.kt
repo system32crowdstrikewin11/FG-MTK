@@ -118,7 +118,7 @@ object ZygiskConfigManager {
                     "split" -> split = (v == "1")
                     "minfps" -> minFps = v.toIntOrNull()?.coerceIn(10, 60) ?: 22
                     "maxfps" -> maxFps = v.toIntOrNull()?.coerceIn(45, 240) ?: 105
-                    "upscale" -> upscale = if (v == "sgsr1") "sgsr1" else "off"
+                    "upscale" -> upscale = if (v in listOf("sgsr1", "fsr4lite")) v else "off"
                     "outres" -> outRes = if (v in listOf("native", "game", "1080p", "900p")) v else "native"
                     "swapimgs" -> swapImgs = if (v in listOf("auto", "8", "6", "4", "app")) v else "auto"
                 }

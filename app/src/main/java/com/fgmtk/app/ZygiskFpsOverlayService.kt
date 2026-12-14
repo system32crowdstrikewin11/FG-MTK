@@ -29,6 +29,9 @@ class ZygiskFpsOverlayService : Service() {
     companion object {
         private const val CHANNEL_ID = "fgmtk_zygisk_hud"
         private const val NOTIF_ID = 4202
+        const val PREFS_NAME = "fgmtk_overlay_prefs"
+        const val KEY_SHOW_RES_SCALE = "show_res_scale"
+        const val ACTION_REFRESH_PREFS = "com.fgmtk.app.REFRESH_OVERLAY_PREFS"
         @Volatile
         var isRunning: Boolean = false
             private set
@@ -38,7 +41,9 @@ class ZygiskFpsOverlayService : Service() {
     private var rootView: LinearLayout? = null
     private var lineTop: TextView? = null
     private var lineBot: TextView? = null
+    private var lineRes: TextView? = null
     private var dotView: View? = null
+    @Volatile private var showResScale: Boolean = true
     private var lp: WindowManager.LayoutParams? = null
 
     private val mainHandler = Handler(Looper.getMainLooper())
@@ -59,9 +64,15 @@ class ZygiskFpsOverlayService : Service() {
 
     override fun onBind(intent: Intent?): IBinder? = null
 
+    private fun loadOverlayPrefs() {
+        showResScale = getSharedPreferences(PREFS_NAME, MODE_PRIVATE)
+            .getBoolean(KEY_SHOW_RES_SCALE, true)
+    }
+
     override fun onCreate() {
         super.onCreate()
         isRunning = true
+        loadOverlayPrefs()
         wm = getSystemService(WINDOW_SERVICE) as WindowManager
         startForegroundNotif()
         createOverlayPill()
@@ -69,7 +80,13 @@ class ZygiskFpsOverlayService : Service() {
         startLogcatReader()
     }
 
-    override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int = START_STICKY
+    override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        loadOverlayPrefs()
+        mainHandler.post {
+            lineRes?.visibility = if (showResScale) View.VISIBLE else View.GONE
+        }
+        return START_STICKY
+    }
 
     override fun onDestroy() {
         isRunning = false
@@ -155,8 +172,18 @@ class ZygiskFpsOverlayService : Service() {
         }
         lineBot = botTv
 
+        val resTv = TextView(this).apply {
+            text = "RES · Waiting for swapchain"
+            setTextColor(Color.parseColor("#7DD3FC"))
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 9.5f)
+            typeface = Typeface.MONOSPACE
+            visibility = if (showResScale) View.VISIBLE else View.GONE
+        }
+        lineRes = resTv
+
         container.addView(headerRow)
         container.addView(botTv)
+        container.addView(resTv)
 
         val params = WindowManager.LayoutParams(
             WindowManager.LayoutParams.WRAP_CONTENT,
@@ -206,6 +233,33 @@ class ZygiskFpsOverlayService : Service() {
         setDotColor("#8E8E93")
         lineTop?.text = "FG-MTK · IDLE"
         lineBot?.text = "Waiting for hooked Vulkan/GL app"
+        lineRes?.text = "RES · Waiting for swapchain"
+    }
+
+    private fun buildResQualityLine(inRes: String, outRes: String, upTag: String): String {
+        if (outRes.isEmpty()) return ""
+        val effIn = if (inRes.isNotEmpty()) inRes else outRes
+        val inParts = effIn.split('x')
+        val outParts = outRes.split('x')
+        val inW = inParts.getOrNull(0)?.toIntOrNull() ?: 0
+        val outW = outParts.getOrNull(0)?.toIntOrNull() ?: 0
+        val ratio = if (inW > 0 && outW > 0) outW.toFloat() / inW.toFloat() else 1f
+        val qual = when {
+            ratio >= 2.40f -> "Ultra Perf"
+            ratio >= 1.85f -> "Performance"
+            ratio >= 1.55f -> "Balanced"
+            ratio >= 1.30f -> "Quality"
+            ratio > 1.04f  -> "Ultra Quality"
+            else           -> "Native"
+        }
+        val upLabel = when {
+            upTag.equals("fsr4lite", ignoreCase = true) || upTag.equals("FSR4", ignoreCase = true) -> "FSR 4.1 Lite"
+            upTag.equals("sgsr1", ignoreCase = true) -> "SGSR1"
+            upTag.equals("off", ignoreCase = true) -> if (ratio > 1.04f) "Scale" else "Native"
+            else -> upTag
+        }
+        val suffix = if (upLabel == "Native") "Native" else "$upLabel ($qual)"
+        return "$effIn --> ${outRes}p · $suffix"
     }
 
     private fun applyStatLine(raw: String) {
@@ -253,10 +307,18 @@ class ZygiskFpsOverlayService : Service() {
             } else {
                 if (why.isNotEmpty() && why != "ok") "BYPASS:$why" else "BYPASS"
             }
+            val showScale = showResScale
             lineBot?.text = String.format(
                 "%s · T%.0f%s",
-                stateStr, target, if (res.isNotEmpty()) " · $res" else ""
+                stateStr, target, if (!showScale && res.isNotEmpty()) " · $res" else ""
             )
+            val resLine = buildResQualityLine(inRes, rawRes, upTag)
+            if (showScale && resLine.isNotEmpty()) {
+                lineRes?.visibility = View.VISIBLE
+                lineRes?.text = resLine
+            } else {
+                lineRes?.visibility = View.GONE
+            }
         }
     }
 

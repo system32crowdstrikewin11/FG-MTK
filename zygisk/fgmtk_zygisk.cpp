@@ -49,6 +49,7 @@
 
 #include "fgmtk_flags.h"
 #include "sgsr1.spv.h"
+#include "fgmtk_fsr4_vk.hpp"
 #include "fgmtk_ipc.hpp"
 #include "zygisk.hpp"
 
@@ -373,8 +374,68 @@ public:
         return resp.status == 0;
     }
 
+    bool initFsr4(FgInitFsr4Resp& outInfo) {
+        if (!ensureConnected() || !g_ahb.init()) return false;
+        std::lock_guard<std::mutex> lk(mtx_);
+        if (cfd_ < 0) return false;
+        fsr4Ready_ = false;
+        FgIpcHdr hdr{FGMTK_IPC_MAGIC, FG_OP_INIT_FSR4, 0u};
+        FgInitFsr4Resp resp{};
+        if (!fgSendAll(cfd_, &hdr, sizeof(hdr)) || !fgRecvAll(cfd_, &resp, sizeof(resp)) || resp.status != 0) {
+            LOGW("fgmtkd FG_OP_INIT_FSR4 failed (status=%d)", resp.status);
+            return false;
+        }
+        outInfo = resp;
+        LOGI("fgmtkd FSR 4.1.2 Lite S8 MDLA ready | %ux%ux16 | compile=%.2f ms",
+             resp.inW, resp.inH, resp.compileMs);
+        return true;
+    }
+
+    bool registerFsr4Slot(uint32_t slotIdx, AHardwareBuffer* scratchAhb, uint32_t inOff, uint32_t outOff) {
+        std::lock_guard<std::mutex> lk(mtx_);
+        if (cfd_ < 0 || !scratchAhb) return false;
+        FgIpcHdr hdr{FGMTK_IPC_MAGIC, FG_OP_REG_FSR4_SLOT, sizeof(FgRegFsr4SlotReq)};
+        FgRegFsr4SlotReq req{slotIdx, inOff, outOff};
+        int32_t status = -1;
+        if (!fgSendAll(cfd_, &hdr, sizeof(hdr)) || !fgSendAll(cfd_, &req, sizeof(req)) ||
+            g_ahb.sendHandle(scratchAhb, cfd_) != 0 ||
+            !fgRecvAll(cfd_, &status, sizeof(status)) || status != 0) {
+            LOGW("fgmtkd FG_OP_REG_FSR4_SLOT(%u) failed (status=%d)", slotIdx, status);
+            return false;
+        }
+        return true;
+    }
+
+    void setFsr4Ready(bool v) {
+        std::lock_guard<std::mutex> lk(mtx_);
+        fsr4Ready_ = v;
+    }
+
+    bool runFsr4(uint32_t slotIdx, float* outMs) {
+        std::lock_guard<std::mutex> lk(mtx_);
+        if (cfd_ < 0 || !fsr4Ready_) return false;
+        if (timedFd_ != cfd_) {
+            timeval tv{0, 500000};
+            setsockopt(cfd_, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+            setsockopt(cfd_, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
+            timedFd_ = cfd_;
+        }
+        FgIpcHdr hdr{FGMTK_IPC_MAGIC, FG_OP_RUN_FSR4, sizeof(FgRunNpuReq)};
+        FgRunNpuReq req{slotIdx};
+        FgRunNpuResp resp{-1, 0.0f};
+        if (!fgSendAll(cfd_, &hdr, sizeof(hdr)) || !fgSendAll(cfd_, &req, sizeof(req)) ||
+            !fgRecvAll(cfd_, &resp, sizeof(resp))) {
+            LOGW("fgmtkd FG_OP_RUN_FSR4 IPC error");
+            fsr4Ready_ = false;
+            return false;
+        }
+        if (outMs) *outMs = resp.npuMs;
+        return resp.status == 0;
+    }
+
     bool isReady() const { return ready_; }
     bool isPureNpuReady() const { return pureNpuReady_; }
+    bool isFsr4Ready() const { return fsr4Ready_; }
 
 private:
     bool regBufLocked(uint32_t kind, uint32_t slot, uint32_t w, uint32_t h, AHardwareBuffer* ahb) {
@@ -392,6 +453,7 @@ private:
         timedFd_ = -1;
         ready_ = false;
         pureNpuReady_ = false;
+        fsr4Ready_ = false;
     }
 
     std::mutex mtx_;
@@ -399,6 +461,7 @@ private:
     int timedFd_ = -1;
     bool ready_ = false;
     bool pureNpuReady_ = false;
+    bool fsr4Ready_ = false;
     bool failedConnect_ = false;
 };
 
@@ -766,6 +829,14 @@ struct VkSwapState {
     VkDescriptorSet wpSet[kSlots]{};
 
     // In-process Qualcomm SGSR v1 compute pipeline
+    bool fsr4Ready = false;
+    fgmtk_fsr4::FgFsr4Vulkan fsr4Vk;
+    VkCommandBuffer cmdFsr4Pre[kSlots]{VK_NULL_HANDLE, VK_NULL_HANDLE, VK_NULL_HANDLE};
+    VkFence fenceFsr4Pre[kSlots]{VK_NULL_HANDLE, VK_NULL_HANDLE, VK_NULL_HANDLE};
+    bool fsr4NeedReset = true;
+    int lastFsr4OutSlot = -1;
+    bool lastFsr4WasReal = false;
+
     bool sgsrReady = false;
     VkImage sgsrOutImg = VK_NULL_HANDLE;
     VkDeviceMemory sgsrOutMem = VK_NULL_HANDLE;
@@ -1033,7 +1104,49 @@ static void vkSwapWorkerLoop(VkSwapState* sw) {
             VkCommandBuffer cmdOut = sw->cmdCopyOut[cur.cSlot];
             VkFence fOut = sw->fenceOut[cur.cSlot];
             uint32_t outGen = 0u;
-            bool needRealRender = (g_cfg.upscale == "sgsr1" || g_cfg.splitWipe) && (cur.realIdx < sw->swapFbs.size());
+            bool needRealRender = (g_cfg.upscale == "sgsr1" || sw->fsr4Ready || g_cfg.splitWipe) && (cur.realIdx < sw->swapFbs.size());
+            bool fsr4Ok = false;
+            if (sw->fsr4Ready && cur.realIdx < sw->images.size()) {
+                if (sw->lastFsr4OutSlot >= 0) {
+                    uint32_t ls = static_cast<uint32_t>(sw->lastFsr4OutSlot);
+                    if (sw->lastFsr4WasReal) {
+                        if (sw->fenceRealSubmitted[ls]) {
+                            d->waitForFences(d->device, 1, &sw->fenceReal[ls], VK_TRUE, 2'000'000'000ULL);
+                            sw->fenceRealSubmitted[ls] = false;
+                        }
+                    } else {
+                        waitOutFence(ls);
+                    }
+                }
+                VkCommandBuffer cmdPre = sw->cmdFsr4Pre[cur.cSlot];
+                VkFence fPre = sw->fenceFsr4Pre[cur.cSlot];
+                d->resetFences(d->device, 1, &fPre);
+                d->resetCommandBuffer(cmdPre, 0);
+                d->beginCommandBuffer(cmdPre, &bi);
+                sw->fsr4Vk.recordPrepass(cmdPre, cur.cSlot, cur.qFam,
+                                         sw->inView[cur.cSlot], VK_NULL_HANDLE,
+                                         sw->inExtent.width, sw->inExtent.height,
+                                         0.0f, 0.0f, sw->fsr4NeedReset);
+                sw->fsr4NeedReset = false;
+                d->endCommandBuffer(cmdPre);
+
+                VkSubmitInfo subPre{VK_STRUCTURE_TYPE_SUBMIT_INFO};
+                subPre.commandBufferCount = 1u;
+                subPre.pCommandBuffers = &cmdPre;
+                VkResult rPre = VK_ERROR_DEVICE_LOST;
+                {
+                    std::lock_guard<std::mutex> qlk(*cur.queueMtx);
+                    rPre = d->queueSubmit(cur.queue, 1, &subPre, fPre);
+                }
+                if (rPre == VK_SUCCESS &&
+                    d->waitForFences(d->device, 1, &fPre, VK_TRUE, 500'000'000ULL) == VK_SUCCESS) {
+                    float fsr4Ms = 0.0f;
+                    if (g_npu.runFsr4(cur.cSlot, &fsr4Ms)) {
+                        fsr4Ok = true;
+                        if (sCnt == 0u) stepMs = fsr4Ms;
+                    }
+                }
+            }
 
             if (sCnt > 0u && cur.synthIdx < sw->swapFbs.size()) {
                 waitOutFence(cur.cSlot);
@@ -1094,7 +1207,7 @@ static void vkSwapWorkerLoop(VkSwapState* sw) {
                     d->cmdSetScissor(cmdOut, 0, 1, &sc);
 
                     uint32_t wFlags = (passReal || !stepOk) ? FG_FLAG_PASSTHROUGH_T1 : FG_FLAG_USE_NPU_FLOW;
-                    if (g_cfg.upscale == "sgsr1") wFlags |= (1u << 3u);
+                    if (g_cfg.upscale == "sgsr1" || g_cfg.upscale == "fsr4lite") wFlags |= (1u << 3u);
                     if (g_cfg.splitWipe) wFlags |= FG_FLAG_SPLIT_WIPE;
                     if (sw->directOutSrgb) wFlags |= FG_FLAG_OUT_SRGB;
 
@@ -1115,7 +1228,15 @@ static void vkSwapWorkerLoop(VkSwapState* sw) {
                     emitDirectPass(cur.synthIdx2, 2.0f / 3.0f, false);
                 }
                 if (needRealRender) {
-                    emitDirectPass(cur.realIdx, 1.0f, true);
+                    if (sw->fsr4Ready && fsr4Ok) {
+                        sw->fsr4Vk.recordPostpassAndBlit(cmdOut, cur.cSlot, cur.qFam,
+                                                         sw->inView[cur.cSlot],
+                                                         sw->images[cur.realIdx], sw->extent,
+                                                         VK_IMAGE_LAYOUT_UNDEFINED,
+                                                         VK_IMAGE_LAYOUT_PRESENT_SRC_KHR);
+                    } else {
+                        emitDirectPass(cur.realIdx, 1.0f, true);
+                    }
                 }
                 d->endCommandBuffer(cmdOut);
 
@@ -1147,6 +1268,10 @@ static void vkSwapWorkerLoop(VkSwapState* sw) {
                         {
                             std::lock_guard<std::mutex> flk(sw->slotFenceMtx[cur.cSlot]);
                             sw->fenceOutSubmitted[cur.cSlot] = true;
+                        }
+                        if (sw->fsr4Ready && fsr4Ok) {
+                            sw->lastFsr4OutSlot = static_cast<int>(cur.cSlot);
+                            sw->lastFsr4WasReal = false;
                         }
                         if (directFifo1to1) {
                             bool targetIs120 = (g_cfg.preset == "60to120" || g_cfg.preset == "40to120");
@@ -1261,25 +1386,33 @@ static void vkSwapWorkerLoop(VkSwapState* sw) {
                     d->resetFences(d->device, 1, &fReal);
                     d->resetCommandBuffer(cmdReal, 0);
                     d->beginCommandBuffer(cmdReal, &bi);
-                    VkRenderPassBeginInfo rpbi{VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO};
-                    rpbi.renderPass = sw->directRp;
-                    rpbi.framebuffer = sw->swapFbs[cur.realIdx];
-                    rpbi.renderArea = {{0, 0}, sw->extent};
-                    d->cmdBeginRenderPass(cmdReal, &rpbi, VK_SUBPASS_CONTENTS_INLINE);
-                    VkViewport vp{0.0f, 0.0f, static_cast<float>(sw->extent.width), static_cast<float>(sw->extent.height), 0.0f, 1.0f};
-                    VkRect2D sc{{0, 0}, sw->extent};
-                    d->cmdSetViewport(cmdReal, 0, 1, &vp);
-                    d->cmdSetScissor(cmdReal, 0, 1, &sc);
-                    uint32_t rFlags = FG_FLAG_PASSTHROUGH_T1 | ((g_cfg.upscale == "sgsr1") ? (1u << 3u) : 0u);
-                    if (g_cfg.splitWipe) rFlags |= FG_FLAG_SPLIT_WIPE;
-                    if (sw->directOutSrgb) rFlags |= FG_FLAG_OUT_SRGB;
-                    VkWarpPC rpc{sw->inExtent.width, sw->inExtent.height, sw->extent.width, sw->extent.height,
-                                 sw->npuFlowW, sw->npuFlowH, (g_cfg.upscale == "sgsr1") ? g_cfg.sharpness : 0.0f, rFlags, 1.0f};
-                    d->cmdBindPipeline(cmdReal, VK_PIPELINE_BIND_POINT_GRAPHICS, sw->wpPipe);
-                    d->cmdBindDescriptorSets(cmdReal, VK_PIPELINE_BIND_POINT_GRAPHICS, sw->wpPl, 0, 1, &sw->wpSet[cur.cSlot], 0, nullptr);
-                    d->cmdPushConstants(cmdReal, sw->wpPl, VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof(rpc), &rpc);
-                    d->cmdDraw(cmdReal, 3, 1, 0, 0);
-                    d->cmdEndRenderPass(cmdReal);
+                    if (sw->fsr4Ready && fsr4Ok) {
+                        sw->fsr4Vk.recordPostpassAndBlit(cmdReal, cur.cSlot, cur.qFam,
+                                                         sw->inView[cur.cSlot],
+                                                         sw->images[cur.realIdx], sw->extent,
+                                                         VK_IMAGE_LAYOUT_UNDEFINED,
+                                                         VK_IMAGE_LAYOUT_PRESENT_SRC_KHR);
+                    } else {
+                        VkRenderPassBeginInfo rpbi{VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO};
+                        rpbi.renderPass = sw->directRp;
+                        rpbi.framebuffer = sw->swapFbs[cur.realIdx];
+                        rpbi.renderArea = {{0, 0}, sw->extent};
+                        d->cmdBeginRenderPass(cmdReal, &rpbi, VK_SUBPASS_CONTENTS_INLINE);
+                        VkViewport vp{0.0f, 0.0f, static_cast<float>(sw->extent.width), static_cast<float>(sw->extent.height), 0.0f, 1.0f};
+                        VkRect2D sc{{0, 0}, sw->extent};
+                        d->cmdSetViewport(cmdReal, 0, 1, &vp);
+                        d->cmdSetScissor(cmdReal, 0, 1, &sc);
+                        uint32_t rFlags = FG_FLAG_PASSTHROUGH_T1 | ((g_cfg.upscale == "sgsr1" || g_cfg.upscale == "fsr4lite") ? (1u << 3u) : 0u);
+                        if (g_cfg.splitWipe) rFlags |= FG_FLAG_SPLIT_WIPE;
+                        if (sw->directOutSrgb) rFlags |= FG_FLAG_OUT_SRGB;
+                        VkWarpPC rpc{sw->inExtent.width, sw->inExtent.height, sw->extent.width, sw->extent.height,
+                                     sw->npuFlowW, sw->npuFlowH, (g_cfg.upscale == "sgsr1" || g_cfg.upscale == "fsr4lite") ? g_cfg.sharpness : 0.0f, rFlags, 1.0f};
+                        d->cmdBindPipeline(cmdReal, VK_PIPELINE_BIND_POINT_GRAPHICS, sw->wpPipe);
+                        d->cmdBindDescriptorSets(cmdReal, VK_PIPELINE_BIND_POINT_GRAPHICS, sw->wpPl, 0, 1, &sw->wpSet[cur.cSlot], 0, nullptr);
+                        d->cmdPushConstants(cmdReal, sw->wpPl, VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof(rpc), &rpc);
+                        d->cmdDraw(cmdReal, 3, 1, 0, 0);
+                        d->cmdEndRenderPass(cmdReal);
+                    }
                     d->endCommandBuffer(cmdReal);
 
                     VkSubmitInfo subReal{VK_STRUCTURE_TYPE_SUBMIT_INFO};
@@ -1291,6 +1424,10 @@ static void vkSwapWorkerLoop(VkSwapState* sw) {
                     if (d->queueSubmit(cur.queue, 1, &subReal, fReal) == VK_SUCCESS) {
                         sw->fenceRealSubmitted[cur.cSlot] = true;
                         realWait = true;
+                        if (sw->fsr4Ready && fsr4Ok) {
+                            sw->lastFsr4OutSlot = static_cast<int>(cur.cSlot);
+                            sw->lastFsr4WasReal = true;
+                        }
                     }
                 }
                 VkPresentInfoKHR piR{VK_STRUCTURE_TYPE_PRESENT_INFO_KHR};
@@ -1308,7 +1445,7 @@ static void vkSwapWorkerLoop(VkSwapState* sw) {
             const char* npuEng = (outGen == 2u) ? "NPU-3X" : "NPU-2X";
             recordTelemetryMulti("Vulkan", outGen, stepMs, sw->extent.width, sw->extent.height,
                                  outGen > 0u ? "ok" : why, sw->inExtent.width, sw->inExtent.height,
-                                 (g_cfg.upscale == "sgsr1") ? "SGSR1" : "off", npuEng);
+                                 sw->fsr4Ready ? "FSR4" : ((g_cfg.upscale == "sgsr1") ? "SGSR1" : "off"), npuEng);
         } else {
             // Legacy fgmtkd fallback path
             if (cur.hasSynthSlot && cur.synthIdx < sw->images.size()) {
@@ -1670,6 +1807,16 @@ static void destroySwapPipe(VkSwapState* sw) {
         killBuf(sw->npuLow[i]);
         killBuf(sw->npuFlow[i]);
     }
+    sw->fsr4Vk.destroy();
+    for (uint32_t i = 0; i < VkSwapState::kSlots; ++i) {
+        if (sw->fenceFsr4Pre[i] && d->destroyFence) d->destroyFence(d->device, sw->fenceFsr4Pre[i], nullptr);
+        sw->fenceFsr4Pre[i] = VK_NULL_HANDLE;
+        sw->cmdFsr4Pre[i] = VK_NULL_HANDLE;
+    }
+    sw->fsr4Ready = false;
+    sw->fsr4NeedReset = true;
+    sw->lastFsr4OutSlot = -1;
+    sw->lastFsr4WasReal = false;
     sw->directNpuReady = false;
     sw->directOutSrgb = false;
     if (sw->cmdPoolIn && d->destroyCommandPool) d->destroyCommandPool(d->device, sw->cmdPoolIn, nullptr);
@@ -2006,6 +2153,79 @@ static bool initDirectNpuPipe(VkSwapState* sw, uint32_t qFamily) {
 
     g_npu.setPureNpuReady(true);
     sw->directNpuReady = true;
+    sw->fsr4Ready = false;
+    sw->fsr4NeedReset = true;
+    sw->lastFsr4OutSlot = -1;
+    if (g_cfg.upscale == "fsr4lite" && sw->canTransfer) {
+        fgmtk_fsr4::Fsr4VkApi fa{};
+        fa.device = d->device;
+        fa.memProps = d->memProps;
+        fa.hasForeignQueue = d->hasForeignQueue;
+        fa.createImage = d->createImage;
+        fa.destroyImage = d->destroyImage;
+        fa.getImageMemReq = d->getImageMemoryRequirements;
+        fa.bindImageMemory = d->bindImageMemory;
+        fa.createImageView = d->createImageView;
+        fa.destroyImageView = d->destroyImageView;
+        fa.createBuffer = d->createBuffer;
+        fa.destroyBuffer = d->destroyBuffer;
+        fa.getBufferMemReq = d->getBufferMemoryRequirements;
+        fa.bindBufferMemory = d->bindBufferMemory;
+        fa.allocateMemory = d->allocateMemory;
+        fa.freeMemory = d->freeMemory;
+        fa.mapMemory = d->mapMemory;
+        fa.unmapMemory = d->unmapMemory;
+        fa.createSampler = d->createSampler;
+        fa.destroySampler = d->destroySampler;
+        fa.createShaderModule = d->createShaderModule;
+        fa.destroyShaderModule = d->destroyShaderModule;
+        fa.createDescriptorSetLayout = d->createDescriptorSetLayout;
+        fa.destroyDescriptorSetLayout = d->destroyDescriptorSetLayout;
+        fa.createPipelineLayout = d->createPipelineLayout;
+        fa.destroyPipelineLayout = d->destroyPipelineLayout;
+        fa.createComputePipelines = d->createComputePipelines;
+        fa.destroyPipeline = d->destroyPipeline;
+        fa.createDescriptorPool = d->createDescriptorPool;
+        fa.destroyDescriptorPool = d->destroyDescriptorPool;
+        fa.allocateDescriptorSets = d->allocateDescriptorSets;
+        fa.updateDescriptorSets = d->updateDescriptorSets;
+        fa.cmdBindPipeline = d->cmdBindPipeline;
+        fa.cmdBindDescriptorSets = d->cmdBindDescriptorSets;
+        fa.cmdDispatch = d->cmdDispatch;
+        fa.cmdPipelineBarrier = d->cmdPipelineBarrier;
+        fa.cmdClearColorImage = d->cmdClearColorImage;
+        fa.cmdBlitImage = d->cmdBlitImage;
+        fa.getAhbProps = d->getAhbProps;
+        fa.ahbAlloc = g_ahb.allocate;
+        fa.ahbRelease = g_ahb.release;
+
+        FgInitFsr4Resp fInfo{};
+        VkCommandBufferAllocateInfo caiPre{VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO, nullptr, sw->cmdPoolOut, VK_COMMAND_BUFFER_LEVEL_PRIMARY, VkSwapState::kSlots};
+        VkFenceCreateInfo fciPre{VK_STRUCTURE_TYPE_FENCE_CREATE_INFO, nullptr, 0};
+        bool preOk = (d->allocateCommandBuffers(d->device, &caiPre, sw->cmdFsr4Pre) == VK_SUCCESS);
+        for (uint32_t i = 0; preOk && i < VkSwapState::kSlots; ++i) {
+            if (d->createFence(d->device, &fciPre, nullptr, &sw->fenceFsr4Pre[i]) != VK_SUCCESS) preOk = false;
+        }
+        if (preOk && sw->fsr4Vk.init(fa) && g_npu.initFsr4(fInfo)) {
+            bool slotsOk = true;
+            for (uint32_t i = 0; i < VkSwapState::kSlots; ++i) {
+                if (!g_npu.registerFsr4Slot(i, sw->fsr4Vk.scratchAhb(i), 0u, fInfo.outOffset)) {
+                    slotsOk = false;
+                    break;
+                }
+            }
+            if (slotsOk) {
+                g_npu.setFsr4Ready(true);
+                sw->fsr4Ready = true;
+                LOGI("FSR 4.1.2 Lite (MDLA 5.0 S8 + Mali-G615 0000/0009/0013) READY (%ux%u -> %ux%u)",
+                     sw->inExtent.width, sw->inExtent.height, sw->extent.width, sw->extent.height);
+            }
+        }
+        if (!sw->fsr4Ready) {
+            sw->fsr4Vk.destroy();
+            LOGW("FSR 4.1.2 Lite init fell back to SGSR1/direct warp");
+        }
+    }
     sw->directOutSrgb = sw->useCopy && (sw->format == VK_FORMAT_R8G8B8A8_SRGB);
     sw->workerStop = false;
     sw->workerBusy = false;
@@ -2481,7 +2701,59 @@ static VKAPI_ATTR VkResult VKAPI_CALL hook_vkCreateDevice(
             VkDeviceCreateInfo modCi = *pCreateInfo;
             modCi.enabledExtensionCount = static_cast<uint32_t>(exts.size());
             modCi.ppEnabledExtensionNames = exts.data();
-            res = g_real_createDevice(physDev, &modCi, pAllocator, pDevice);
+            if (g_cfg.upscale == "fsr4lite") {
+                std::vector<const char*> fsrExts = exts;
+                auto addFsrExt = [&](const char* e) {
+                    if (availExts.count(e) && !enabledSet.count(e)) fsrExts.push_back(e);
+                };
+                addFsrExt("VK_KHR_shader_float16_int8");
+                addFsrExt("VK_KHR_8bit_storage");
+                addFsrExt("VK_KHR_16bit_storage");
+                addFsrExt("VK_KHR_shader_integer_dot_product");
+
+                bool hasF2 = false, hasV12 = false, hasV13 = false, hasF16I8 = false, has8Bit = false, hasDot = false;
+                for (const auto* n = static_cast<const VkBaseInStructure*>(pCreateInfo->pNext); n; n = n->pNext) {
+                    if (n->sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2) hasF2 = true;
+                    else if (n->sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES) hasV12 = true;
+                    else if (n->sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES) hasV13 = true;
+                    else if (n->sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_FLOAT16_INT8_FEATURES) hasF16I8 = true;
+                    else if (n->sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_8BIT_STORAGE_FEATURES) has8Bit = true;
+                    else if (n->sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_INTEGER_DOT_PRODUCT_FEATURES) hasDot = true;
+                }
+                VkDeviceCreateInfo fsrCi = modCi;
+                fsrCi.enabledExtensionCount = static_cast<uint32_t>(fsrExts.size());
+                fsrCi.ppEnabledExtensionNames = fsrExts.data();
+
+                VkPhysicalDeviceFeatures localFeats{};
+                if (!hasF2) {
+                    if (pCreateInfo->pEnabledFeatures) localFeats = *pCreateInfo->pEnabledFeatures;
+                    localFeats.shaderStorageImageWriteWithoutFormat = VK_TRUE;
+                    fsrCi.pEnabledFeatures = &localFeats;
+                }
+                VkPhysicalDeviceShaderFloat16Int8Features f16i8{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_FLOAT16_INT8_FEATURES};
+                f16i8.shaderFloat16 = VK_TRUE;
+                f16i8.shaderInt8 = VK_TRUE;
+                VkPhysicalDevice8BitStorageFeatures s8bit{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_8BIT_STORAGE_FEATURES};
+                s8bit.storageBuffer8BitAccess = VK_TRUE;
+                VkPhysicalDeviceShaderIntegerDotProductFeatures dotf{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_INTEGER_DOT_PRODUCT_FEATURES};
+                dotf.shaderIntegerDotProduct = VK_TRUE;
+
+                const void* chain = fsrCi.pNext;
+                if (!hasV12 && !hasF16I8 && availExts.count("VK_KHR_shader_float16_int8")) {
+                    f16i8.pNext = const_cast<void*>(chain); chain = &f16i8;
+                }
+                if (!hasV12 && !has8Bit && availExts.count("VK_KHR_8bit_storage")) {
+                    s8bit.pNext = const_cast<void*>(chain); chain = &s8bit;
+                }
+                if (!hasV13 && !hasDot && availExts.count("VK_KHR_shader_integer_dot_product")) {
+                    dotf.pNext = const_cast<void*>(chain); chain = &dotf;
+                }
+                fsrCi.pNext = chain;
+                res = g_real_createDevice(physDev, &fsrCi, pAllocator, pDevice);
+            }
+            if (res != VK_SUCCESS) {
+                res = g_real_createDevice(physDev, &modCi, pAllocator, pDevice);
+            }
             if (res == VK_SUCCESS) {
                 addedAhb = true;
                 addedForeign = enabledSet.count(VK_EXT_QUEUE_FAMILY_FOREIGN_EXTENSION_NAME) > 0;
@@ -2793,7 +3065,7 @@ static VKAPI_ATTR VkResult VKAPI_CALL hook_vkCreateSwapchainKHR(
             modCi.minImageCount = wantCnt;
         }
         if (g_cfg.forcePresentMode) modCi.presentMode = g_cfg.forcedPresentMode;
-        if (g_cfg.upscale == "sgsr1" && g_cfg.outRes != "game" && haveCaps &&
+        if ((g_cfg.upscale == "sgsr1" || g_cfg.upscale == "fsr4lite") && g_cfg.outRes != "game" && haveCaps &&
             caps.currentExtent.width != 0xFFFFFFFFu && caps.currentExtent.height != 0xFFFFFFFFu) {
             VkExtent2D target = caps.currentExtent;
             uint32_t capLong = (g_cfg.outRes == "1080p") ? 1920u : (g_cfg.outRes == "900p" ? 1600u : 0u);
@@ -2987,7 +3259,7 @@ static VKAPI_ATTR VkResult VKAPI_CALL hook_vkQueuePresentKHR(VkQueue queue, cons
         initSwapPipe(sw, qFam);
     }
     if (!sw->pipeReady) {
-        recordTelemetry("Vulkan", false, 0.0f, sw->extent.width, sw->extent.height, g_lastFailReason, sw->inExtent.width, sw->inExtent.height, ((sw->sgsrReady || (sw->directNpuReady && g_cfg.upscale == "sgsr1")) ? "SGSR1" : "off"));
+        recordTelemetry("Vulkan", false, 0.0f, sw->extent.width, sw->extent.height, g_lastFailReason, sw->inExtent.width, sw->inExtent.height, (sw->fsr4Ready ? "FSR4" : ((sw->sgsrReady || (sw->directNpuReady && g_cfg.upscale == "sgsr1")) ? "SGSR1" : "off")));
         return passthrough();
     }
 
@@ -3366,7 +3638,7 @@ static VKAPI_ATTR VkResult VKAPI_CALL hook_vkQueuePresentKHR(VkQueue queue, cons
         subRes = d->queueSubmit(queue, 1, &subIn, fIn);
     }
     if (subRes != VK_SUCCESS) {
-        recordTelemetry("Vulkan", false, 0.0f, sw->extent.width, sw->extent.height, "sub_fail", sw->inExtent.width, sw->inExtent.height, ((sw->sgsrReady || (sw->directNpuReady && g_cfg.upscale == "sgsr1")) ? "SGSR1" : "off"));
+        recordTelemetry("Vulkan", false, 0.0f, sw->extent.width, sw->extent.height, "sub_fail", sw->inExtent.width, sw->inExtent.height, (sw->fsr4Ready ? "FSR4" : ((sw->sgsrReady || (sw->directNpuReady && g_cfg.upscale == "sgsr1")) ? "SGSR1" : "off")));
         return passthrough();
     }
     sw->fenceInSubmitted[cSlot].store(true, std::memory_order_release);
