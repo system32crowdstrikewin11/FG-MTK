@@ -1140,7 +1140,27 @@ static void vkSwapWorkerLoop(VkSwapState* sw) {
                             sw->fenceOutSubmitted[cur.cSlot] = true;
                         }
                         if (directFifo1to1) {
+                            bool hwPace = d->hasDisplayTiming && (slotStepNs > (sw->refreshNs * 112LL) / 100LL);
+                            int64_t tPres = hwPace ? monoNowNs() : 0;
+                            int64_t stepNs = std::clamp<int64_t>(slotStepNs, sw->refreshNs, 22'000'000LL);
+                            int64_t marginNs = sw->refreshNs / 2LL;
+                            int64_t t0Ideal = tPres;
+                            if (hwPace) {
+                                t0Ideal = (sw->paceAnchorNs > 0) ? (sw->paceAnchorNs + stepNs) : tPres;
+                                if (t0Ideal < tPres || t0Ideal > tPres + stepNs * 2LL) t0Ideal = tPres;
+                                else if (t0Ideal > tPres + sw->refreshNs) t0Ideal = tPres + sw->refreshNs;
+                            }
+                            int64_t t0Des = (hwPace && t0Ideal - marginNs > tPres) ? (t0Ideal - marginNs) : 0;
+                            int64_t t1Ideal = t0Ideal + stepNs;
+                            int64_t t1Des = (hwPace && t1Ideal - marginNs > tPres) ? (t1Ideal - marginNs) : 0;
+                            int64_t tRIdeal = (has2 ? t1Ideal : t0Ideal) + stepNs;
+                            int64_t tRDes = (hwPace && tRIdeal - marginNs > tPres) ? (tRIdeal - marginNs) : 0;
+                            sw->paceAnchorNs = hwPace ? tRIdeal : 0;
+
+                            VkPresentTimeGOOGLE pt0{sw->nextPresentId++, static_cast<uint64_t>(t0Des)};
+                            VkPresentTimesInfoGOOGLE pti0{VK_STRUCTURE_TYPE_PRESENT_TIMES_INFO_GOOGLE, nullptr, 1, &pt0};
                             VkPresentInfoKHR piS0{VK_STRUCTURE_TYPE_PRESENT_INFO_KHR};
+                            if (hwPace && t0Des > 0) piS0.pNext = &pti0;
                             piS0.waitSemaphoreCount = 1u;
                             piS0.pWaitSemaphores = &sw->semSynthDone[cur.cSlot];
                             piS0.swapchainCount = 1u;
@@ -1151,7 +1171,10 @@ static void vkSwapWorkerLoop(VkSwapState* sw) {
                                 spRes = cur.realPresent(cur.queue, &piS0);
                             }
                             if (has2) {
+                                VkPresentTimeGOOGLE pt1{sw->nextPresentId++, static_cast<uint64_t>(t1Des)};
+                                VkPresentTimesInfoGOOGLE pti1{VK_STRUCTURE_TYPE_PRESENT_TIMES_INFO_GOOGLE, nullptr, 1, &pt1};
                                 VkPresentInfoKHR piS1{VK_STRUCTURE_TYPE_PRESENT_INFO_KHR};
+                                if (hwPace && t1Des > 0) piS1.pNext = &pti1;
                                 piS1.waitSemaphoreCount = 1u;
                                 piS1.pWaitSemaphores = &sw->semSynthDone2[cur.cSlot];
                                 piS1.swapchainCount = 1u;
@@ -1160,7 +1183,10 @@ static void vkSwapWorkerLoop(VkSwapState* sw) {
                                 std::lock_guard<std::mutex> qlk(*cur.queueMtx);
                                 cur.realPresent(cur.queue, &piS1);
                             }
+                            VkPresentTimeGOOGLE ptR{sw->nextPresentId++, static_cast<uint64_t>(tRDes)};
+                            VkPresentTimesInfoGOOGLE ptiR{VK_STRUCTURE_TYPE_PRESENT_TIMES_INFO_GOOGLE, nullptr, 1, &ptR};
                             VkPresentInfoKHR piR{VK_STRUCTURE_TYPE_PRESENT_INFO_KHR};
+                            if (hwPace && tRDes > 0) piR.pNext = &ptiR;
                             piR.waitSemaphoreCount = 1u;
                             piR.pWaitSemaphores = &sw->semRealDone[cur.cSlot];
                             piR.swapchainCount = 1u;
@@ -3342,8 +3368,8 @@ static VKAPI_ATTR VkResult VKAPI_CALL hook_vkQueuePresentKHR(VkQueue queue, cons
                 sw->fenceOutSubmitted[cSlot] = false;
             }
         }
-        uint64_t acq0Ns = (g_cfg.swapImgs != "auto") ? 4'000'000ULL : 11'000'000ULL;
-        uint64_t acq1Ns = (g_cfg.swapImgs != "auto") ? 2'000'000ULL : 11'000'000ULL;
+        uint64_t acq0Ns = (g_cfg.swapImgs != "auto") ? 9'500'000ULL : 11'000'000ULL;
+        uint64_t acq1Ns = (g_cfg.swapImgs != "auto") ? 9'500'000ULL : 11'000'000ULL;
         VkResult acq = d->acquireNextImage(
             d->device, sw->handle, acq0Ns, sw->semSynthAcq[cSlot], VK_NULL_HANDLE, &synthIdx);
         if ((acq == VK_SUCCESS || acq == VK_SUBOPTIMAL_KHR) &&
