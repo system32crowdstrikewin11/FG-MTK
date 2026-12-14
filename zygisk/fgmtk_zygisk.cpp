@@ -2881,6 +2881,7 @@ static VKAPI_ATTR void VKAPI_CALL hook_vkDestroySwapchainKHR(
 }
 
 static PFN_vkAcquireNextImageKHR g_real_acquireNextImage = nullptr;
+static std::atomic<uint32_t> g_compatAcqRecov{0};
 
 static VKAPI_ATTR VkResult VKAPI_CALL hook_vkAcquireNextImageKHR(
     VkDevice device, VkSwapchainKHR swapchain, uint64_t timeout,
@@ -2929,6 +2930,7 @@ static VKAPI_ATTR VkResult VKAPI_CALL hook_vkAcquireNextImageKHR(
         res = realFn(device, swapchain, timeout, semaphore, fence, pImageIndex);
     }
     if (res == VK_SUCCESS || res == VK_SUBOPTIMAL_KHR) {
+        g_compatAcqRecov.fetch_add(1, std::memory_order_relaxed);
         static int64_t s_lastLogNs = 0;
         int64_t now = monoNowNs();
         if (now - s_lastLogNs > 5'000'000'000LL) {
@@ -3206,12 +3208,13 @@ static VKAPI_ATTR VkResult VKAPI_CALL hook_vkQueuePresentKHR(VkQueue queue, cons
         });
     }
 
-    // Drift-free input cadence cap (skip on auto and on native 1:1 60->120 FIFO)
+    // Drift-free input cadence cap (skip on auto, 60->120 FIFO, and 40->120 120Hz FIFO)
     int64_t tNow = nowNs();
+    int64_t tCapStart = tNow;
     bool fifoNativeHalf = (sw->presentMode == VK_PRESENT_MODE_FIFO_KHR) &&
                           (g_cfg.targetInputNs > 0) &&
-                          (g_cfg.preset != "40to120") &&
-                          (g_cfg.targetInputNs <= (sw->refreshNs * 215LL) / 100LL);
+                          (((g_cfg.preset != "40to120") && (g_cfg.targetInputNs <= (sw->refreshNs * 215LL) / 100LL)) ||
+                           ((g_cfg.preset == "40to120") && (sw->refreshNs <= 10'500'000LL)));
     if (g_cfg.targetInputNs > 0 && !fifoNativeHalf && sw->lastCapNs > 0) {
         int64_t targetNs = sw->lastCapNs + g_cfg.targetInputNs;
         int64_t rem = targetNs - tNow;
@@ -3226,6 +3229,7 @@ static VKAPI_ATTR VkResult VKAPI_CALL hook_vkQueuePresentKHR(VkQueue queue, cons
         sw->lastCapNs = tNow;
     }
 
+    int64_t perfCapNs = nowNs() - tCapStart;
     if (sw->lastFrameNs > 0) {
         int64_t dt = std::clamp<int64_t>(tNow - sw->lastFrameNs, 6'000'000LL, 45'000'000LL);
         sw->smoothedDtNs = (sw->smoothedDtNs * 4LL + dt) / 5LL;
@@ -3262,6 +3266,7 @@ static VKAPI_ATTR VkResult VKAPI_CALL hook_vkQueuePresentKHR(VkQueue queue, cons
         }
     }
 
+    int64_t tWaitStart = nowNs();
     {
         std::unique_lock<std::mutex> wlk(sw->workerMtx);
         sw->workerCv.wait_for(wlk, std::chrono::milliseconds(500), [&]() {
@@ -3277,6 +3282,7 @@ static VKAPI_ATTR VkResult VKAPI_CALL hook_vkQueuePresentKHR(VkQueue queue, cons
         d->waitForFences(d->device, 1, &fIn, VK_TRUE, 2'000'000'000ULL);
         sw->fenceInSubmitted[cSlot].store(false, std::memory_order_release);
     }
+    int64_t perfWaitNs = nowNs() - tWaitStart;
     d->resetFences(d->device, 1, &fIn);
     d->resetCommandBuffer(cmdIn, 0);
     VkCommandBufferBeginInfo bi{
@@ -3371,6 +3377,7 @@ static VKAPI_ATTR VkResult VKAPI_CALL hook_vkQueuePresentKHR(VkQueue queue, cons
     uint32_t synthCnt = 0u;
 
     // Pre-acquire 1 (2x) or 2 (3x) synth swapchain slots on game render thread
+    int64_t tAcqStart = nowNs();
     if (wantSynth >= 1u) {
         {
             std::lock_guard<std::mutex> flk(sw->slotFenceMtx[cSlot]);
@@ -3402,6 +3409,23 @@ static VKAPI_ATTR VkResult VKAPI_CALL hook_vkQueuePresentKHR(VkQueue queue, cons
                 LOGW("Pre-acquire synthIdx failed: acq=%d synthIdx=%u realIdx=%u imgs=%zu",
                      static_cast<int>(acq), synthIdx, realIdx, sw->images.size());
             }
+        }
+    }
+
+    int64_t perfAcqNs = nowNs() - tAcqStart;
+    if (g_cfg.swapImgs != "auto") {
+        static int64_t s_pWinNs = 0;
+        static int64_t s_capSum = 0, s_waitSum = 0, s_acqSum = 0;
+        static uint32_t s_pFrames = 0;
+        s_capSum += perfCapNs; s_waitSum += perfWaitNs; s_acqSum += perfAcqNs; s_pFrames++;
+        int64_t tLog = nowNs();
+        if (s_pWinNs == 0) s_pWinNs = tLog;
+        if (tLog - s_pWinNs >= 2'000'000'000LL && s_pFrames > 0) {
+            uint32_t rec = g_compatAcqRecov.exchange(0, std::memory_order_relaxed);
+            double inv = 1.0 / (static_cast<double>(s_pFrames) * 1e6);
+            LOGI("FGMTK_PERF: frames=%u cap=%.2fms wait=%.2fms acq=%.2fms recov=%u synth=%u/%u",
+                 s_pFrames, s_capSum * inv, s_waitSum * inv, s_acqSum * inv, rec, synthCnt, wantSynth);
+            s_capSum = s_waitSum = s_acqSum = 0; s_pFrames = 0; s_pWinNs = tLog;
         }
     }
 
