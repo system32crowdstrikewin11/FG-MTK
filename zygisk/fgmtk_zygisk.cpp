@@ -2829,6 +2829,58 @@ static VKAPI_ATTR void VKAPI_CALL hook_vkDestroySwapchainKHR(
     if (realFn) realFn(device, swapchain, pAllocator);
 }
 
+static PFN_vkAcquireNextImageKHR g_real_acquireNextImage = nullptr;
+
+static VKAPI_ATTR VkResult VKAPI_CALL hook_vkAcquireNextImageKHR(
+    VkDevice device, VkSwapchainKHR swapchain, uint64_t timeout,
+    VkSemaphore semaphore, VkFence fence, uint32_t* pImageIndex) {
+    PFN_vkAcquireNextImageKHR realFn = g_real_acquireNextImage;
+    {
+        std::lock_guard<std::mutex> lk(g_vkMtx);
+        auto dit = g_vkDevs.find(device);
+        if (dit != g_vkDevs.end() && dit->second->acquireNextImage) {
+            realFn = dit->second->acquireNextImage;
+        }
+    }
+    if (!realFn || realFn == hook_vkAcquireNextImageKHR) return VK_ERROR_INITIALIZATION_FAILED;
+
+    VkResult res = realFn(device, swapchain, timeout, semaphore, fence, pImageIndex);
+    if ((res != VK_TIMEOUT && res != VK_NOT_READY) || g_cfg.swapImgs == "auto" || !allowVulkan()) {
+        return res;
+    }
+
+    // Compat mode (swapimgs != auto): drain async worker & retry when BufferQueue returns -38 (VK_TIMEOUT)
+    for (int attempt = 0; attempt < 40 && (res == VK_TIMEOUT || res == VK_NOT_READY); ++attempt) {
+        VkSwapState* sw = nullptr;
+        {
+            std::lock_guard<std::mutex> lk(g_vkMtx);
+            auto sit = g_vkSwaps.find(swapchain);
+            if (sit != g_vkSwaps.end()) sw = sit->second.get();
+        }
+        bool waitedWorker = false;
+        if (sw) {
+            std::unique_lock<std::mutex> wlk(sw->workerMtx);
+            if (sw->workerBusy) {
+                sw->workerCv.wait_for(wlk, std::chrono::milliseconds(25), [&]() { return !sw->workerBusy; });
+                waitedWorker = true;
+            }
+        }
+        if (!waitedWorker) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(2));
+        }
+        res = realFn(device, swapchain, timeout, semaphore, fence, pImageIndex);
+    }
+    if (res == VK_SUCCESS || res == VK_SUBOPTIMAL_KHR) {
+        static int64_t s_lastLogNs = 0;
+        int64_t now = monoNowNs();
+        if (now - s_lastLogNs > 5'000'000'000LL) {
+            s_lastLogNs = now;
+            LOGI("Compat vkAcquireNextImageKHR recovered from VK_TIMEOUT");
+        }
+    }
+    return res;
+}
+
 static VKAPI_ATTR VkResult VKAPI_CALL hook_vkQueuePresentKHR(VkQueue queue, const VkPresentInfoKHR* pPresentInfo) {
     VkDevState* d = nullptr;
     VkSwapState* sw = nullptr;
@@ -3321,6 +3373,7 @@ static VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL hook_vkGetDeviceProcAddr(VkDevic
     if (std::strcmp(pName, "vkCreateSwapchainKHR") == 0)  { g_real_createSwapchain = reinterpret_cast<PFN_vkCreateSwapchainKHR>(fn); return reinterpret_cast<PFN_vkVoidFunction>(hook_vkCreateSwapchainKHR); }
     if (std::strcmp(pName, "vkDestroySwapchainKHR") == 0) { g_real_destroySwapchain = reinterpret_cast<PFN_vkDestroySwapchainKHR>(fn); return reinterpret_cast<PFN_vkVoidFunction>(hook_vkDestroySwapchainKHR); }
     if (std::strcmp(pName, "vkQueuePresentKHR") == 0)     { g_real_queuePresent = reinterpret_cast<PFN_vkQueuePresentKHR>(fn); return reinterpret_cast<PFN_vkVoidFunction>(hook_vkQueuePresentKHR); }
+    if (std::strcmp(pName, "vkAcquireNextImageKHR") == 0) { g_real_acquireNextImage = reinterpret_cast<PFN_vkAcquireNextImageKHR>(fn); return reinterpret_cast<PFN_vkVoidFunction>(hook_vkAcquireNextImageKHR); }
     return fn;
 }
 
@@ -3354,6 +3407,7 @@ static VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL hook_vkGetInstanceProcAddr(VkIns
     if (std::strcmp(pName, "vkCreateSwapchainKHR") == 0)  { g_real_createSwapchain = reinterpret_cast<PFN_vkCreateSwapchainKHR>(fn); return reinterpret_cast<PFN_vkVoidFunction>(hook_vkCreateSwapchainKHR); }
     if (std::strcmp(pName, "vkDestroySwapchainKHR") == 0) { g_real_destroySwapchain = reinterpret_cast<PFN_vkDestroySwapchainKHR>(fn); return reinterpret_cast<PFN_vkVoidFunction>(hook_vkDestroySwapchainKHR); }
     if (std::strcmp(pName, "vkQueuePresentKHR") == 0)     { g_real_queuePresent = reinterpret_cast<PFN_vkQueuePresentKHR>(fn); return reinterpret_cast<PFN_vkVoidFunction>(hook_vkQueuePresentKHR); }
+    if (std::strcmp(pName, "vkAcquireNextImageKHR") == 0) { g_real_acquireNextImage = reinterpret_cast<PFN_vkAcquireNextImageKHR>(fn); return reinterpret_cast<PFN_vkVoidFunction>(hook_vkAcquireNextImageKHR); }
     return fn;
 }
 
@@ -4044,6 +4098,7 @@ static void* hook_dlsym(void* handle, const char* symbol) {
     if (std::strcmp(symbol, "ANativeWindow_setFrameRateWithChangeStrategy") == 0) { g_real_anwSetFrameRateStrat = reinterpret_cast<PfnAnwSetFrameRateStrat>(real); return reinterpret_cast<void*>(hook_ANativeWindow_setFrameRateWithChangeStrategy); }
     if (std::strcmp(symbol, "vkDestroySwapchainKHR") == 0) { g_real_destroySwapchain = reinterpret_cast<PFN_vkDestroySwapchainKHR>(real); return reinterpret_cast<void*>(hook_vkDestroySwapchainKHR); }
     if (std::strcmp(symbol, "vkQueuePresentKHR") == 0)     { g_real_queuePresent = reinterpret_cast<PFN_vkQueuePresentKHR>(real); return reinterpret_cast<void*>(hook_vkQueuePresentKHR); }
+    if (std::strcmp(symbol, "vkAcquireNextImageKHR") == 0) { g_real_acquireNextImage = reinterpret_cast<PFN_vkAcquireNextImageKHR>(real); return reinterpret_cast<void*>(hook_vkAcquireNextImageKHR); }
     if (std::strcmp(symbol, "eglSwapBuffers") == 0)        { g_real_eglSwapBuffers = reinterpret_cast<PfnEglSwapBuffers>(real); return reinterpret_cast<void*>(hook_eglSwapBuffers); }
     if (std::strcmp(symbol, "eglGetProcAddress") == 0)     { g_real_eglGetProcAddress = reinterpret_cast<PfnEglGetProcAddress>(real); return reinterpret_cast<void*>(hook_eglGetProcAddress); }
     return real;
@@ -4194,6 +4249,7 @@ static int patchAppModulesCb(struct dl_phdr_info* info, size_t, void*) {
         {"ANativeWindow_setFrameRateWithChangeStrategy", reinterpret_cast<void*>(hook_ANativeWindow_setFrameRateWithChangeStrategy), reinterpret_cast<void**>(&g_real_anwSetFrameRateStrat)},
         {"vkDestroySwapchainKHR", reinterpret_cast<void*>(hook_vkDestroySwapchainKHR),reinterpret_cast<void**>(&g_real_destroySwapchain)},
         {"vkQueuePresentKHR",     reinterpret_cast<void*>(hook_vkQueuePresentKHR),    reinterpret_cast<void**>(&g_real_queuePresent)},
+        {"vkAcquireNextImageKHR", reinterpret_cast<void*>(hook_vkAcquireNextImageKHR), reinterpret_cast<void**>(&g_real_acquireNextImage)},
         {"eglSwapBuffers",        reinterpret_cast<void*>(hook_eglSwapBuffers),       reinterpret_cast<void**>(&g_real_eglSwapBuffers)},
         {"eglGetProcAddress",     reinterpret_cast<void*>(hook_eglGetProcAddress),    reinterpret_cast<void**>(&g_real_eglGetProcAddress)},
     };
