@@ -92,6 +92,7 @@ struct FgConfig {
     bool splitWipe = false;
     std::string upscale = "off"; // off | sgsr1
     std::string outRes = "native"; // native | game | 1080p | 900p
+    std::string swapImgs = "auto"; // auto (9) | 8 | 6 | 4 | app
     float minFps = 22.0f;
     float maxFps = 105.0f;
 };
@@ -137,6 +138,8 @@ static void parseConfigString(const std::string& raw, FgConfig& c) {
             c.upscale = v;
         } else if (k == "outres") {
             c.outRes = v;
+        } else if (k == "swapimgs") {
+            c.swapImgs = v;
         } else if (k == "minfps") {
             c.minFps = std::clamp(std::strtof(v.c_str(), nullptr), 10.0f, 60.0f);
         } else if (k == "maxfps") {
@@ -2729,9 +2732,15 @@ static VKAPI_ATTR VkResult VKAPI_CALL hook_vkCreateSwapchainKHR(
         if (!haveCaps || (caps.supportedUsageFlags & VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT)) {
             modCi.imageUsage |= VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT;
         }
-        uint32_t wantCnt = std::max<uint32_t>(modCi.minImageCount, 9u);
-        if (haveCaps && caps.maxImageCount > 0) wantCnt = std::min(wantCnt, caps.maxImageCount);
-        modCi.minImageCount = wantCnt;
+        if (g_cfg.swapImgs != "app") {
+            uint32_t targetImgs = 9u;
+            if (g_cfg.swapImgs == "8") targetImgs = 8u;
+            else if (g_cfg.swapImgs == "6") targetImgs = 6u;
+            else if (g_cfg.swapImgs == "4") targetImgs = 4u;
+            uint32_t wantCnt = std::max<uint32_t>(modCi.minImageCount, targetImgs);
+            if (haveCaps && caps.maxImageCount > 0) wantCnt = std::min(wantCnt, caps.maxImageCount);
+            modCi.minImageCount = wantCnt;
+        }
         if (g_cfg.forcePresentMode) modCi.presentMode = g_cfg.forcedPresentMode;
         if (g_cfg.upscale == "sgsr1" && g_cfg.outRes != "game" && haveCaps &&
             caps.currentExtent.width != 0xFFFFFFFFu && caps.currentExtent.height != 0xFFFFFFFFu) {

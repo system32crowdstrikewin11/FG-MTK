@@ -395,6 +395,18 @@ class MainActivity : ComponentActivity() {
                         }
                         val curOutResIdx = outResValues.indexOf(editorCfg.outRes).coerceAtLeast(0)
 
+                        val swapImgsValues = listOf("auto", "8", "6", "4", "app")
+                        val swapImgsOptions = remember {
+                            listOf(
+                                DropdownOption("Off (Default 9)", "Standard 9-image pool for async FG"),
+                                DropdownOption("Compat Cap 8", "Limit swapchain to 8 images (fixes fixed-array games)"),
+                                DropdownOption("Compat Cap 6", "Limit swapchain to 6 images"),
+                                DropdownOption("Compat Cap 4", "Limit swapchain to 4 images"),
+                                DropdownOption("App Default", "Do not modify game minImageCount (safest compat)")
+                            )
+                        }
+                        val curSwapImgsIdx = swapImgsValues.indexOf(editorCfg.swapImgs).coerceAtLeast(0)
+
                         SmallTitle(text = "In-Process Frame Gen (ReZygisk)")
                         Card(
                             modifier = Modifier
@@ -574,6 +586,16 @@ class MainActivity : ComponentActivity() {
                                 onClick = {
                                     openMenu(sharpOptions, curSharpIdx) { idx ->
                                         editorCfg = editorCfg.copy(sharpen = sharpVals[idx])
+                                    }
+                                }
+                            )
+                            HyperDropdownRow(
+                                title = "Swapchain Compat",
+                                value = swapImgsOptions[curSwapImgsIdx].title,
+                                summary = "Fixes VK_INCOMPLETE crashes in fixed-array engines (GTA V)",
+                                onClick = {
+                                    openMenu(swapImgsOptions, curSwapImgsIdx) { idx ->
+                                        editorCfg = editorCfg.copy(swapImgs = swapImgsValues[idx])
                                     }
                                 }
                             )
