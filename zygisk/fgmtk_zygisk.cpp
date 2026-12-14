@@ -13,6 +13,7 @@
 #include <sys/mman.h>
 #include <sys/resource.h>
 #include <sys/socket.h>
+#include <sys/time.h>
 #include <sys/stat.h>
 #include <sys/un.h>
 #include <sys/wait.h>
@@ -352,6 +353,12 @@ public:
     bool runNpu(uint32_t slotIdx, float* outMs) {
         std::lock_guard<std::mutex> lk(mtx_);
         if (cfd_ < 0 || !pureNpuReady_) return false;
+        if (timedFd_ != cfd_) {
+            timeval tv{0, 500000};
+            setsockopt(cfd_, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+            setsockopt(cfd_, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
+            timedFd_ = cfd_;
+        }
         FgIpcHdr hdr{FGMTK_IPC_MAGIC, FG_OP_RUN_NPU, sizeof(FgRunNpuReq)};
         FgRunNpuReq req{slotIdx};
         FgRunNpuResp resp{-1, 0.0f};
@@ -382,12 +389,14 @@ private:
 
     void closeConnLocked() {
         if (cfd_ >= 0) { close(cfd_); cfd_ = -1; }
+        timedFd_ = -1;
         ready_ = false;
         pureNpuReady_ = false;
     }
 
     std::mutex mtx_;
     int cfd_ = -1;
+    int timedFd_ = -1;
     bool ready_ = false;
     bool pureNpuReady_ = false;
     bool failedConnect_ = false;
@@ -973,7 +982,7 @@ static void vkSwapWorkerLoop(VkSwapState* sw) {
         {
             std::unique_lock<std::mutex> lk(sw->workerMtx);
             sw->workerCv.wait(lk, [&]() { return !sw->jobQueue.empty() || sw->workerStop; });
-            if (sw->workerStop && sw->jobQueue.empty()) break;
+            if (sw->workerStop) break;
             cur = sw->jobQueue.front();
             sw->jobQueue.pop_front();
             sw->workerBusy = true;
@@ -1140,7 +1149,8 @@ static void vkSwapWorkerLoop(VkSwapState* sw) {
                             sw->fenceOutSubmitted[cur.cSlot] = true;
                         }
                         if (directFifo1to1) {
-                            bool hwPace = d->hasDisplayTiming && (slotStepNs > (sw->refreshNs * 112LL) / 100LL);
+                            bool targetIs120 = (g_cfg.preset == "60to120" || g_cfg.preset == "40to120");
+                            bool hwPace = !targetIs120 && d->hasDisplayTiming && (slotStepNs > (sw->refreshNs * 112LL) / 100LL);
                             int64_t tPres = hwPace ? monoNowNs() : 0;
                             int64_t stepNs = std::clamp<int64_t>(slotStepNs, sw->refreshNs, 22'000'000LL);
                             int64_t marginNs = sw->refreshNs / 2LL;
@@ -1554,6 +1564,15 @@ static bool createAhbVkImage(VkDevState* d, uint32_t w, uint32_t h, VkImageUsage
 
 static void destroySwapPipe(VkSwapState* sw) {
     if (!sw) return;
+    if (sw->workerThread.joinable()) {
+        {
+            std::lock_guard<std::mutex> lk(sw->workerMtx);
+            sw->workerStop = true;
+            sw->jobQueue.clear();
+        }
+        sw->workerCv.notify_all();
+        sw->workerThread.join();
+    }
     if (sw->amdPaceThread.joinable()) {
         {
             std::lock_guard<std::mutex> lk(sw->amdPaceMtx);
@@ -1562,14 +1581,6 @@ static void destroySwapPipe(VkSwapState* sw) {
         }
         sw->amdPaceCv.notify_all();
         sw->amdPaceThread.join();
-    }
-    if (sw->workerThread.joinable()) {
-        {
-            std::lock_guard<std::mutex> lk(sw->workerMtx);
-            sw->workerStop = true;
-        }
-        sw->workerCv.notify_all();
-        sw->workerThread.join();
     }
     if (!sw->dev) return;
     VkDevState* d = sw->dev;
