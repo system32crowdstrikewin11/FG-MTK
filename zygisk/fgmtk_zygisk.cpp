@@ -1124,7 +1124,7 @@ static void vkSwapWorkerLoop(VkSwapState* sw) {
 
                 int64_t slotStepNs = cur.effDtNs / static_cast<int64_t>(actualCnt + 1u);
                 bool directFifo1to1 = (sw->presentMode == VK_PRESENT_MODE_FIFO_KHR) &&
-                                      (slotStepNs <= (sw->refreshNs * 118LL) / 100LL);
+                                      ((g_cfg.swapImgs != "auto") || (slotStepNs <= (sw->refreshNs * 118LL) / 100LL));
 
                 VkResult subRes = VK_ERROR_DEVICE_LOST;
                 VkResult spRes = VK_ERROR_DEVICE_LOST;
@@ -2862,6 +2862,13 @@ static VKAPI_ATTR VkResult VKAPI_CALL hook_vkAcquireNextImageKHR(
             std::unique_lock<std::mutex> wlk(sw->workerMtx);
             if (sw->workerBusy) {
                 sw->workerCv.wait_for(wlk, std::chrono::milliseconds(25), [&]() { return !sw->workerBusy; });
+                waitedWorker = true;
+            }
+        }
+        if (!waitedWorker && sw) {
+            std::unique_lock<std::mutex> plk(sw->amdPaceMtx);
+            if (!sw->amdPaceQ.empty() || sw->amdPaceBusy) {
+                sw->amdPaceCv.wait_for(plk, std::chrono::milliseconds(15));
                 waitedWorker = true;
             }
         }
