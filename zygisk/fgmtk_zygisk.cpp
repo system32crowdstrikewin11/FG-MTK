@@ -1322,7 +1322,10 @@ static void vkSwapWorkerLoop(VkSwapState* sw) {
                 cur.realPresent(cur.queue, &piR);
             }
 
-            const char* npuEng = (outGen == 2u) ? "NPU-3X" : "NPU-2X";
+            char npuEng[16];
+            uint32_t effMult = (outGen > 0u) ? (outGen + 1u)
+                             : (g_cfg.customMult >= 2u ? g_cfg.customMult : ((g_cfg.preset == "40to120") ? 3u : 2u));
+            std::snprintf(npuEng, sizeof(npuEng), "NPU-%uX", effMult);
             recordTelemetryMulti("Vulkan", outGen, stepMs, sw->extent.width, sw->extent.height,
                                  outGen > 0u ? "ok" : why, sw->inExtent.width, sw->inExtent.height,
                                  (g_cfg.upscale == "sgsr1") ? "SGSR1" : "off", npuEng);

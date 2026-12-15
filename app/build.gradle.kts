@@ -30,8 +30,8 @@ android {
         applicationId = "com.fgmtk.app"
         minSdk = 31
         targetSdk = 36
-        versionCode = 130
-        versionName = "1.3.0"
+        versionCode = 140
+        versionName = "1.4.0"
 
         ndk {
             abiFilters += "arm64-v8a"
