@@ -13,7 +13,7 @@ data class AppTargetConfig(
     val enabled: Boolean = true,
     val api: String = "auto",      // vulkan | opengl | auto | custom .so
     val backend: String = "npu",     // gpu | npu
-    val preset: String = "60to120",  // 60to120 | 45to90 | 40to120 | 30to60 | auto
+    val preset: String = "60to120",  // 60to120 | 45to90 | 40to120 | 30to60 | auto120 | auto | 4x..16x
     val present: String = "fifo",    // fifo | mailbox | app
     val sharpen: Float = 0.25f,
     val split: Boolean = false,

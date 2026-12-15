@@ -87,6 +87,8 @@ struct FgConfig {
     std::string backend = "npu";
     std::string preset = "60to120";
     int64_t targetInputNs = 16'666'667LL;
+    uint32_t customMult = 0u;
+    bool strict120Cap = false;
     bool forcePresentMode = true;
     VkPresentModeKHR forcedPresentMode = VK_PRESENT_MODE_FIFO_KHR;
     float sharpness = 0.25f;
@@ -116,11 +118,22 @@ static void parseConfigString(const std::string& raw, FgConfig& c) {
         else if (k == "backend") c.backend = v;
         else if (k == "preset") {
             c.preset = v;
+            c.customMult = 0u;
+            c.strict120Cap = (v == "auto120");
             if (v == "60to120")      c.targetInputNs = 16'666'667LL;
             else if (v == "45to90")  c.targetInputNs = 22'222'222LL;
             else if (v == "40to120") c.targetInputNs = 25'000'000LL;
             else if (v == "30to60")  c.targetInputNs = 33'333'333LL;
-            else                     c.targetInputNs = 0;
+            else {
+                c.targetInputNs = 0;
+                if (v.size() >= 2 && (v.back() == 'x' || v.back() == 'X')) {
+                    char* endp = nullptr;
+                    long m = std::strtol(v.c_str(), &endp, 10);
+                    if (endp && (*endp == 'x' || *endp == 'X') && m >= 2 && m <= 16) {
+                        c.customMult = static_cast<uint32_t>(m);
+                    }
+                }
+            }
         } else if (k == "present") {
             if (v == "fifo") {
                 c.forcePresentMode = true;
@@ -201,10 +214,10 @@ static void recordTelemetryMulti(const char* apiName, uint32_t genCount, float s
         double baseFps = static_cast<double>(s_base) / sec;
         double genFps  = static_cast<double>(s_gen) / sec;
         double outFps  = baseFps + genFps;
-        double mult = (g_cfg.preset == "40to120") ? 3.0 : 2.0;
+        double mult = (g_cfg.customMult >= 2u) ? static_cast<double>(g_cfg.customMult) : ((g_cfg.preset == "40to120") ? 3.0 : 2.0);
         double targetFps = (g_cfg.targetInputNs > 0)
             ? ((mult * 1e9) / static_cast<double>(g_cfg.targetInputNs))
-            : 120.0;
+            : (g_cfg.strict120Cap ? 120.0 : (g_cfg.customMult >= 2u ? std::clamp(baseFps * mult, 120.0, 999.0) : static_cast<double>(g_cfg.maxFps)));
         double avgMs = (s_msCnt > 0) ? (s_msSum / s_msCnt) : 0.0;
         const char* eng = (engOverride && *engOverride) ? engOverride : ((g_cfg.backend == "gpu") ? "AMD-OF" : "NPU");
         uint32_t effInW = (inW > 0) ? inW : w;
@@ -696,6 +709,7 @@ struct VkSwapJob {
     uint32_t synthCnt = 0;
     uint32_t synthIdx2 = UINT32_MAX;
     int64_t effDtNs = 16'666'667LL;
+    uint32_t synthIdxN[15]{UINT32_MAX,UINT32_MAX,UINT32_MAX,UINT32_MAX,UINT32_MAX,UINT32_MAX,UINT32_MAX,UINT32_MAX,UINT32_MAX,UINT32_MAX,UINT32_MAX,UINT32_MAX,UINT32_MAX,UINT32_MAX,UINT32_MAX};
 };
 
 struct VkSwapState {
@@ -725,10 +739,13 @@ struct VkSwapState {
     VkFence fenceOut[kSlots]{VK_NULL_HANDLE, VK_NULL_HANDLE, VK_NULL_HANDLE};
     bool fenceOutSubmitted[kSlots]{false, false, false};
     std::mutex slotFenceMtx[kSlots];
+    static constexpr uint32_t kMaxSynth = 15u;
     VkSemaphore semSynthAcq[kSlots]{VK_NULL_HANDLE, VK_NULL_HANDLE, VK_NULL_HANDLE};
     VkSemaphore semSynthAcq2[kSlots]{VK_NULL_HANDLE, VK_NULL_HANDLE, VK_NULL_HANDLE};
     VkSemaphore semSynthDone[kSlots]{VK_NULL_HANDLE, VK_NULL_HANDLE, VK_NULL_HANDLE};
     VkSemaphore semSynthDone2[kSlots]{VK_NULL_HANDLE, VK_NULL_HANDLE, VK_NULL_HANDLE};
+    VkSemaphore semSynthAcqN[kSlots][kMaxSynth]{};
+    VkSemaphore semSynthDoneN[kSlots][kMaxSynth]{};
     bool npuUse3x = false;
 
     VkAhbImage inImg[kSlots]{};
@@ -811,8 +828,8 @@ struct VkSwapState {
         PFN_vkQueuePresentKHR realPresent = nullptr;
         VkFence fence = VK_NULL_HANDLE;
         uint32_t count = 0;
-        uint32_t imgIdx[2]{0, 0};
-        VkSemaphore waitSem[2]{VK_NULL_HANDLE, VK_NULL_HANDLE};
+        uint32_t imgIdx[16]{};
+        VkSemaphore waitSem[16]{};
         int64_t stepNs = 0;
     };
     bool amdReady = false;
@@ -1108,20 +1125,33 @@ static void vkSwapWorkerLoop(VkSwapState* sw) {
                     d->cmdEndRenderPass(cmdOut);
                 };
 
-                bool has2 = (sCnt == 2u) && (cur.synthIdx2 < sw->swapFbs.size());
-                uint32_t actualCnt = has2 ? 2u : 1u;
-                emitDirectPass(cur.synthIdx, has2 ? (1.0f / 3.0f) : 0.5f, false);
-                if (has2) {
-                    emitDirectPass(cur.synthIdx2, 2.0f / 3.0f, false);
+                uint32_t actualCnt = 0u;
+                uint32_t validIdx[VkSwapState::kMaxSynth]{};
+                for (uint32_t k = 0u; k < std::min<uint32_t>(sCnt, VkSwapState::kMaxSynth); ++k) {
+                    uint32_t idx = (k == 0u && cur.synthIdxN[0] == UINT32_MAX) ? cur.synthIdx : cur.synthIdxN[k];
+                    if (idx < sw->swapFbs.size()) validIdx[actualCnt++] = idx;
+                }
+                if (actualCnt == 0u && cur.synthIdx < sw->swapFbs.size()) {
+                    validIdx[actualCnt++] = cur.synthIdx;
+                }
+                for (uint32_t k = 0u; k < actualCnt; ++k) {
+                    float tVal = static_cast<float>(k + 1u) / static_cast<float>(actualCnt + 1u);
+                    emitDirectPass(validIdx[k], tVal, false);
                 }
                 if (needRealRender) {
                     emitDirectPass(cur.realIdx, 1.0f, true);
                 }
                 d->endCommandBuffer(cmdOut);
 
-                VkSemaphore waitSems[2] = { sw->semSynthAcq[cur.cSlot], sw->semSynthAcq2[cur.cSlot] };
-                VkPipelineStageFlags waitStages[2] = { VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT, VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT };
-                VkSemaphore sigSems[3] = { sw->semRealDone[cur.cSlot], sw->semSynthDone[cur.cSlot], sw->semSynthDone2[cur.cSlot] };
+                VkSemaphore waitSems[VkSwapState::kMaxSynth]{};
+                VkPipelineStageFlags waitStages[VkSwapState::kMaxSynth]{};
+                VkSemaphore sigSems[1u + VkSwapState::kMaxSynth]{};
+                sigSems[0] = sw->semRealDone[cur.cSlot];
+                for (uint32_t k = 0u; k < actualCnt; ++k) {
+                    waitSems[k] = sw->semSynthAcqN[cur.cSlot][k];
+                    waitStages[k] = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT;
+                    sigSems[1u + k] = sw->semSynthDoneN[cur.cSlot][k];
+                }
 
                 VkSubmitInfo subOut{VK_STRUCTURE_TYPE_SUBMIT_INFO};
                 subOut.waitSemaphoreCount = actualCnt;
@@ -1149,50 +1179,38 @@ static void vkSwapWorkerLoop(VkSwapState* sw) {
                             sw->fenceOutSubmitted[cur.cSlot] = true;
                         }
                         if (directFifo1to1) {
-                            bool targetIs120 = (g_cfg.preset == "60to120" || g_cfg.preset == "40to120");
+                            bool targetIs120 = (g_cfg.preset == "60to120" || g_cfg.preset == "40to120" || g_cfg.strict120Cap);
                             bool hwPace = !targetIs120 && d->hasDisplayTiming && (slotStepNs > (sw->refreshNs * 112LL) / 100LL);
                             int64_t tPres = hwPace ? monoNowNs() : 0;
-                            int64_t stepNs = std::clamp<int64_t>(slotStepNs, sw->refreshNs, 22'000'000LL);
+                            int64_t stepNs = std::clamp<int64_t>(slotStepNs, sw->refreshNs, 62'500'000LL);
                             int64_t marginNs = sw->refreshNs / 2LL;
-                            int64_t t0Ideal = tPres;
+                            int64_t tIdeal = tPres;
                             if (hwPace) {
-                                t0Ideal = (sw->paceAnchorNs > 0) ? (sw->paceAnchorNs + stepNs) : tPres;
-                                if (t0Ideal < tPres || t0Ideal > tPres + stepNs * 2LL) t0Ideal = tPres;
-                                else if (t0Ideal > tPres + sw->refreshNs) t0Ideal = tPres + sw->refreshNs;
+                                tIdeal = (sw->paceAnchorNs > 0) ? (sw->paceAnchorNs + stepNs) : tPres;
+                                if (tIdeal < tPres || tIdeal > tPres + stepNs * 2LL) tIdeal = tPres;
+                                else if (tIdeal > tPres + sw->refreshNs) tIdeal = tPres + sw->refreshNs;
                             }
-                            int64_t t0Des = (hwPace && t0Ideal - marginNs > tPres) ? (t0Ideal - marginNs) : 0;
-                            int64_t t1Ideal = t0Ideal + stepNs;
-                            int64_t t1Des = (hwPace && t1Ideal - marginNs > tPres) ? (t1Ideal - marginNs) : 0;
-                            int64_t tRIdeal = (has2 ? t1Ideal : t0Ideal) + stepNs;
-                            int64_t tRDes = (hwPace && tRIdeal - marginNs > tPres) ? (tRIdeal - marginNs) : 0;
-                            sw->paceAnchorNs = hwPace ? tRIdeal : 0;
-
-                            VkPresentTimeGOOGLE pt0{sw->nextPresentId++, static_cast<uint64_t>(t0Des)};
-                            VkPresentTimesInfoGOOGLE pti0{VK_STRUCTURE_TYPE_PRESENT_TIMES_INFO_GOOGLE, nullptr, 1, &pt0};
-                            VkPresentInfoKHR piS0{VK_STRUCTURE_TYPE_PRESENT_INFO_KHR};
-                            if (hwPace && t0Des > 0) piS0.pNext = &pti0;
-                            piS0.waitSemaphoreCount = 1u;
-                            piS0.pWaitSemaphores = &sw->semSynthDone[cur.cSlot];
-                            piS0.swapchainCount = 1u;
-                            piS0.pSwapchains = &sw->handle;
-                            piS0.pImageIndices = &cur.synthIdx;
-                            {
-                                std::lock_guard<std::mutex> qlk(*cur.queueMtx);
-                                spRes = cur.realPresent(cur.queue, &piS0);
+                            for (uint32_t k = 0u; k < actualCnt; ++k) {
+                                int64_t tDes = (hwPace && tIdeal - marginNs > tPres) ? (tIdeal - marginNs) : 0;
+                                VkPresentTimeGOOGLE pt{sw->nextPresentId++, static_cast<uint64_t>(tDes)};
+                                VkPresentTimesInfoGOOGLE pti{VK_STRUCTURE_TYPE_PRESENT_TIMES_INFO_GOOGLE, nullptr, 1, &pt};
+                                VkPresentInfoKHR piS{VK_STRUCTURE_TYPE_PRESENT_INFO_KHR};
+                                if (hwPace && tDes > 0) piS.pNext = &pti;
+                                piS.waitSemaphoreCount = 1u;
+                                piS.pWaitSemaphores = &sw->semSynthDoneN[cur.cSlot][k];
+                                piS.swapchainCount = 1u;
+                                piS.pSwapchains = &sw->handle;
+                                piS.pImageIndices = &validIdx[k];
+                                VkResult r;
+                                {
+                                    std::lock_guard<std::mutex> qlk(*cur.queueMtx);
+                                    r = cur.realPresent(cur.queue, &piS);
+                                }
+                                if (k == 0u) spRes = r;
+                                tIdeal += stepNs;
                             }
-                            if (has2) {
-                                VkPresentTimeGOOGLE pt1{sw->nextPresentId++, static_cast<uint64_t>(t1Des)};
-                                VkPresentTimesInfoGOOGLE pti1{VK_STRUCTURE_TYPE_PRESENT_TIMES_INFO_GOOGLE, nullptr, 1, &pt1};
-                                VkPresentInfoKHR piS1{VK_STRUCTURE_TYPE_PRESENT_INFO_KHR};
-                                if (hwPace && t1Des > 0) piS1.pNext = &pti1;
-                                piS1.waitSemaphoreCount = 1u;
-                                piS1.pWaitSemaphores = &sw->semSynthDone2[cur.cSlot];
-                                piS1.swapchainCount = 1u;
-                                piS1.pSwapchains = &sw->handle;
-                                piS1.pImageIndices = &cur.synthIdx2;
-                                std::lock_guard<std::mutex> qlk(*cur.queueMtx);
-                                cur.realPresent(cur.queue, &piS1);
-                            }
+                            int64_t tRDes = (hwPace && tIdeal - marginNs > tPres) ? (tIdeal - marginNs) : 0;
+                            sw->paceAnchorNs = hwPace ? tIdeal : 0;
                             VkPresentTimeGOOGLE ptR{sw->nextPresentId++, static_cast<uint64_t>(tRDes)};
                             VkPresentTimesInfoGOOGLE ptiR{VK_STRUCTURE_TYPE_PRESENT_TIMES_INFO_GOOGLE, nullptr, 1, &ptR};
                             VkPresentInfoKHR piR{VK_STRUCTURE_TYPE_PRESENT_INFO_KHR};
@@ -1209,10 +1227,10 @@ static void vkSwapWorkerLoop(VkSwapState* sw) {
                         } else {
                             VkPresentInfoKHR piS0{VK_STRUCTURE_TYPE_PRESENT_INFO_KHR};
                             piS0.waitSemaphoreCount = 1u;
-                            piS0.pWaitSemaphores = &sw->semSynthDone[cur.cSlot];
+                            piS0.pWaitSemaphores = &sw->semSynthDoneN[cur.cSlot][0];
                             piS0.swapchainCount = 1u;
                             piS0.pSwapchains = &sw->handle;
-                            piS0.pImageIndices = &cur.synthIdx;
+                            piS0.pImageIndices = &validIdx[0];
                             {
                                 std::lock_guard<std::mutex> qlk(*cur.queueMtx);
                                 spRes = cur.realPresent(cur.queue, &piS0);
@@ -1223,18 +1241,17 @@ static void vkSwapWorkerLoop(VkSwapState* sw) {
                             batch.queueMtx = cur.queueMtx;
                             batch.realPresent = cur.realPresent;
                             batch.fence = fOut;
-                            batch.stepNs = std::clamp<int64_t>(slotStepNs - 1'500'000LL, 4'500'000LL, 20'000'000LL);
-                            if (has2) {
-                                batch.count = 2u;
-                                batch.imgIdx[0] = cur.synthIdx2;
-                                batch.waitSem[0] = sw->semSynthDone2[cur.cSlot];
-                                batch.imgIdx[1] = cur.realIdx;
-                                batch.waitSem[1] = sw->semRealDone[cur.cSlot];
-                            } else {
-                                batch.count = 1u;
-                                batch.imgIdx[0] = cur.realIdx;
-                                batch.waitSem[0] = sw->semRealDone[cur.cSlot];
+                            int64_t minStepNs = g_cfg.strict120Cap ? std::max<int64_t>(sw->refreshNs, 8'333'333LL) : 500'000LL;
+                            batch.stepNs = std::clamp<int64_t>(slotStepNs - 1'500'000LL, minStepNs, 62'500'000LL);
+                            uint32_t bc = 0u;
+                            for (uint32_t k = 1u; k < actualCnt && bc < 15u; ++k) {
+                                batch.imgIdx[bc] = validIdx[k];
+                                batch.waitSem[bc] = sw->semSynthDoneN[cur.cSlot][k];
+                                ++bc;
                             }
+                            batch.imgIdx[bc] = cur.realIdx;
+                            batch.waitSem[bc] = sw->semRealDone[cur.cSlot];
+                            batch.count = bc + 1u;
                             {
                                 std::lock_guard<std::mutex> plk(sw->amdPaceMtx);
                                 sw->amdPaceQ.push_back(batch);
@@ -1670,6 +1687,16 @@ static void destroySwapPipe(VkSwapState* sw) {
         killBuf(sw->npuLow[i]);
         killBuf(sw->npuFlow[i]);
     }
+    for (uint32_t i = 0; i < VkSwapState::kSlots; ++i) {
+        for (uint32_t k = 2u; k < VkSwapState::kMaxSynth; ++k) {
+            if (sw->semSynthAcqN[i][k] && d->destroySemaphore) d->destroySemaphore(d->device, sw->semSynthAcqN[i][k], nullptr);
+            if (sw->semSynthDoneN[i][k] && d->destroySemaphore) d->destroySemaphore(d->device, sw->semSynthDoneN[i][k], nullptr);
+            sw->semSynthAcqN[i][k] = VK_NULL_HANDLE;
+            sw->semSynthDoneN[i][k] = VK_NULL_HANDLE;
+        }
+        sw->semSynthAcqN[i][0] = sw->semSynthAcqN[i][1] = VK_NULL_HANDLE;
+        sw->semSynthDoneN[i][0] = sw->semSynthDoneN[i][1] = VK_NULL_HANDLE;
+    }
     sw->directNpuReady = false;
     sw->directOutSrgb = false;
     if (sw->cmdPoolIn && d->destroyCommandPool) d->destroyCommandPool(d->device, sw->cmdPoolIn, nullptr);
@@ -1834,6 +1861,16 @@ static bool initDirectNpuPipe(VkSwapState* sw, uint32_t qFamily) {
             d->createSemaphore(d->device, &sci, nullptr, &sw->semSynthDone2[i]) != VK_SUCCESS ||
             d->createSemaphore(d->device, &sci, nullptr, &sw->semRealDone[i]) != VK_SUCCESS) {
             return false;
+        }
+        sw->semSynthAcqN[i][0] = sw->semSynthAcq[i];
+        sw->semSynthAcqN[i][1] = sw->semSynthAcq2[i];
+        sw->semSynthDoneN[i][0] = sw->semSynthDone[i];
+        sw->semSynthDoneN[i][1] = sw->semSynthDone2[i];
+        for (uint32_t k = 2u; k < VkSwapState::kMaxSynth; ++k) {
+            if (d->createSemaphore(d->device, &sci, nullptr, &sw->semSynthAcqN[i][k]) != VK_SUCCESS ||
+                d->createSemaphore(d->device, &sci, nullptr, &sw->semSynthDoneN[i][k]) != VK_SUCCESS) {
+                return false;
+            }
         }
     }
 
@@ -2784,7 +2821,7 @@ static VKAPI_ATTR VkResult VKAPI_CALL hook_vkCreateSwapchainKHR(
             modCi.imageUsage |= VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT;
         }
         if (g_cfg.swapImgs != "app") {
-            uint32_t targetImgs = 9u;
+            uint32_t targetImgs = (g_cfg.customMult >= 4u) ? std::min<uint32_t>(16u, g_cfg.customMult + 3u) : 9u;
             if (g_cfg.swapImgs == "8") targetImgs = 8u;
             else if (g_cfg.swapImgs == "6") targetImgs = 6u;
             else if (g_cfg.swapImgs == "4") targetImgs = 4u;
@@ -3033,18 +3070,27 @@ static VKAPI_ATTR VkResult VKAPI_CALL hook_vkQueuePresentKHR(VkQueue queue, cons
         }
 
         if (sw->lastFrameNs > 0) {
-            int64_t dt = std::clamp<int64_t>(tNow - sw->lastFrameNs, 6'000'000LL, 45'000'000LL);
+            int64_t dt = std::clamp<int64_t>(tNow - sw->lastFrameNs, 2'000'000LL, 125'000'000LL);
             sw->smoothedDtNs = (sw->smoothedDtNs * 4LL + dt) / 5LL;
         }
         sw->lastFrameNs = tNow;
 
         double estInFps = 1e9 / static_cast<double>(std::max<int64_t>(sw->smoothedDtNs, 1'000'000LL));
-        bool withinThresh = (g_cfg.targetInputNs > 0) || (estInFps >= g_cfg.minFps && estInFps <= g_cfg.maxFps);
+        bool withinThresh = (g_cfg.targetInputNs > 0) || (g_cfg.customMult >= 2u && estInFps >= 8.0) || (g_cfg.strict120Cap ? (estInFps >= g_cfg.minFps) : (estInFps >= g_cfg.minFps && estInFps <= g_cfg.maxFps));
 
         // Adaptive 2x / 3x multiplier selection with hysteresis
         uint32_t wantSynth = 0u;
         if (sw->amdPipe.hasHistory() && withinThresh && d->acquireNextImage) {
-            if (g_cfg.preset == "40to120") {
+            if (g_cfg.strict120Cap) {
+                if (sw->images.size() >= 6u) {
+                    if (!sw->amdUse3x && sw->smoothedDtNs >= 25'500'000LL) sw->amdUse3x = true;      // <= 39.2 FPS -> 3x (<=118 FPS)
+                    else if (sw->amdUse3x && sw->smoothedDtNs <= 24'500'000LL) sw->amdUse3x = false; // >= 40.8 FPS -> 2x
+                } else {
+                    sw->amdUse3x = false;
+                }
+                if (estInFps > 61.5) wantSynth = 0u;
+                else wantSynth = sw->amdUse3x ? 2u : 1u;
+            } else if (g_cfg.preset == "40to120" || g_cfg.customMult >= 3u) {
                 wantSynth = (sw->images.size() >= 6u) ? 2u : 1u;
             } else if (g_cfg.preset == "auto" && sw->refreshNs <= 10'500'000LL && sw->images.size() >= 6u) {
                 if (!sw->amdUse3x && sw->smoothedDtNs >= 21'500'000LL) sw->amdUse3x = true;       // <= 46.5 FPS -> 3x (fills 120Hz)
@@ -3231,13 +3277,13 @@ static VKAPI_ATTR VkResult VKAPI_CALL hook_vkQueuePresentKHR(VkQueue queue, cons
 
     int64_t perfCapNs = nowNs() - tCapStart;
     if (sw->lastFrameNs > 0) {
-        int64_t dt = std::clamp<int64_t>(tNow - sw->lastFrameNs, 6'000'000LL, 45'000'000LL);
+        int64_t dt = std::clamp<int64_t>(tNow - sw->lastFrameNs, 2'000'000LL, 125'000'000LL);
         sw->smoothedDtNs = (sw->smoothedDtNs * 4LL + dt) / 5LL;
     }
     sw->lastFrameNs = tNow;
 
     double estInFps = 1e9 / static_cast<double>(std::max<int64_t>(sw->smoothedDtNs, 1'000'000LL));
-    bool withinThresh = (g_cfg.targetInputNs > 0) || (estInFps >= g_cfg.minFps && estInFps <= g_cfg.maxFps);
+    bool withinThresh = (g_cfg.targetInputNs > 0) || (g_cfg.customMult >= 2u && estInFps >= 8.0) || (g_cfg.strict120Cap ? (estInFps >= g_cfg.minFps) : (estInFps >= g_cfg.minFps && estInFps <= g_cfg.maxFps));
     int64_t halfDtNs = std::clamp<int64_t>(sw->smoothedDtNs / 2LL, 4'000'000LL, 20'000'000LL);
     int64_t effDtNs = (g_cfg.targetInputNs > 0) ? std::max(sw->smoothedDtNs, g_cfg.targetInputNs) : sw->smoothedDtNs;
 
@@ -3255,7 +3301,22 @@ static VKAPI_ATTR VkResult VKAPI_CALL hook_vkQueuePresentKHR(VkQueue queue, cons
 
     uint32_t wantSynth = 0u;
     if (canSynth) {
-        if (sw->directNpuReady && g_cfg.preset == "40to120" && sw->images.size() >= 6u) {
+        if (sw->directNpuReady && g_cfg.customMult >= 2u) {
+            wantSynth = std::min<uint32_t>(g_cfg.customMult - 1u, VkSwapState::kMaxSynth);
+        } else if (g_cfg.strict120Cap) {
+            if (sw->directNpuReady && sw->images.size() >= 6u) {
+                if (!sw->npuUse3x && sw->smoothedDtNs >= 25'500'000LL) sw->npuUse3x = true;      // <= 39.2 FPS -> 3x (<=118 FPS)
+                else if (sw->npuUse3x && sw->smoothedDtNs <= 24'500'000LL) sw->npuUse3x = false; // >= 40.8 FPS -> 2x
+            } else {
+                sw->npuUse3x = false;
+            }
+            if (estInFps > 61.5) {
+                wantSynth = 0u;
+                bypassWhy = "cap120";
+            } else {
+                wantSynth = sw->npuUse3x ? 2u : 1u;
+            }
+        } else if (sw->directNpuReady && g_cfg.preset == "40to120" && sw->images.size() >= 6u) {
             wantSynth = 2u;
         } else if (sw->directNpuReady && g_cfg.preset == "auto" && sw->refreshNs <= 10'500'000LL && sw->images.size() >= 6u) {
             if (!sw->npuUse3x && sw->smoothedDtNs >= 21'500'000LL) sw->npuUse3x = true;       // <= 46.5 FPS -> 3x
@@ -3272,7 +3333,7 @@ static VKAPI_ATTR VkResult VKAPI_CALL hook_vkQueuePresentKHR(VkQueue queue, cons
         sw->workerCv.wait_for(wlk, std::chrono::milliseconds(500), [&]() {
             return !sw->slotInFlight[cSlot] || sw->workerStop;
         });
-        if (g_cfg.swapImgs != "auto" && wantSynth == 2u) {
+        if (g_cfg.swapImgs != "auto" && wantSynth >= 2u) {
             sw->workerCv.wait_for(wlk, std::chrono::milliseconds(40), [&]() {
                 return sw->jobQueue.empty() || sw->workerStop;
             });
@@ -3374,9 +3435,11 @@ static VKAPI_ATTR VkResult VKAPI_CALL hook_vkQueuePresentKHR(VkQueue queue, cons
     bool hasSynthSlot = false;
     uint32_t synthIdx = UINT32_MAX;
     uint32_t synthIdx2 = UINT32_MAX;
+    uint32_t synthIdxN[VkSwapState::kMaxSynth]{};
+    for (uint32_t k = 0u; k < VkSwapState::kMaxSynth; ++k) synthIdxN[k] = UINT32_MAX;
     uint32_t synthCnt = 0u;
 
-    // Pre-acquire 1 (2x) or 2 (3x) synth swapchain slots on game render thread
+    // Pre-acquire 1..N synth swapchain slots on game render thread
     int64_t tAcqStart = nowNs();
     if (wantSynth >= 1u) {
         {
@@ -3387,21 +3450,26 @@ static VKAPI_ATTR VkResult VKAPI_CALL hook_vkQueuePresentKHR(VkQueue queue, cons
             }
         }
         uint64_t acq0Ns = (g_cfg.swapImgs != "auto") ? 9'500'000ULL : 11'000'000ULL;
-        uint64_t acq1Ns = (g_cfg.swapImgs != "auto") ? 9'500'000ULL : 11'000'000ULL;
-        VkResult acq = d->acquireNextImage(
-            d->device, sw->handle, acq0Ns, sw->semSynthAcq[cSlot], VK_NULL_HANDLE, &synthIdx);
-        if ((acq == VK_SUCCESS || acq == VK_SUBOPTIMAL_KHR) &&
-            synthIdx < sw->images.size() && synthIdx != realIdx) {
-            hasSynthSlot = true;
-            synthCnt = 1u;
-            if (wantSynth == 2u) {
-                VkResult acq2 = d->acquireNextImage(
-                    d->device, sw->handle, acq1Ns, sw->semSynthAcq2[cSlot], VK_NULL_HANDLE, &synthIdx2);
-                if ((acq2 == VK_SUCCESS || acq2 == VK_SUBOPTIMAL_KHR) &&
-                    synthIdx2 < sw->images.size() && synthIdx2 != realIdx && synthIdx2 != synthIdx) {
-                    synthCnt = 2u;
-                }
+        uint32_t acqLimit = std::min<uint32_t>(wantSynth, VkSwapState::kMaxSynth);
+        VkResult acq = VK_TIMEOUT;
+        for (uint32_t k = 0u; k < acqLimit; ++k) {
+            uint32_t idx = UINT32_MAX;
+            VkSemaphore acqSem = sw->directNpuReady ? sw->semSynthAcqN[cSlot][k] : sw->semSynthAcq[cSlot];
+            uint64_t toNs = (k < 2u) ? acq0Ns : 4'000'000ULL;
+            VkResult r = d->acquireNextImage(d->device, sw->handle, toNs, acqSem, VK_NULL_HANDLE, &idx);
+            if (k == 0u) acq = r;
+            bool dup = (idx == realIdx);
+            for (uint32_t j = 0u; j < synthCnt && !dup; ++j) if (synthIdxN[j] == idx) dup = true;
+            if ((r == VK_SUCCESS || r == VK_SUBOPTIMAL_KHR) && idx < sw->images.size() && !dup) {
+                synthIdxN[synthCnt++] = idx;
+                if (synthCnt == 1u) { synthIdx = idx; hasSynthSlot = true; }
+                else if (synthCnt == 2u) { synthIdx2 = idx; }
+            } else {
+                break;
             }
+        }
+        if (synthCnt > 0u) {
+            // Acquired synthCnt slots
         } else {
             bypassWhy = "acq_fail";
             if (tNow - sw->lastAcqWarnNs > 2'000'000'000LL) {
@@ -3436,7 +3504,9 @@ static VKAPI_ATTR VkResult VKAPI_CALL hook_vkQueuePresentKHR(VkQueue queue, cons
     {
         std::lock_guard<std::mutex> wlk(sw->workerMtx);
         sw->slotInFlight[cSlot] = true;
-        sw->jobQueue.push_back(VkSwapJob{queue, qMtx, realFn, qFam, realIdx, cSlot, pSlot, hasSynthSlot, synthIdx, halfDtNs, bypassWhy, didDownscale, synthCnt, synthIdx2, effDtNs});
+        VkSwapJob job{queue, qMtx, realFn, qFam, realIdx, cSlot, pSlot, hasSynthSlot, synthIdx, halfDtNs, bypassWhy, didDownscale, synthCnt, synthIdx2, effDtNs};
+        for (uint32_t k = 0u; k < VkSwapState::kMaxSynth; ++k) job.synthIdxN[k] = synthIdxN[k];
+        sw->jobQueue.push_back(job);
     }
     sw->workerCv.notify_one();
 
@@ -3699,6 +3769,7 @@ struct GlPipeState {
     GLuint prog = 0;
     GLuint vao = 0;
     GLint uTexLoc = -1;
+    GLint uSplitLoc = -1;
 
     uint32_t currInSlot = 0;
     uint32_t prevInSlot = 0;
@@ -3809,7 +3880,7 @@ struct GlPipeState {
         for (uint32_t i = 0; i < kOutSlots; ++i) {
             outAhb[i] = nullptr; outImg[i] = EGL_NO_IMAGE_KHR; outTex[i] = 0; outReadFenceFd[i] = -1;
         }
-        prog = 0; vao = 0; uTexLoc = -1;
+        prog = 0; vao = 0; uTexLoc = -1; uSplitLoc = -1;
         currInSlot = prevInSlot = currOutSlot = 0;
         hasPrev = false;
         pendingPresent = false;
@@ -3872,8 +3943,13 @@ struct GlPipeState {
             "precision mediump float;\n"
             "in vec2 vUv;\n"
             "uniform sampler2D uTex;\n"
+            "uniform int uSplit;\n"
             "out vec4 oCol;\n"
-            "void main(){ oCol = texture(uTex, vUv); }\n";
+            "void main(){\n"
+            "  vec4 c = texture(uTex, vUv);\n"
+            "  if (uSplit != 0 && abs(vUv.x - 0.5) < 0.002) c = vec4(0.15, 0.95, 0.35, 1.0);\n"
+            "  oCol = c;\n"
+            "}\n";
 
         GLuint vs = g_gl.glCreateShader(GL_VERTEX_SHADER);
         g_gl.glShaderSource(vs, 1, &kVs, nullptr);
@@ -3888,6 +3964,11 @@ struct GlPipeState {
         g_gl.glDeleteShader(vs);
         g_gl.glDeleteShader(fs);
         uTexLoc = g_gl.glGetUniformLocation(prog, "uTex");
+        uSplitLoc = g_gl.glGetUniformLocation(prog, "uSplit");
+        if (void* egl = dlopen("libEGL.so", RTLD_NOW | RTLD_LOCAL)) {
+            using PfnSwapInt = EGLBoolean (*)(EGLDisplay, EGLint);
+            if (auto fn = reinterpret_cast<PfnSwapInt>(dlsym(egl, "eglSwapInterval"))) fn(dpy, 0);
+        }
         g_gl.glGenVertexArrays(1, &vao);
 
         if (!g_npu.initSession(w, h, inAhb[0], inAhb[1], outAhb[0], inAhb[2], outAhb[1])) {
@@ -3911,6 +3992,21 @@ struct GlPipeState {
 
 static std::mutex g_glMtx;
 static GlPipeState g_glPipe;
+
+using PfnEglPresTime = EGLBoolean (*)(EGLDisplay, EGLSurface, int64_t);
+static PfnEglPresTime g_real_eglPresentationTimeANDROID = nullptr;
+
+static EGLBoolean hook_eglPresentationTimeANDROID(EGLDisplay dpy, EGLSurface surface, int64_t time) {
+    if (g_cfg.enabled && allowOpenGL() && g_glPipe.ready && g_glPipe.dpy == dpy) {
+        return EGL_TRUE;
+    }
+    if (!g_real_eglPresentationTimeANDROID) {
+        if (void* egl = dlopen("libEGL.so", RTLD_NOW | RTLD_LOCAL)) {
+            g_real_eglPresentationTimeANDROID = reinterpret_cast<PfnEglPresTime>(dlsym(egl, "eglPresentationTimeANDROID"));
+        }
+    }
+    return g_real_eglPresentationTimeANDROID ? g_real_eglPresentationTimeANDROID(dpy, surface, time) : EGL_TRUE;
+}
 
 static EGLBoolean hook_eglSwapBuffers(EGLDisplay dpy, EGLSurface surface) {
     if (!g_real_eglSwapBuffers) {
@@ -3958,13 +4054,13 @@ static EGLBoolean hook_eglSwapBuffers(EGLDisplay dpy, EGLSurface surface) {
         g_glPipe.lastCapNs = tNow;
     }
     if (g_glPipe.lastFrameNs > 0) {
-        int64_t dt = std::clamp<int64_t>(tNow - g_glPipe.lastFrameNs, 6'000'000LL, 33'333'333LL);
+        int64_t dt = std::clamp<int64_t>(tNow - g_glPipe.lastFrameNs, 6'000'000LL, 125'000'000LL);
         g_glPipe.smoothedDtNs = (g_glPipe.smoothedDtNs * 4LL + dt) / 5LL;
     }
     g_glPipe.lastFrameNs = tNow;
 
     double estInFps = 1e9 / static_cast<double>(std::max<int64_t>(g_glPipe.smoothedDtNs, 1'000'000LL));
-    bool withinThresh = (g_cfg.targetInputNs > 0) || (estInFps >= g_cfg.minFps && estInFps <= g_cfg.maxFps);
+    bool withinThresh = g_cfg.strict120Cap ? (estInFps >= g_cfg.minFps && estInFps <= 61.5) : ((g_cfg.targetInputNs > 0) || (g_cfg.customMult >= 2u && estInFps >= 8.0) || (estInFps >= g_cfg.minFps && estInFps <= g_cfg.maxFps));
 
     // Fast bypass when out of threshold and no pipelined frame is pending
     if (!g_glPipe.pendingPresent && (!withinThresh || !g_npu.isReady())) {
@@ -4020,6 +4116,7 @@ static EGLBoolean hook_eglSwapBuffers(EGLDisplay dpy, EGLSurface surface) {
         g_gl.glActiveTexture(GL_TEXTURE0);
         g_gl.glBindTexture(GL_TEXTURE_2D, tex);
         g_gl.glUniform1i(g_glPipe.uTexLoc, 0);
+        if (g_glPipe.uSplitLoc >= 0) g_gl.glUniform1i(g_glPipe.uSplitLoc, g_cfg.splitWipe ? 1 : 0);
         g_gl.glDrawArrays(GL_TRIANGLES, 0, 3);
     };
 
@@ -4103,24 +4200,24 @@ static EGLBoolean hook_eglSwapBuffers(EGLDisplay dpy, EGLSurface surface) {
         return ok;
     }
 
-    // 4. Present Synth(N-1.5) + Real(N-1) with optional EGL_ANDROID_presentation_time pacing
-    int64_t halfDtNs = std::clamp<int64_t>(g_glPipe.smoothedDtNs / 2LL, 4'000'000LL, 20'000'000LL);
+    // 4. Present Synth(N-1.5) + Real(N-1) with unclamped EGL_ANDROID_presentation_time midpoint pacing
+    int64_t halfDtNs = std::clamp<int64_t>(g_glPipe.smoothedDtNs / 2LL, 4'000'000LL, 62'500'000LL);
     bool usePresTime = (g_gl.eglPresentationTimeANDROID != nullptr) && (halfDtNs > 9'600'000LL);
     int64_t desiredSynthNs = 0, desiredRealNs = 0;
     if (usePresTime && prevOk) {
         int64_t tPres = monoNowNs();
-        int64_t stepNs = std::clamp<int64_t>(halfDtNs, 8'333'333LL, 20'000'000LL);
+        int64_t stepNs = std::clamp<int64_t>(halfDtNs, 8'333'333LL, 62'500'000LL);
         int64_t marginNs = 4'166'666LL;
         int64_t synthIdealNs = (g_glPipe.paceAnchorNs > 0) ? (g_glPipe.paceAnchorNs + stepNs) : tPres;
         if (synthIdealNs < tPres || synthIdealNs > tPres + stepNs * 2LL) {
             synthIdealNs = tPres;
-        } else if (synthIdealNs > tPres + 8'333'333LL) {
-            synthIdealNs = tPres + 8'333'333LL;
+        } else if (synthIdealNs > tPres + stepNs) {
+            synthIdealNs = tPres + stepNs;
         }
         int64_t realIdealNs = synthIdealNs + stepNs;
         g_glPipe.paceAnchorNs = realIdealNs;
-        desiredSynthNs = (synthIdealNs - marginNs > tPres) ? (synthIdealNs - marginNs) : 0;
-        desiredRealNs  = (realIdealNs  - marginNs > tPres) ? (realIdealNs  - marginNs) : 0;
+        desiredSynthNs = (synthIdealNs - marginNs > tPres) ? (synthIdealNs - marginNs) : tPres;
+        desiredRealNs  = (realIdealNs  - marginNs > tPres) ? (realIdealNs  - marginNs) : (tPres + stepNs);
     } else {
         g_glPipe.paceAnchorNs = 0;
     }
@@ -4153,6 +4250,10 @@ static void* hook_eglGetProcAddress(const char* name) {
     if (fn && name && std::strcmp(name, "eglSwapBuffers") == 0) {
         g_real_eglSwapBuffers = reinterpret_cast<PfnEglSwapBuffers>(fn);
         return reinterpret_cast<void*>(hook_eglSwapBuffers);
+    }
+    if (fn && name && std::strcmp(name, "eglPresentationTimeANDROID") == 0) {
+        g_real_eglPresentationTimeANDROID = reinterpret_cast<PfnEglPresTime>(fn);
+        return reinterpret_cast<void*>(hook_eglPresentationTimeANDROID);
     }
     return fn;
 }
@@ -4199,6 +4300,7 @@ static void* hook_dlsym(void* handle, const char* symbol) {
     if (std::strcmp(symbol, "vkAcquireNextImageKHR") == 0) { g_real_acquireNextImage = reinterpret_cast<PFN_vkAcquireNextImageKHR>(real); return reinterpret_cast<void*>(hook_vkAcquireNextImageKHR); }
     if (std::strcmp(symbol, "eglSwapBuffers") == 0)        { g_real_eglSwapBuffers = reinterpret_cast<PfnEglSwapBuffers>(real); return reinterpret_cast<void*>(hook_eglSwapBuffers); }
     if (std::strcmp(symbol, "eglGetProcAddress") == 0)     { g_real_eglGetProcAddress = reinterpret_cast<PfnEglGetProcAddress>(real); return reinterpret_cast<void*>(hook_eglGetProcAddress); }
+    if (std::strcmp(symbol, "eglPresentationTimeANDROID") == 0) { g_real_eglPresentationTimeANDROID = reinterpret_cast<PfnEglPresTime>(real); return reinterpret_cast<void*>(hook_eglPresentationTimeANDROID); }
     return real;
 }
 
@@ -4350,6 +4452,7 @@ static int patchAppModulesCb(struct dl_phdr_info* info, size_t, void*) {
         {"vkAcquireNextImageKHR", reinterpret_cast<void*>(hook_vkAcquireNextImageKHR), reinterpret_cast<void**>(&g_real_acquireNextImage)},
         {"eglSwapBuffers",        reinterpret_cast<void*>(hook_eglSwapBuffers),       reinterpret_cast<void**>(&g_real_eglSwapBuffers)},
         {"eglGetProcAddress",     reinterpret_cast<void*>(hook_eglGetProcAddress),    reinterpret_cast<void**>(&g_real_eglGetProcAddress)},
+        {"eglPresentationTimeANDROID", reinterpret_cast<void*>(hook_eglPresentationTimeANDROID), reinterpret_cast<void**>(&g_real_eglPresentationTimeANDROID)},
     };
     int n = patchElfGot(info, hooks, sizeof(hooks) / sizeof(hooks[0]));
     if (n > 0) LOGI("Patched %d GOT slots in %s", n, info->dlpi_name);

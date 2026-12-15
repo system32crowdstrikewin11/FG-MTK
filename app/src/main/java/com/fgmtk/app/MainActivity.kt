@@ -330,17 +330,26 @@ class MainActivity : ComponentActivity() {
                         }
                         val curBackendIdx = backendValues.indexOf(editorCfg.backend).coerceAtLeast(0)
 
-                        val presetValues = listOf("60to120", "45to90", "40to120", "30to60", "auto")
+                        val presetValues = listOf("60to120", "45to90", "40to120", "30to60", "auto120", "auto", "4x", "5x", "6x", "7x", "8x", "custom")
                         val presetOptions = remember {
                             listOf(
                                 DropdownOption("60fps -> 120fps", "Half-RR 16.67 ms input cap (Recommended)"),
                                 DropdownOption("45fps -> 90fps", "22.22 ms input cap"),
                                 DropdownOption("40fps -> 120fps", "25.00 ms input cap"),
                                 DropdownOption("30fps -> 60fps", "33.33 ms input cap"),
-                                DropdownOption("Auto Uncapped", "Dynamic pacing within FPS threshold")
+                                DropdownOption("Auto (120 Cap)", "Strict <= 120 FPS; stops FG above 120"),
+                                DropdownOption("Auto Uncapped", "Dynamic uncapped FG within FPS threshold"),
+                                DropdownOption("4x Multi-FG", "Generate 3 synth frames per real frame"),
+                                DropdownOption("5x Multi-FG", "Generate 4 synth frames per real frame"),
+                                DropdownOption("6x Multi-FG", "Generate 5 synth frames per real frame"),
+                                DropdownOption("7x Multi-FG", "Generate 6 synth frames per real frame"),
+                                DropdownOption("8x Multi-FG", "Generate 7 synth frames per real frame"),
+                                DropdownOption("Custom Nx FG", "Set any custom multiplier (2x to 16x)")
                             )
                         }
-                        val curPresetIdx = presetValues.indexOf(editorCfg.preset).coerceAtLeast(0)
+                        val isCustomPreset = editorCfg.preset !in presetValues.dropLast(1) && editorCfg.preset.endsWith("x", ignoreCase = true)
+                        val customMultVal = editorCfg.preset.dropLast(1).toIntOrNull()?.coerceIn(2, 16) ?: 10
+                        val curPresetIdx = if (isCustomPreset) presetValues.lastIndex else presetValues.indexOf(editorCfg.preset).coerceAtLeast(0)
 
                         val presentValues = listOf("fifo", "mailbox", "app")
                         val presentOptions = remember {
@@ -536,13 +545,56 @@ class MainActivity : ComponentActivity() {
                             )
                             HyperDropdownRow(
                                 title = "Preset",
-                                value = presetOptions[curPresetIdx].title,
+                                value = if (isCustomPreset) "Custom (${customMultVal}x)" else presetOptions[curPresetIdx].title,
                                 onClick = {
                                     openMenu(presetOptions, curPresetIdx) { idx ->
-                                        editorCfg = editorCfg.copy(preset = presetValues[idx])
+                                        val chosen = presetValues[idx]
+                                        editorCfg = editorCfg.copy(
+                                            preset = if (chosen == "custom") "${customMultVal}x" else chosen
+                                        )
                                     }
                                 }
                             )
+                            if (isCustomPreset) {
+                                BasicComponent(
+                                    title = "Custom Multiplier",
+                                    summary = "Generates ${customMultVal - 1} synthetic frames per real frame (2x - 16x)",
+                                    rightActions = {
+                                        Row(
+                                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                            verticalAlignment = androidx.compose.ui.Alignment.CenterVertically
+                                        ) {
+                                            Text(
+                                                text = "-",
+                                                fontSize = 20.sp,
+                                                fontWeight = FontWeight.Bold,
+                                                modifier = Modifier
+                                                    .clickable {
+                                                        val next = (customMultVal - 1).coerceAtLeast(2)
+                                                        editorCfg = editorCfg.copy(preset = "${next}x")
+                                                    }
+                                                    .padding(horizontal = 10.dp, vertical = 4.dp)
+                                            )
+                                            Text(
+                                                text = "${customMultVal}x",
+                                                fontSize = 15.sp,
+                                                fontWeight = FontWeight.SemiBold
+                                            )
+                                            Text(
+                                                text = "+",
+                                                fontSize = 20.sp,
+                                                fontWeight = FontWeight.Bold,
+                                                modifier = Modifier
+                                                    .clickable {
+                                                        val next = (customMultVal + 1).coerceAtMost(16)
+                                                        editorCfg = editorCfg.copy(preset = "${next}x")
+                                                    }
+                                                    .padding(horizontal = 10.dp, vertical = 4.dp)
+                                            )
+                                        }
+                                    }
+                                )
+                            }
                             HyperDropdownRow(
                                 title = "Upscaler",
                                 value = upscaleOptions[curUpscaleIdx].title,
